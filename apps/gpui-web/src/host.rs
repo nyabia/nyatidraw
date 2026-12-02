@@ -369,7 +369,7 @@ pub fn run() -> Result<(), JsValue> {
                     });
                 });
                 schedule_refresh();
-                spawn_local(async move { editor.initialize().await });
+                spawn_local(async move { Box::pin(editor.initialize()).await });
             }
             Err(error) => startup_error(&error.to_string()),
         }
