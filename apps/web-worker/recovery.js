@@ -4,7 +4,7 @@ import { storeWorkspace } from "./storage.js";
 const ready = init().then(() => new RecoveryEngine());
 let busy = false;
 self.onmessage = async ({ data }) => {
-  const { id, packet, download, timings } = data;
+  const { id, packet, download, timings, slot } = data;
   if (busy) {
     self.postMessage({ id, error: "Recovery worker queue is full" });
     return;
@@ -31,7 +31,7 @@ self.onmessage = async ({ data }) => {
     const encodeStart = performance.timeOrigin + started;
     const bytes = engine.stage(packet);
     const encodeMs = performance.now() - started;
-    await storeWorkspace(bytes);
+    await storeWorkspace(bytes, slot);
     engine.accept();
     self.postMessage({ id, bytes: download ? bytes : null,
       metrics: timings ? { encodeMs, encodeStart, encodeEnd: encodeStart + encodeMs,

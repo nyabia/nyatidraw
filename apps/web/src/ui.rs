@@ -105,7 +105,7 @@ fn BrowserCanvas() -> Element {
             if ready {
                 div { class: "browser-feedback",
                     BrowserOperationStatus {}
-                    if !crate::browser::is_hosted() { BrowserRecoveryStatus {} }
+                    BrowserRecoveryStatus {}
                 }
             }
             if !ready {
@@ -221,10 +221,11 @@ fn BrowserFileButtons(extended: bool) -> Element {
 #[component]
 fn BrowserHelp() -> Element {
     let editor = use_context::<Editor>();
-    let save_status = if crate::browser::is_hosted() {
-        "이 연결 세션은 자동 복구 저장을 사용하지 않습니다. 완료하면 호스트에 PNG를 전달합니다."
+    let recovery = (editor.recovery_status)();
+    let save_status = if crate::browser::recovery_requested() {
+        recovery.description()
     } else {
-        (editor.recovery_status)().description()
+        "이 연결 세션은 자동 복구 저장을 사용하지 않습니다. 완료하면 호스트에 PNG를 전달합니다."
     };
     rsx! { button { class: "command", title: "{save_status}", onclick: move |_| editor.show_modal(EditorModal::Help), "웹판 안내" } }
 }
@@ -269,17 +270,17 @@ fn BrowserDialog() -> Element {
                     onkeydown: move |event| { if event.key() == Key::Escape { event.prevent_default(); event.stop_propagation(); editor.close_modal(); } },
                     h1 { "{title}" }
                     if modal == Some(EditorModal::CancelIntegration) {
-                        p { "완료하지 않은 그림은 호스트에 전달되지 않습니다. 필요하면 취소 후 작업 파일이나 PNG를 내려받아 보관하세요." }
+                        p { "완료하지 않은 그림은 호스트에 전달되지 않습니다. 작업 파일이나 PNG가 필요하면 돌아가서 내려받으세요." }
                         div { class: "browser-dialog-actions",
                             button { "data-dialog-initial": "", onclick: move |_| editor.close_modal(), "계속 그리기" }
-                            button { onclick: move |_| editor.cancel_integration(), "그림 버리고 닫기" }
+                            button { onclick: move |_| editor.cancel_integration(), "편집 취소" }
                         }
                     } else if modal == Some(EditorModal::Help) {
                         p { "데스크톱과 같은 공용 UI를 사용하는 웹 실험판입니다. 아직 웹에 연결되지 않은 기능은 비활성화됩니다." }
                         p { role: "status", "{editor.status}" }
                         ul {
                             li { "파일을 열거나 저장 위치를 정하지 않아도 바로 그릴 수 있습니다. PNG 복사로 다른 앱에 붙여넣고, 작업 파일 저장과 PNG 내보내기는 필요할 때만 사용하세요." }
-                            li { if crate::browser::is_hosted() { "이 연결 세션은 브라우저 자동 복구에 저장하지 않습니다. 완료하면 PNG가 호스트로 전달됩니다." } else { "그림은 서버로 전송하지 않고 이 브라우저에 자동 복구용으로 저장합니다. 중요한 작업은 파일로 내려받아 보관하세요." } }
+                            li { if crate::browser::recovery_requested() { "자동 복구 파일은 이 브라우저에만 저장합니다. 중요한 작업은 파일로 내려받아 보관하세요." } else { "이 연결 세션은 자동 복구 저장을 사용하지 않습니다. 완료하면 PNG가 호스트로 전달됩니다." } }
                             li { "작업 파일은 데스크톱과 같은 .ntdr 형식이며 레이어와 그룹을 유지합니다. 브라우저 자원 한도를 넘는 파일은 내용 손실을 막기 위해 열지 않습니다. 이전 .nyatidraw-web 파일도 가져올 수 있습니다." }
                             li { "최대 4096 × 4096 캔버스, 32개 레이어. 되돌리기는 메모리 한도 내 최대 128개이며 다시 열 때 복원되지 않습니다." }
                             li { if crate::browser::is_hosted() { "패널 이동·크기 조절·탭은 이 편집 세션에서만 적용됩니다." } else { "패널 이동·크기 조절·탭은 데스크톱과 같은 방식으로 동작합니다. 배치는 이 브라우저에 저장합니다." } }
@@ -293,7 +294,7 @@ fn BrowserDialog() -> Element {
                         }
                         button { "data-dialog-initial": "", onclick: move |_| editor.close_modal(), "취소" }
                     } else {
-                        p { if crate::browser::is_hosted() { "새 그림을 열면 현재 그림이 교체됩니다. 보관하려면 취소 후 작업 파일로 내려받아주세요." } else { "새 그림을 열면 현재 그림의 자동 복구 저장도 바뀝니다. 보관하려면 취소 후 작업 파일로 내려받아주세요." } }
+                        p { if crate::browser::recovery_requested() { "새 그림을 열면 현재 그림의 자동 복구 저장도 바뀝니다. 보관하려면 취소 후 작업 파일로 내려받아주세요." } else { "새 그림을 열면 현재 그림이 교체됩니다. 보관하려면 취소 후 작업 파일로 내려받아주세요." } }
                         div { class: "browser-dialog-actions",
                             button { "data-dialog-initial": "", onclick: move |_| editor.close_modal(), "취소" }
                             button { onclick: move |_| editor.confirm_replacement(), "그림 바꾸기" }

@@ -31,15 +31,28 @@ function envelope(type, extra = {}) {
 function sendIntegration(type, extra = {}, transfer = []) {
   integration.target.postMessage(envelope(type, extra), integration.origin, transfer);
 }
+function hostedRecoverySlot(origin, key) {
+  return `hosted-v1:${JSON.stringify([origin, key])}`;
+}
+function validateRecoveryKey(data) {
+  if (!Object.hasOwn(data, "recoveryKey")) return undefined;
+  const key = data.recoveryKey;
+  if (typeof key !== "string" || key.length !== 32 || /[^0-9a-f]/.test(key)) {
+    throw new Error("작업 복구 연결 설정이 올바르지 않습니다.");
+  }
+  return key;
+}
 const uiKeys = ["toolbar", "tools", "brush", "colors", "layers", "history", "navigator"];
 function validateIntegrationConfig(config) {
   if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("초기 설정이 없습니다.");
   if (Object.keys(config).some(key => !["canvas", "tool", "size", "color", "opacity", "ui"].includes(key))) throw new Error("알 수 없는 초기 설정입니다.");
   const { canvas, tool = "pen", size = 10, color = "#000000", opacity = 1, ui = {} } = config;
-  if (canvas && Object.keys(canvas).some(key => !["width", "height"].includes(key))) throw new Error("알 수 없는 캔버스 설정입니다.");
+  if (canvas && Object.keys(canvas).some(key => !["width", "height", "background"].includes(key))) throw new Error("알 수 없는 캔버스 설정입니다.");
   if (!canvas || !Number.isInteger(canvas.width) || !Number.isInteger(canvas.height) ||
       canvas.width < 1 || canvas.height < 1 || canvas.width > 4096 || canvas.height > 4096 ||
       canvas.width * canvas.height > 16777216) throw new Error("캔버스 크기는 1~4096 픽셀 범위여야 합니다.");
+  const background = Object.hasOwn(canvas, "background") ? canvas.background : "transparent";
+  if (background !== "white" && background !== "transparent") throw new Error("캔버스 배경 설정이 올바르지 않습니다.");
   if (!["pen", "pencil2h", "pencil2b", "brush", "eraser"].includes(tool)) throw new Error("도구 설정이 올바르지 않습니다.");
   if (typeof size !== "number" || !Number.isFinite(size) || size < 0.1 || size > 200) throw new Error("브러시 크기가 올바르지 않습니다.");
   if (typeof color !== "string" || !/^#[a-f0-9]{6}$/i.test(color)) throw new Error("색상 설정이 올바르지 않습니다.");
@@ -51,11 +64,12 @@ function validateIntegrationConfig(config) {
     document.documentElement.classList.add("nyati-embed");
     for (const key of uiKeys) document.documentElement.dataset[`nyati${key[0].toUpperCase()}${key.slice(1)}`] = String(ui[key] !== false);
   }
-  return [String(canvas.width), String(canvas.height), tool, String(Math.round(size * 10) / 10), color, String(opacity)];
+  return [String(canvas.width), String(canvas.height), tool, String(Math.round(size * 10) / 10), color, String(opacity), background];
 }
 export function isHosted() { return hosted; }
 export function embedPrefersHistory() { return embeddedMode === "embed" && embedUi.layers === false && embedUi.history !== false; }
 export function canStartStandalone() { return !query.has("nyatiMode") && !framed; }
+export function recoveryRequested() { return canStartStandalone() || integration?.recoverySlot !== undefined; }
 export function beginIntegration() {
   return new Promise((resolve, reject) => {
     const target = integrationTarget();
@@ -77,7 +91,9 @@ export function beginIntegration() {
       clearTimeout(timeout);
       window.removeEventListener("message", onInit);
       try {
+        const key = validateRecoveryKey(data);
         const config = validateIntegrationConfig(data.config);
+        if (key !== undefined) integration.recoverySlot = hostedRecoverySlot(origin, key);
         window.addEventListener("message", onIntegrationMessage);
         resolve(config);
       } catch (error) {
@@ -86,7 +102,7 @@ export function beginIntegration() {
       }
     }
     window.addEventListener("message", onInit);
-    sendIntegration("ready");
+    sendIntegration("ready", { supportsRecovery: true, supportsCanvasBackground: true });
   });
 }
 function onIntegrationMessage(event) {
@@ -95,7 +111,7 @@ function onIntegrationMessage(event) {
   if (!data || data.channel !== "nyatidraw" || data.version !== 1 || data.session !== integration.session) return;
   const pending = integration.pending;
   if (!pending || data.requestId !== pending.requestId) return;
-  if (data.type === "ack") pending.finish(null);
+  if (data.type === "ack") pending.finish(null, data.attached === true);
   else if (data.type === "error" && typeof data.message === "string") pending.finish(new Error(data.message.slice(0, 500)));
 }
 export function integrationInitialized() { sendIntegration("initialized"); }
@@ -108,17 +124,20 @@ export function integrationSend(type, bytes, width, height) {
       reject(new Error("호스트 연결이 준비되지 않았습니다.")); return;
     }
     const requestId = crypto.randomUUID();
-    const timeout = setTimeout(() => finish(new Error("호스트 응답 시간이 초과되었습니다. 다시 시도하거나 그림을 내려받아주세요.")), 15000);
-    function finish(error) {
+    const timeoutMs = type === "complete" && integration.recoverySlot !== undefined ? 125000 : 15000;
+    const timeout = setTimeout(() => finish(new Error("호스트 응답 시간이 초과되었습니다. 다시 시도하거나 그림을 내려받아주세요.")), timeoutMs);
+    async function finish(error, attached = false) {
       clearTimeout(timeout);
       integration.pending = null;
-      if (error) reject(error);
-      else {
-        setUnsaved(false);
-        sendIntegration("closed", { requestId });
-        if (embeddedMode === "popup") window.close();
-        resolve(true);
+      if (error) {
+        reject(error);
+        return;
       }
+      if (attached && type === "complete") await retireHostedRecovery();
+      setUnsaved(false);
+      try { sendIntegration("closed", { requestId }); } catch {}
+      if (embeddedMode === "popup") window.close();
+      resolve(true);
     }
     integration.pending = { requestId, finish };
     try {
@@ -139,7 +158,7 @@ export function recordWork(kind, started) {
 export function backgroundTurn(delay) {
   return new Promise((resolve) => {
     setTimeout(() => {
-      if (document.hidden || !window.requestIdleCallback) {
+      if (delay === 0 || document.hidden || !window.requestIdleCallback) {
         resolve();
       } else {
         window.requestIdleCallback(resolve, { timeout: 250 });
@@ -156,24 +175,26 @@ export function setUnsaved(value) {
   unsaved = value;
 }
 
-let releaseLock;
+let workspaceClaimed = false;
+let recoveryRetired = false;
 export async function claimWorkspace() {
-  if (!canStartStandalone()) throw new Error("연결 세션은 독립 작업 공간을 사용하지 않습니다.");
+  if (!recoveryRequested()) throw new Error("이 편집 세션에는 복구 작업 공간이 없습니다.");
   if (!navigator.locks)
     throw new Error(
       "안전한 작업 복구를 지원하는 최신 Chrome 또는 Edge를 이용해주세요.",
     );
+  const lockName = integration?.recoverySlot ?? "nyatidraw-web-workspace-v1";
   return new Promise((resolve, reject) => {
     navigator.locks
-      .request("nyatidraw-web-workspace-v1", { ifAvailable: true }, (lock) => {
+      .request(lockName, { ifAvailable: true }, (lock) => {
         if (!lock) {
           resolve(false);
           return;
         }
+        workspaceClaimed = true;
         resolve(true);
-        return new Promise((done) => {
-          releaseLock = done;
-        });
+        // The document owns this lock until it closes, including during checkpoint cleanup.
+        return new Promise(() => {});
       })
       .catch(reject);
   });
@@ -184,7 +205,7 @@ function recoveryAssets() {
     const response = await fetch(new URL("./worker/manifest.json", document.baseURI), { cache: "no-store" });
     if (!response.ok) throw new Error("저장 Worker 파일을 읽지 못했습니다.");
     const manifest = await response.json();
-    if (manifest.protocol !== 1 || !/^recovery-[a-f0-9]+\.js$/.test(manifest.entry)
+    if (manifest.protocol !== 2 || !/^recovery-[a-f0-9]+\.js$/.test(manifest.entry)
         || !/^storage-[a-f0-9]+\.js$/.test(manifest.storage)) {
       throw new Error("저장 Worker 버전이 맞지 않습니다. 새로고침해주세요.");
     }
@@ -192,27 +213,55 @@ function recoveryAssets() {
   })();
   return workerAssets;
 }
-export async function loadWorkspace() {
-  if (!canStartStandalone()) throw new Error("연결 세션은 이전 그림을 읽지 않습니다.");
+async function recoveryStorage() {
   const assets = await recoveryAssets();
-  const storage = await import(new URL(`./worker/${assets.storage}`, document.baseURI).href);
-  return storage.loadWorkspace();
+  return import(new URL(`./worker/${assets.storage}`, document.baseURI).href);
+}
+export async function loadWorkspace() {
+  if (!canStartStandalone() && !(integration?.recoverySlot && workspaceClaimed)) {
+    throw new Error("복구 작업 공간에 접근할 수 없습니다.");
+  }
+  return (await recoveryStorage()).loadWorkspace(integration?.recoverySlot ?? null);
+}
+async function retireHostedRecovery() {
+  const slot = integration?.recoverySlot;
+  if (!slot || !workspaceClaimed) return;
+  recoveryRetired = true;
+  let timeout;
+  const deadline = new Promise(resolve => { timeout = setTimeout(resolve, 3000); });
+  const remove = async () => {
+    await recoverySave?.catch(() => {});
+    if (!recoveryBroken) await (await recoveryStorage()).removeHostedWorkspace(slot);
+  };
+  // Attachment already succeeded. A retired key may leave a bounded orphan if storage is unavailable.
+  try { await Promise.race([remove(), deadline]); }
+  catch {}
+  finally { clearTimeout(timeout); }
 }
 let recoveryWorker;
 let recoveryInFlight;
 let recoveryId = 0;
 let recoveryBroken;
+let recoverySave;
 function breakRecovery(error) {
   recoveryBroken = error;
   recoveryWorker?.terminate();
   recoveryInFlight?.reject(error);
   recoveryInFlight = null;
 }
-export async function saveInWorker(packet, download) {
-  if (!canStartStandalone()) throw new Error("연결 세션은 브라우저 복구 공간에 저장하지 않습니다.");
+export function saveInWorker(packet, download) {
+  if (recoverySave) return Promise.reject(new Error("저장 요청이 이미 진행 중입니다."));
+  const save = saveCheckpoint(packet, download);
+  recoverySave = save;
+  const settled = () => { if (recoverySave === save) recoverySave = undefined; };
+  void save.then(settled, settled);
+  return save;
+}
+async function saveCheckpoint(packet, download) {
+  if (!workspaceClaimed || recoveryRetired) throw new Error("복구 작업 공간에 저장할 수 없습니다.");
   if (recoveryBroken) throw recoveryBroken;
-  if (recoveryInFlight) throw new Error("저장 요청이 이미 진행 중입니다.");
   const assets = await recoveryAssets();
+  if (recoveryRetired) throw new Error("편집 세션이 종료되어 복구 저장을 마쳤습니다.");
   if (!recoveryWorker) {
     recoveryWorker = new Worker(new URL(`./worker/${assets.entry}`, document.baseURI), {
       type: "module", name: "NyatiDraw recovery",
@@ -254,7 +303,11 @@ export async function saveInWorker(packet, download) {
       };
       frame = requestAnimationFrame(sampleFrame);
     }
-    try { recoveryWorker.postMessage({ id, packet, download, timings: timingEnabled }, [packet.buffer]); }
+    try {
+      recoveryWorker.postMessage({
+        id, packet, download, timings: timingEnabled, slot: integration?.recoverySlot ?? null,
+      }, [packet.buffer]);
+    }
     catch (error) { breakRecovery(error); }
   });
 }

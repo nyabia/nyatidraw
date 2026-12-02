@@ -307,6 +307,24 @@ impl WebDocument {
         })
     }
 
+    /// Creates a white raster below the separate, active transparent drawing layer.
+    /// # Errors
+    /// Rejects an invalid browser canvas.
+    pub fn new_with_white_background(canvas: CanvasSpec) -> Result<Self, WebError> {
+        let mut document = Self::new(canvas)?;
+        let layer = LayerId(document.next_layer_id);
+        let layers = &mut document.artwork.layers;
+        layers.insert(
+            layers.root_id(),
+            0,
+            LayerTreeNode::Raster(new_layer(layer, "White")),
+        )?;
+        document.artwork.tiles =
+            nyatidraw_editor::layer_edit::opaque_white_layer_tiles(canvas, layer);
+        document.next_layer_id += 1;
+        Ok(document)
+    }
+
     #[must_use]
     pub const fn canvas(&self) -> CanvasSpec {
         self.artwork.canvas

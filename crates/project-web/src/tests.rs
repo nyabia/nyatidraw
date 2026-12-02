@@ -8,6 +8,68 @@ use nyatidraw_web_core::{StrokePoint, WebTool};
 use super::*;
 
 #[test]
+fn white_canvas_checkpoint_keeps_paint_separate_and_active_on_reopen() {
+    let canvas = CanvasSpec {
+        width_px: 257,
+        height_px: 129,
+        pixels_per_inch: 96,
+    };
+    let mut project =
+        WebProject::from_document(WebDocument::new_with_white_background(canvas).unwrap());
+    let [
+        LayerTreeNode::Raster(background),
+        LayerTreeNode::Raster(paint),
+    ] = project.layers().root().children.as_slice()
+    else {
+        panic!("background and painting must be separate rasters in compositing order");
+    };
+    let (background, paint) = (background.id, paint.id);
+    assert_eq!(project.active_layer(), paint);
+    assert!(
+        project
+            .export_rgba8()
+            .unwrap()
+            .iter()
+            .all(|byte| *byte == 255)
+    );
+    assert!(
+        !project.can_undo(),
+        "the initial background is not a user edit"
+    );
+
+    project
+        .begin_stroke(StrokePoint {
+            x: 24.0,
+            y: 25.0,
+            pressure: 1.0,
+            time_ms: 1.0,
+        })
+        .unwrap();
+    project
+        .end_stroke(StrokePoint {
+            x: 60.0,
+            y: 50.0,
+            pressure: 1.0,
+            time_ms: 2.0,
+        })
+        .unwrap();
+    let checkpoint = project.prepare_recovery(1, 1, None).unwrap();
+    let bytes = RecoveryWriter::default().stage(&checkpoint.bytes).unwrap();
+    let mut reopened = WebProject::decode_ntdr(&bytes).unwrap();
+    assert_eq!(reopened.canvas(), canvas);
+    assert_eq!(reopened.layers(), project.layers());
+    assert_eq!(reopened.active_layer(), paint);
+    assert_eq!(
+        reopened.export_rgba8().unwrap(),
+        project.export_rgba8().unwrap()
+    );
+    reopened.set_layer_visible(background, false).unwrap();
+    let ink = reopened.export_rgba8().unwrap();
+    assert_eq!(&ink[..4], &[0; 4]);
+    assert!(ink.chunks_exact(4).any(|pixel| pixel[3] != 0));
+}
+
+#[test]
 fn file_first_tool_fallback_and_worker_save_preserve_brush_state_without_changing_artwork() {
     let legacy = MemoryProjectDb::open(&[], MAX_NTDR_BYTES)
         .unwrap()

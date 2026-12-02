@@ -43,6 +43,6 @@ $storageName = ContentName 'storage' ([Text.Encoding]::UTF8.GetBytes($storage)) 
 $entry = [IO.File]::ReadAllText((Join-Path $repositoryRoot 'apps/web-worker/recovery.js')).Replace('./ntdr.js', "./$bindingsName").Replace('./storage.js', "./$storageName")
 $entryName = ContentName 'recovery' ([Text.Encoding]::UTF8.GetBytes($entry)) 'js'
 [IO.File]::WriteAllText((Join-Path $output $entryName), $entry)
-$manifest = @{ protocol = 1; entry = $entryName; storage = $storageName } | ConvertTo-Json -Compress
+$manifest = @{ protocol = 2; entry = $entryName; storage = $storageName } | ConvertTo-Json -Compress
 [IO.File]::WriteAllText((Join-Path $output 'manifest.json'), $manifest)
 Write-Output "Recovery Worker ready: $output"

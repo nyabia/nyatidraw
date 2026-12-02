@@ -35,6 +35,10 @@ function validateConfig(input = {}) {
       || width > 4096 || height > 4096 || width * height > 16777216) {
     throw new RangeError("Canvas must be 1–4096 px per side and at most 16,777,216 pixels.");
   }
+  const background = canvas.background;
+  if (background !== undefined && background !== "white" && background !== "transparent") {
+    throw new RangeError("Canvas background must be white or transparent.");
+  }
   const tool = input.tool ?? "pen";
   const size = input.size ?? 10;
   const color = input.color ?? "#000000";
@@ -47,7 +51,8 @@ function validateConfig(input = {}) {
     if (!UI_KEYS.includes(key) || typeof ui[key] !== "boolean") throw new TypeError(`Unsupported UI setting: ${key}`);
   }
   return {
-    canvas: { width, height }, tool, size, color, opacity,
+    canvas: { width, height, ...(background === undefined ? {} : { background }) },
+    tool, size, color, opacity,
     ui: Object.fromEntries(UI_KEYS.map(key => [key, ui[key] ?? true])),
   };
 }
@@ -88,14 +93,19 @@ function acceptBeforeDeadline(callback) {
     .finally(() => clearTimeout(timer));
 }
 
-function createSession({ mode, url, config, onComplete, onCancel, onError, onClose, attach }) {
+function createSession({ mode, url, config, recoveryKey, onComplete, onCancel, onError, onClose, attach }) {
   if (typeof onComplete !== "function") throw new TypeError("onComplete(result) is required to accept the PNG.");
   if (onCancel != null && typeof onCancel !== "function") throw new TypeError("onCancel must be a function.");
   if (onError != null && typeof onError !== "function") throw new TypeError("onError must be a function.");
   if (onClose != null && typeof onClose !== "function") throw new TypeError("onClose must be a function.");
+  if (recoveryKey !== undefined
+      && (typeof recoveryKey !== "string" || recoveryKey.length !== 32 || /[^0-9a-f]/.test(recoveryKey))) {
+    throw new TypeError("recoveryKey must contain exactly 32 lowercase hexadecimal characters.");
+  }
   const session = [...crypto.getRandomValues(new Uint8Array(16))].map(x => x.toString(16).padStart(2, "0")).join("");
   const target = editorUrl(url, mode, session);
   const initial = validateConfig(config);
+  const { background, ...canvas } = initial.canvas;
   const frameOrPopup = attach(target.href);
   if (!frameOrPopup) throw new Error("Popup blocked. Open it directly from a user click, and allow popups for this site.");
   const source = mode === "embed" ? frameOrPopup.contentWindow : frameOrPopup;
@@ -103,6 +113,8 @@ function createSession({ mode, url, config, onComplete, onCancel, onError, onClo
   let state = "starting";
   let pendingRequestId = null;
   let acceptedRequestId = null;
+  let recoveryEnabled = false;
+  let attachmentConfirmed = false;
   let busy = false;
   let settleReady;
   let failReady;
@@ -148,16 +160,17 @@ function createSession({ mode, url, config, onComplete, onCancel, onError, onClo
       return;
     }
     if (result.requestId === acceptedRequestId) {
-      post({ type: "ack", requestId: result.requestId });
+      post({ type: "ack", requestId: result.requestId, ...(attachmentConfirmed ? { attached: true } : {}) });
       return;
     }
     busy = true;
     try {
-      await acceptBeforeDeadline(signal => onComplete({ ...result, signal }));
+      const accepted = await acceptBeforeDeadline(signal => onComplete({ ...result, signal }));
       if (state !== "active") return;
       acceptedRequestId = result.requestId;
       pendingRequestId = result.requestId;
-      post({ type: "ack", requestId: result.requestId });
+      attachmentConfirmed = recoveryEnabled && accepted?.attached === true;
+      post({ type: "ack", requestId: result.requestId, ...(attachmentConfirmed ? { attached: true } : {}) });
     } catch (error) {
       if (state !== "active") return;
       const reason = error instanceof Error ? error.message : String(error);
@@ -173,7 +186,9 @@ function createSession({ mode, url, config, onComplete, onCancel, onError, onClo
         || message.version !== VERSION || message.session !== session
         || typeof message.type !== "string") return;
     if (message.type === "ready" && state === "starting") {
-      post({ type: "init", config: initial });
+      recoveryEnabled = recoveryKey !== undefined && message.supportsRecovery === true;
+      const initialCanvas = message.supportsCanvasBackground === true && background !== undefined ? initial.canvas : canvas;
+      post({ type: "init", config: { ...initial, canvas: initialCanvas }, ...(recoveryEnabled ? { recoveryKey } : {}) });
     } else if (message.type === "initialized" && state === "starting") {
       state = "active";
       clearTimeout(startupTimer);

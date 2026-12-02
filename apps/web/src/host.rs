@@ -185,7 +185,11 @@ impl BrowserEditor {
         browser::is_hosted()
     }
     pub fn recovery_description(&self) -> &'static str {
-        self.adapter.editor.recovery_status.peek().description()
+        if browser::recovery_requested() {
+            self.adapter.editor.recovery_status.peek().description()
+        } else {
+            ""
+        }
     }
     pub fn recovery_available(&self) -> bool {
         can_start_standalone() && self.initialization_failed.get()
