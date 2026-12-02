@@ -24,7 +24,7 @@ if ($WebPublicDirectory) {
     }
     $workerRoot = Join-Path $WebPublicDirectory 'worker'
     $workerManifest = Get-Content -LiteralPath (Join-Path $workerRoot 'manifest.json') -Raw | ConvertFrom-Json
-    if ($workerManifest.protocol -ne 1) { throw 'Unsupported recovery Worker protocol.' }
+    if ($workerManifest.protocol -ne 2) { throw 'Unsupported recovery Worker protocol.' }
     foreach ($entry in @($workerManifest.entry, $workerManifest.storage)) {
         if ($entry -notmatch '^(recovery|storage)-[a-f0-9]+\.js$' -or
             -not (Test-Path -LiteralPath (Join-Path $workerRoot $entry) -PathType Leaf)) {
