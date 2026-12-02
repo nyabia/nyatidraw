@@ -73,11 +73,18 @@ fn hosted_project(config: &Array) -> Result<WebProject, String> {
         Some("pen") => WebTool::Pen,
         _ => return Err("도구 설정 오류".into()),
     };
-    let mut project = WebProject::new(CanvasSpec {
+    let canvas = CanvasSpec {
         width_px: width,
         height_px: height,
         pixels_per_inch: 96,
-    })?;
+    };
+    let mut project = if config.get(6).as_string().as_deref() == Some("white") {
+        WebProject::from_document(
+            WebDocument::new_with_white_background(canvas).map_err(|e| e.to_string())?,
+        )
+    } else {
+        WebProject::new(canvas)?
+    };
     project.select_tool(tool).map_err(|e| e.to_string())?;
     let mut settings = project.brush_settings();
     settings.size_px = config
@@ -102,6 +109,21 @@ fn hosted_project(config: &Array) -> Result<WebProject, String> {
     project.set_foreground([red, green, blue, 255]);
     project.set_project_tool(crate::adapter::drawing_tool(tool));
     Ok(project)
+}
+
+async fn load_recovery_project() -> Result<Option<WebProject>, String> {
+    let saved = JsFuture::from(browser::load_workspace())
+        .await
+        .map_err(|error| browser::error_text(&error))?;
+    if saved.is_null() {
+        return Ok(None);
+    }
+    let bytes: Uint8Array = saved
+        .dyn_into()
+        .map_err(|_| "저장된 작업의 형식을 확인할 수 없습니다. 원본 복구 데이터는 유지됩니다.")?;
+    WebProject::decode_ntdr(&bytes.to_vec())
+        .map(Some)
+        .map_err(|e| format!("저장된 작업을 열지 못했습니다. 원본 복구 데이터는 유지됩니다: {e}"))
 }
 
 fn app_pressure_preset() -> PressurePreset {
@@ -146,6 +168,7 @@ pub struct Runtime {
     save_pending: bool,
     save_not_before: f64,
     save_due_by: f64,
+    recovery_enabled: bool,
     recovery_checkpoint: Option<RecoveryCheckpoint>,
     download_pending: bool,
     worker_failed: bool,
@@ -238,27 +261,29 @@ impl Editor {
         } else {
             None
         };
-        if !hosted
-            && !JsFuture::from(browser::claim_workspace())
-                .await
-                .map_err(|e| browser::error_text(&e))?
-                .as_bool()
-                .unwrap_or(false)
-        {
-            return Err("다른 탭에 NyatiDraw가 열려 있습니다. 그림을 보호하기 위해 그 탭을 닫은 후 새로고침해주세요.".into());
-        }
-        let saved = if hosted {
-            JsValue::NULL
+        let recovery_requested = browser::recovery_requested();
+        let recovery = if recovery_requested {
+            match JsFuture::from(browser::claim_workspace()).await {
+                Ok(claimed) if claimed.as_bool() == Some(true) => load_recovery_project().await,
+                Ok(_) if hosted => {
+                    return Err("다른 편집기가 같은 그림을 열고 있습니다. 기존 편집기를 닫은 뒤 호스트에서 다시 열어주세요.".into());
+                }
+                Ok(_) => {
+                    return Err("다른 탭에 NyatiDraw가 열려 있습니다. 그림을 보호하기 위해 그 탭을 닫은 후 새로고침해주세요.".into());
+                }
+                Err(error) => Err(browser::error_text(&error)),
+            }
         } else {
-            JsFuture::from(browser::load_workspace())
-                .await
-                .map_err(|e| browser::error_text(&e))?
+            Ok(None)
         };
-        let restored = !saved.is_null();
-        let mut document = if restored {
-            WebProject::decode_ntdr(&Uint8Array::new(&saved).to_vec()).map_err(|e| {
-                format!("저장된 작업을 열지 못했습니다. 원본 복구 데이터는 유지됩니다: {e}")
-            })?
+        let (recovered, recovery_error) = match recovery {
+            Ok(project) => (project, None),
+            Err(error) if hosted => (None, Some(error)),
+            Err(error) => return Err(error),
+        };
+        let restored = recovered.is_some();
+        let mut document = if let Some(project) = recovered {
+            project
         } else if let Some(config) = config.as_ref() {
             hosted_project(config)?
         } else {
@@ -284,6 +309,7 @@ impl Editor {
             canvas.clone(),
             selected_tool,
         );
+        runtime.recovery_enabled = recovery_requested && recovery_error.is_none();
         runtime.resize();
         runtime.fit();
         *self.runtime.peek().borrow_mut() = Some(runtime);
@@ -295,16 +321,17 @@ impl Editor {
         browser::bind_canvas(&canvas, callback.as_ref().unchecked_ref());
         browser::set_canvas_tool(canvas_input_mode(selected_tool));
         callback.forget();
-        self.ready.set(true);
-        if restored {
+        if recovery_error.is_some() {
+            self.set_recovery_status(RecoveryStatus::Failed);
+        } else if restored {
             self.set_recovery_status(RecoveryStatus::Saved);
         }
-        self.report(if hosted {
-            "호스트 연결됨 · 완료를 눌러 PNG를 전달하세요"
-        } else if restored {
-            "작업 복구 완료 · 이 브라우저에 저장됨"
-        } else {
-            "바로 그리세요 · 파일 없이 자동 복구 · PNG 복사로 붙여넣기"
+        self.ready.set(true);
+        self.report(match (hosted, restored) {
+            (true, true) => "작업 복구 완료 · 완료를 눌러 PNG를 전달하세요",
+            (true, false) => "호스트 연결됨 · 완료를 눌러 PNG를 전달하세요",
+            (false, true) => "작업 복구 완료 · 이 브라우저에 저장됨",
+            (false, false) => "바로 그리세요 · 파일 없이 자동 복구 · PNG 복사로 붙여넣기",
         });
         self.refresh();
         self.redraw();
@@ -313,6 +340,11 @@ impl Editor {
         }
         if let Some(notice) = tool_notice {
             self.warn(notice);
+        }
+        if let Some(error) = recovery_error {
+            self.warn(format!(
+                "자동 복구를 시작하지 못했습니다. 작업 파일을 내려받아 보관하세요: {error}"
+            ));
         }
         Ok(())
     }
@@ -811,6 +843,9 @@ impl Editor {
                     runtime.recent_colors.truncate(10);
                 }
                 browser::set_unsaved(true);
+                if runtime.recovery_enabled && !runtime.worker_failed {
+                    self.set_recovery_status(RecoveryStatus::Pending);
+                }
             }
             save = update.committed || phase == "end";
             refresh = phase == "begin" || phase == "end";
@@ -934,26 +969,24 @@ impl Editor {
     }
 
     pub fn persist(self) {
-        if browser::is_hosted() {
-            browser::set_unsaved(true);
-            return;
-        }
         self.persist_recovery(true);
     }
 
     #[allow(clippy::too_many_lines)]
     fn persist_recovery(self, save_app_preferences: bool) {
-        if browser::is_hosted() {
-            browser::set_unsaved(true);
-            return;
-        }
+        let hosted = browser::is_hosted();
         let cell = self.runtime.peek().clone();
         {
             let mut borrow = cell.borrow_mut();
             let Some(runtime) = borrow.as_mut() else {
                 return;
             };
+            browser::set_unsaved(true);
+            if !runtime.recovery_enabled {
+                return;
+            }
             if save_app_preferences
+                && !hosted
                 && let Err(error) = runtime.tool_preferences.save(&runtime.document)
             {
                 self.warn(error);
@@ -962,7 +995,7 @@ impl Editor {
             if !runtime.save_pending {
                 runtime.save_due_by = now + RECOVERY_MAX_WAIT_MS;
             }
-            runtime.save_not_before = if runtime.download_pending {
+            runtime.save_not_before = if hosted || runtime.download_pending {
                 now
             } else {
                 (now + RECOVERY_QUIET_MS).min(runtime.save_due_by)
@@ -970,7 +1003,6 @@ impl Editor {
             runtime.save_generation += 1;
             runtime.save_pending = true;
             self.set_recovery_status(RecoveryStatus::Pending);
-            browser::set_unsaved(true);
             if runtime.save_running {
                 return;
             }
@@ -1574,6 +1606,7 @@ impl Runtime {
             save_pending: false,
             save_not_before: 0.0,
             save_due_by: 0.0,
+            recovery_enabled: false,
             recovery_checkpoint: None,
             download_pending: false,
             worker_failed: false,

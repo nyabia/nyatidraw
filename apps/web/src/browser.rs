@@ -28,6 +28,8 @@ extern "C" {
     pub fn integration_error(message: &str);
     #[wasm_bindgen(js_name = integrationSend)]
     pub fn integration_send(kind: &str, bytes: &Uint8Array, width: u32, height: u32) -> Promise;
+    #[wasm_bindgen(js_name = recoveryRequested)]
+    pub fn recovery_requested() -> bool;
     #[wasm_bindgen(js_name = claimWorkspace)]
     pub fn claim_workspace() -> Promise;
     #[wasm_bindgen(js_name = loadWorkspace)]

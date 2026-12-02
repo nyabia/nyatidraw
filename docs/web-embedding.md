@@ -2,7 +2,7 @@
 
 NyatiDraw Web은 새 빈 그림을 iframe 또는 별도 창에서 열고, 사용자가 **Done**을 누를 때 PNG를 호스트 페이지에 반환할 수 있다. iframe은 지정한 편집 UI만 보인다. 팝업은 전체 편집 UI를 유지한다. [동작 예제](../web-integration/demo.html)와 [ES module SDK](../web-integration/nyatidraw.js)는 빌드된 Web 앱의 `integration/` 경로에도 복사된다.
 
-이 모드는 독립 실행 Web 앱의 작업 공간을 열거나 수정하지 않는다. 매번 새 1024×768 빈 캔버스에서 시작하며, 별도로 설정하지 않으면 Pen, 10px, `#000000`, 불투명도 1이다. v1은 초기 PNG/NTDR 가져오기를 제공하지 않는다. 프레임/팝업을 닫거나 호스트 페이지를 새로고침하면 진행 중인 임시 작업은 사라질 수 있으므로, 사용자가 Done을 누르고 호스트가 반환값을 받아야 결과가 남는다. 자동 업로드·게시·클립보드 복사는 하지 않는다.
+이 모드는 독립 실행 Web 앱의 작업 공간을 열거나 수정하지 않는다. 기본은 1024×768 투명 캔버스, Pen, 10px, `#000000`, 불투명도 1이다. 복구를 설정하지 않은 세션은 매번 새 그림으로 시작하므로 프레임이나 팝업을 닫으면 편집 중인 그림을 잃을 수 있다. v1은 초기 PNG/NTDR 가져오기를 제공하지 않는다. 자동 업로드·게시·클립보드 복사는 하지 않는다.
 
 ## 빠른 통합
 
@@ -49,13 +49,34 @@ SDK와 편집기 파일을 함께 제공하면 SDK의 기본 `editorUrl`은 모�
 
 시간 초과는 호스트의 비동기 저장이 실제로 취소되었다는 증거가 아니다. 저장 요청에는 `signal`을 전달하고, 이미 제출된 요청이 늦게 완료되거나 사용자가 Done을 다시 누를 수 있으므로 호스트 저장을 자체 그림 ID나 콘텐츠 해시 기준으로 중복 처리 가능하게 설계한다. 늦게 끝난 콜백은 이전 요청에 대한 확인 응답을 보내지 않는다.
 
-`ready`는 초기화 성공 시 resolve한다. `element`(iframe) 또는 `window`(팝업) 속성으로 열린 표면을 얻을 수 있다. `dispose()`는 세션을 명시적으로 폐기하므로, 진행 중인 그림이 있을 수 있다면 사용자에게 확인을 받은 뒤 호출한다. 정상 Done/Cancel 뒤에는 `onClose({reason})`가 `completed`/`cancelled`로 호출된다. 팝업을 브라우저 UI로 직접 닫으면 `window-closed`, `dispose()`는 `disposed`다.
+`ready`는 초기화 성공 시 resolve한다. `element`(iframe) 또는 `window`(팝업) 속성으로 열린 표면을 얻을 수 있다. `dispose()`는 연결 창을 닫으므로, 진행 중인 그림이 있을 수 있다면 사용자에게 확인을 받은 뒤 호출한다. 정상 Done/Cancel 뒤에는 `onClose({reason})`가 `completed`/`cancelled`로 호출된다. 팝업을 브라우저 UI로 직접 닫으면 `window-closed`, `dispose()`는 `disposed`다.
+
+### 브라우저에서 작업 복구
+
+복구가 필요한 호스트는 SDK 옵션 `recoveryKey`에 **소문자 16진수 32자**를 전달한다. 로그인한 계정과 그 계정의 미완료 그림마다 `crypto.getRandomValues`로 새 키를 만들고, 다시 열 때 같은 키를 쓴다. 로그인이나 세션 ID를 복구 키로 쓰지 않는다. 성공적으로 첨부한 뒤에는 호스트가 그 키를 폐기하고 다음 그림에 새 키를 발급한다. `onComplete`에서 PNG를 받았다는 이유만으로 폐기하면 안 된다.
+
+```js
+const options = {
+  recoveryKey: unfinishedDrawingKey,
+  config: { canvas: { width: 1920, height: 1080, background: "white" } },
+  async onComplete({ blob, signal }) {
+    await attachToOriginalDraft(blob, { signal }); // 실패하거나 대상 초안이 바뀌면 throw
+    retireUnfinishedDrawingKey(unfinishedDrawingKey);
+    return { attached: true };
+  },
+};
+```
+
+같은 브라우저 프로필·저장소 구획에서 같은 호스트 출처와 키로 연결하면 마지막 저장이 끝난 작업의 레이어와 크기를 복원한다. 새 세션 ID를 써도 복구되지만, 다른 호스트 출처·키나 독립 실행 웹판과 작업을 공유하지 않는다. 같은 작업을 두 창에서 동시에 열면 두 번째 창은 편집을 시작하지 않는다. 취소, 창 닫기, 첨부 실패, `{ attached: true }`가 없는 수락에서는 마지막 저장본을 삭제하지 않는다. 키를 폐기한 뒤에는 브라우저 정리가 실패하더라도 예전 그림을 다시 열지 않는다.
+
+편집기에서 **자동 복구 저장됨**을 확인한다. 저장이 차단되거나 브라우저 저장 한도를 넘으면 작업 파일을 직접 내려받는다. 복구는 이 브라우저의 임시 저장이며 마지막 저장 후 30일이 지나거나 브라우저 데이터를 지우면 다시 열 수 없다. 저장소 구획당 미완료 그림을 최대 16개 저장하고, 한도에 이르면 기존 그림을 덮어쓰지 않는다. 호스트에는 복구 파일이 전달되지 않으며, 같은 출처에 호스팅한 페이지와 브라우저 저장소가 보안상 격리된다는 뜻은 아니다.
 
 ## 설정 범위
 
 | 키 | 허용 범위 | 기본값 |
 | --- | --- | --- |
 | `canvas.width`, `canvas.height` | 각각 1–4096 정수, 합계 최대 16,777,216 픽셀 | 1024, 768 |
+| `canvas.background` | `transparent` 또는 `white` | `transparent` |
 | `tool` | `pen`, `pencil2h`, `pencil2b`, `brush`, `eraser` | `pen` |
 | `size` | 0.1–200; 편집기 적용 시 가장 가까운 0.1px로 반올림 | 10 |
 | `color` | `#RRGGBB` | `#000000` |
@@ -63,6 +84,8 @@ SDK와 편집기 파일을 함께 제공하면 SDK의 기본 `editorUrl`은 모�
 | `ui` | 아래 키 각각 boolean | 모두 `true` |
 
 `ui` 키는 `toolbar`, `tools`, `brush`, `colors`, `layers`, `history`, `navigator`다. 지정하지 않은 키는 표시된다. 이 표시 설정은 iframe에서만 적용되며 팝업은 전체 UI다. 초기값은 세션의 새 문서와 편집 도구에 적용된다. 이미 열린 편집기의 설정을 바꾸는 API는 v1에 없다.
+
+`white`는 편집 가능한 흰색 래스터 레이어 `White`를 맨 아래에 만들고, 그 위의 투명한 `Layer 1`을 선택한다. `transparent`는 기존처럼 투명 레이어 하나를 만든다. 배경도 브라우저의 레이어·타일 한도를 사용한다. 복구된 그림의 크기·레이어에는 이 옵션이 적용되지 않는다.
 
 전체 패널은 가급적 1280×900 정도의 공간을 제공한다. 720px 안팎의 작은 임베드에는
 도구·색상처럼 필요한 패널만 남기거나 캔버스 전용 구성을 권장한다. 패널 숨김은 UI 설정이지
@@ -78,4 +101,8 @@ SDK와 편집기 파일을 함께 제공하면 SDK의 기본 `editorUrl`은 모�
 
 ## 메시지 계약
 
-SDK와 편집기 간 메시지는 `{channel:"nyatidraw",version:1,session,type,...}`다. URL은 `nyatiMode=embed|popup`, `hostOrigin`, `session`을 전달한다. 흐름은 `ready` → `init {config}` → `initialized`다. Done은 `complete {requestId,mime,width,height,bytes:ArrayBuffer}`를 보내며, 호스트의 수락 뒤 `ack {requestId}`, 이어 `closed {requestId}`가 온다. Cancel/Close는 `cancel {requestId}` → `ack` → `closed`다. 수락 실패는 `error {requestId,message}`로 보내며 작업을 보존한다. `ready` 이후 응답이 없거나 팝업 채널이 끊기면 열린 편집기에서 다시 시도하거나 직접 다운로드한다.
+SDK와 편집기 간 메시지는 `{channel:"nyatidraw",version:1,session,type,...}`다. URL은 `nyatiMode=embed|popup`, `hostOrigin`, 새 `session`을 전달한다. 흐름은 `ready` → `init {config}` → `initialized`다. Done은 `complete {requestId,mime,width,height,bytes:ArrayBuffer}`를 보내며, 호스트의 수락 뒤 `ack {requestId}`, 이어 `closed {requestId}`가 온다. Cancel/Close는 `cancel {requestId}` → `ack` → `closed`다. 수락 실패는 `error {requestId,message}`로 보내며 작업을 보존한다. `ready` 이후 응답이 없거나 팝업 채널이 끊기면 열린 편집기에서 다시 시도하거나 직접 다운로드한다.
+
+- 검증된 `ready.supportsRecovery === true`일 때만 `init` 최상위에 `recoveryKey`를 전달한다. 키는 URL·로그·PNG에 넣지 않는다. 키를 생략하면 항상 새 그림으로 시작한다.
+- 검증된 `ready.supportsCanvasBackground === true`일 때만 `init.config.canvas.background`를 전달한다. 이전 편집기에는 SDK가 이 옵션을 보내지 않는다.
+- 복구 세션에서 현재 `complete`의 `requestId`와 일치하는 `ack {requestId,attached:true}`만 저장본 정리를 시작한다. 실제 첨부가 끝났고 원래 초안에 붙은 것을 확인한 뒤에만 `attached:true`를 보낸다. 취소 ACK·오류·수신 확인에는 넣지 않는다. 호스트는 가급적 `closed`를 받은 뒤 편집기를 닫는다. 키를 보낸 세션의 Done 응답에 편집기는 최대 125초를 기다린다(SDK의 콜백 제한시간은 여전히 12초).
