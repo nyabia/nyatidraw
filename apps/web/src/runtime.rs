@@ -14,6 +14,7 @@ use crate::{browser, gpu::WebRenderer};
 
 mod animation;
 mod artwork_move;
+mod coarse_mouse;
 mod frame_previews;
 mod recovery_status;
 pub use recovery_status::RecoveryStatus;
@@ -145,6 +146,7 @@ struct PendingTransform {
 pub struct Runtime {
     pub pressure_preset: PressurePreset,
     pressure_mapper: LivePressureMapper,
+    coarse_mouse: Option<coarse_mouse::CoarseMouse>,
     pub document: WebProject,
     tool_preferences: crate::tool_preferences::AppToolPreferences,
     pub renderer: WebRenderer,
@@ -320,9 +322,9 @@ impl Editor {
         runtime.resize();
         runtime.fit();
         *self.runtime.peek().borrow_mut() = Some(runtime);
-        let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, bool)>::new(
-            move |phase: String, x, y, pressure, time, is_pen| {
-                self.input(&phase, x, y, pressure, time, is_pen);
+        let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, u32)>::new(
+            move |phase: String, x, y, pressure, time, device| {
+                self.input(&phase, x, y, pressure, time, device);
             },
         );
         browser::bind_canvas(&canvas, callback.as_ref().unchecked_ref());
@@ -471,12 +473,16 @@ impl Editor {
         self.redraw();
     }
 
+    pub(crate) fn cancel_gesture(self) {
+        self.input("cancel", 0.0, 0.0, 0.0, 0.0, 0);
+    }
+
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::too_many_lines
     )]
-    pub fn input(mut self, phase: &str, x: f64, y: f64, pressure: f64, time_ms: f64, is_pen: bool) {
+    fn input(mut self, phase: &str, x: f64, y: f64, pressure: f64, time_ms: f64, device: u32) {
         if *self.integration_busy.peek() || *self.integration_closed.peek() {
             return;
         }
@@ -527,6 +533,7 @@ impl Editor {
                     runtime.pan_start = None;
                     runtime.rotation_start = None;
                     runtime.pressure_mapper.clear();
+                    runtime.coarse_mouse = None;
                     runtime.clear_transform_drag();
                     runtime.gesture = None;
                     runtime.renderer.set_gesture_preview(&[], false);
@@ -612,6 +619,7 @@ impl Editor {
                     }
                     runtime.rotation_start = None;
                     runtime.pressure_mapper.clear();
+                    runtime.coarse_mouse = None;
                     runtime.clear_transform_drag();
                     runtime.pan_start = None;
                     let had_transform = runtime.document.transform_projection().is_some();
@@ -835,6 +843,43 @@ impl Editor {
             if runtime.document.transform_projection().is_some() && phase == "begin" {
                 return Err("현재 변형을 확정하거나 취소하세요.".into());
             }
+            match phase {
+                "begin" => {
+                    runtime.coarse_mouse = if device == 2 {
+                        coarse_mouse::CoarseMouse::begin(
+                            [x, y],
+                            time_ms,
+                            runtime.viewport.revision,
+                            runtime.document.brush_settings().smoothing,
+                            runtime.viewport.zoom,
+                        )
+                    } else {
+                        None
+                    };
+                }
+                "move" if runtime.coarse_mouse.is_some() => {
+                    let [adjusted_x, adjusted_y] = coarse_mouse::CoarseMouse::move_sample(
+                        &mut runtime.coarse_mouse,
+                        [x, y],
+                        time_ms,
+                        runtime.viewport.revision,
+                        device == 2,
+                    );
+                    if [adjusted_x, adjusted_y] != [x, y] {
+                        let adjusted = runtime
+                            .viewport
+                            .logical_to_document(Point {
+                                x: adjusted_x,
+                                y: adjusted_y,
+                            })
+                            .ok_or("입력 좌표 오류")?;
+                        sample.x = adjusted.x;
+                        sample.y = adjusted.y;
+                    }
+                }
+                "end" => runtime.coarse_mouse = None,
+                _ => {}
+            }
             sample.pressure = runtime.pressure_mapper.process(
                 match phase {
                     "begin" => PointerPhase::Begin,
@@ -842,7 +887,7 @@ impl Editor {
                     _ => PointerPhase::Move,
                 },
                 sample.pressure,
-                is_pen,
+                device == 1,
                 runtime.pressure_preset,
             );
             let update = match phase {
@@ -860,6 +905,7 @@ impl Editor {
                     runtime.pressure_mapper.clear();
                     save = true;
                     refresh = true;
+                    runtime.coarse_mouse = None;
                     if let Err(gpu_error) = runtime.renderer.sync_document(&runtime.document) {
                         runtime.gpu_failed = true;
                         return Err(gpu_error);
@@ -1621,6 +1667,7 @@ impl Runtime {
         Self {
             pressure_preset: app_pressure_preset(),
             pressure_mapper: LivePressureMapper::default(),
+            coarse_mouse: None,
             document,
             tool_preferences,
             renderer,

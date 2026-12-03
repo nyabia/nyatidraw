@@ -541,7 +541,7 @@ impl WebUiBackend {
                 Ok(())
             }),
             ToolCommand::CancelGesture => {
-                self.editor.input("cancel", 0.0, 0.0, 0.0, 0.0, false);
+                self.editor.cancel_gesture();
                 Ok(())
             }
             ToolCommand::SetSizeTenths(value) => {

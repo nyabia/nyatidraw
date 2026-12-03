@@ -561,13 +561,16 @@ export function bindCanvas(canvas, callback) {
   };
   const send = (phase, event) => {
     const [x, y] = local(event);
+    const pen = event.pointerType === "pen";
+    const coarseMouse = event.pointerType === "mouse" &&
+      Number.isInteger(event.clientX) && Number.isInteger(event.clientY);
     callback(
       phase,
       x,
       y,
-      event.pointerType === "pen" ? event.pressure : 1,
+      pen ? event.pressure : 1,
       event.timeStamp,
-      event.pointerType === "pen",
+      pen ? 1 : coarseMouse ? 2 : 0,
     );
   };
   const releaseActivePointer = (
@@ -581,7 +584,7 @@ export function bindCanvas(canvas, callback) {
     mode = null;
     strokeMoveSource = null;
     try {
-      callback(phase, 0, 0, 0, timeStamp, false);
+      callback(phase, 0, 0, 0, timeStamp, 0);
     } finally {
       if (canvas.hasPointerCapture(captured)) canvas.releasePointerCapture(captured);
     }
@@ -707,7 +710,7 @@ export function bindCanvas(canvas, callback) {
       event.preventDefault();
       if (modalOpen || active !== null) return;
       const [x, y] = local(event);
-      callback("zoom", x, y, Math.max(-120, Math.min(120, event.deltaY)), 0, false);
+      callback("zoom", x, y, Math.max(-120, Math.min(120, event.deltaY)), 0, 0);
     },
     { passive: false },
   );
@@ -717,7 +720,7 @@ export function bindCanvas(canvas, callback) {
       if (key === "escape") {
         event.preventDefault();
         event.stopPropagation();
-        callback("dismissModal", 0, 0, 0, 0, false);
+        callback("dismissModal", 0, 0, 0, 0, 0);
       } else if (key === "tab") {
         containDialogFocus(event);
       } else if (
@@ -747,6 +750,6 @@ export function bindCanvas(canvas, callback) {
   window.addEventListener("keyup", (event) => {
     if (event.code === "Space") space = false;
   });
-  const resize = new ResizeObserver(() => callback("resize", 0, 0, 0, 0, false));
+  const resize = new ResizeObserver(() => callback("resize", 0, 0, 0, 0, 0));
   resize.observe(canvas);
 }
