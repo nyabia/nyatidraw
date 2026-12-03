@@ -808,47 +808,55 @@ fn new_layer(id: LayerId, name: &str) -> LayerNode {
 }
 
 fn difference(before: &Artwork, after: &Artwork, committed: bool) -> CanvasUpdate {
-    let mut keys: BTreeSet<_> = before
-        .tiles
-        .iter()
-        .chain(after.tiles.iter())
-        .map(|(key, _)| key)
-        .collect();
     let layout_changed = before.layers != after.layers
         || before.canvas != after.canvas
         || before.timeline != after.timeline;
+    let mut update = tile_difference(&before.tiles, &after.tiles, layout_changed);
+    update.changed |= before.active != after.active;
+    update.committed = committed && update.changed;
+    update
+}
+
+fn tile_difference(
+    before: &TileSnapshot,
+    after: &TileSnapshot,
+    layout_changed: bool,
+) -> CanvasUpdate {
+    if !layout_changed && before.root() == after.root() {
+        return CanvasUpdate::default();
+    }
+    let mut keys: BTreeSet<_> = before
+        .iter()
+        .chain(after.iter())
+        .map(|(key, _)| key)
+        .collect();
     if !layout_changed {
         keys.retain(|key| {
             before
-                .tiles
                 .get(*key)
                 .map(nyatidraw_tiles::TileObject::hash)
-                != after.tiles.get(*key).map(nyatidraw_tiles::TileObject::hash)
+                != after.get(*key).map(nyatidraw_tiles::TileObject::hash)
         });
     }
     let mut masks: BTreeSet<_> = before
-        .tiles
         .coverage_iter()
-        .chain(after.tiles.coverage_iter())
+        .chain(after.coverage_iter())
         .map(|(key, _)| key)
         .collect();
     masks.retain(|key| {
         before
-            .tiles
             .get_coverage(*key)
             .map(nyatidraw_tiles::CoverageTileObject::hash)
             != after
-                .tiles
                 .get_coverage(*key)
                 .map(nyatidraw_tiles::CoverageTileObject::hash)
     });
-    let changed =
-        !keys.is_empty() || !masks.is_empty() || layout_changed || before.active != after.active;
+    let changed = !keys.is_empty() || !masks.is_empty() || layout_changed;
     CanvasUpdate {
         dirty_tiles: keys.into_iter().collect(),
         dirty_masks: masks.into_iter().collect(),
         changed,
-        committed: committed && changed,
+        committed: false,
         structure_changed: layout_changed,
     }
 }

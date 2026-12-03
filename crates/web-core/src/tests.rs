@@ -400,6 +400,54 @@ fn shared_selection_fill_and_transform_preserve_undo_and_cancelled_artwork() {
 }
 
 #[test]
+fn successive_rotation_previews_erase_tiles_left_behind_without_editing_artwork() {
+    use nyatidraw_api::{AffineTransform, EditCommand as E, TransformCommand as T};
+    let mut doc = WebDocument::new(CanvasSpec {
+        width_px: 256,
+        height_px: 256,
+        pixels_per_inch: 96,
+    })
+    .unwrap();
+    doc.apply_edit(E::SelectLasso {
+        vertices: vec![[93, 98], [109, 98], [109, 108], [93, 108]],
+    })
+    .unwrap();
+    doc.apply_edit(E::FillSelection {
+        color: [255, 0, 0, 255],
+    })
+    .unwrap();
+    let original = doc.snapshot().clone();
+    let source = original.iter().next().unwrap().0;
+    doc.apply_edit(E::FreeTransform(T::Begin)).unwrap();
+    let mut previous = doc.display_snapshot().clone();
+    for (offset_milli, rotation_millidegrees) in [
+        ([60_000, 0], 90_000),
+        ([0, 60_000], 270_000),
+    ] {
+        let update = doc
+            .apply_edit(E::FreeTransform(T::Preview(AffineTransform {
+                offset_milli,
+                rotation_millidegrees,
+                ..AffineTransform::default()
+            })))
+            .unwrap();
+        let displayed = doc.display_snapshot();
+        let target = displayed.iter().next().unwrap().0;
+        let erased = previous.iter().next().unwrap().0;
+        assert_ne!(erased, target);
+        assert_eq!(displayed.len(), 1);
+        assert!(displayed.get(source).is_none());
+        assert!(!update.structure_changed);
+        assert!(update.dirty_tiles.contains(&erased));
+        assert!(update.dirty_tiles.contains(&target));
+        assert_eq!(doc.snapshot(), &original);
+        previous = displayed.clone();
+    }
+    doc.apply_edit(E::FreeTransform(T::Cancel)).unwrap();
+    assert_eq!(doc.display_snapshot(), &original);
+}
+
+#[test]
 fn inserting_import_or_duplicate_cannot_rebind_existing_clipped_artwork() {
     use nyatidraw_api::{
         EditCommand as E, LayerCommand as L, LayerTreeNodeId as N, RasterImport,
