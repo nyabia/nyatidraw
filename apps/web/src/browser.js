@@ -5,6 +5,16 @@ const hosted = embeddedMode === "embed" || embeddedMode === "popup";
 const framed = window.parent !== window;
 let integration;
 let embedUi = {};
+let hostToolbarHandler;
+const hostCommands = new Map([
+  ["request-complete", "host-complete"],
+  ["request-project-download", "project-download"],
+  ["request-png-download", "png-download"],
+  ["request-png-copy", "png-copy"],
+]);
+
+export function installHostToolbar(handler) { hostToolbarHandler = handler; }
+export function hostToolbarActive() { return integration?.hostToolbar === true; }
 function integrationTarget() {
   if (embeddedMode === "embed" && framed) return window.parent;
   if (embeddedMode === "popup" && !framed) return window.opener;
@@ -45,8 +55,12 @@ function validateRecoveryKey(data) {
 const uiKeys = ["toolbar", "tools", "brush", "colors", "layers", "history", "navigator"];
 function validateIntegrationConfig(config) {
   if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("초기 설정이 없습니다.");
-  if (Object.keys(config).some(key => !["canvas", "tool", "size", "color", "opacity", "ui"].includes(key))) throw new Error("알 수 없는 초기 설정입니다.");
+  if (Object.keys(config).some(key => !["canvas", "tool", "size", "color", "opacity", "ui", "hostToolbar"].includes(key))) throw new Error("알 수 없는 초기 설정입니다.");
   const { canvas, tool = "pen", size = 10, color = "#000000", opacity = 1, ui = {} } = config;
+  if (Object.hasOwn(config, "hostToolbar") &&
+      (typeof config.hostToolbar !== "boolean" || (config.hostToolbar && !(embeddedMode === "embed" && hostToolbarHandler)))) {
+    throw new Error("호스트 도구 모음 설정이 올바르지 않습니다.");
+  }
   if (canvas && Object.keys(canvas).some(key => !["width", "height", "background"].includes(key))) throw new Error("알 수 없는 캔버스 설정입니다.");
   if (!canvas || !Number.isInteger(canvas.width) || !Number.isInteger(canvas.height) ||
       canvas.width < 1 || canvas.height < 1 || canvas.width > 4096 || canvas.height > 4096 ||
@@ -93,6 +107,7 @@ export function beginIntegration() {
       try {
         const key = validateRecoveryKey(data);
         const config = validateIntegrationConfig(data.config);
+        integration.hostToolbar = data.config.hostToolbar === true;
         if (key !== undefined) integration.recoverySlot = hostedRecoverySlot(origin, key);
         window.addEventListener("message", onIntegrationMessage);
         resolve(config);
@@ -102,7 +117,11 @@ export function beginIntegration() {
       }
     }
     window.addEventListener("message", onInit);
-    sendIntegration("ready", { supportsRecovery: true, supportsCanvasBackground: true });
+    sendIntegration("ready", {
+      supportsRecovery: true,
+      supportsCanvasBackground: true,
+      ...(embeddedMode === "embed" && hostToolbarHandler ? { supportsHostToolbar: true } : {}),
+    });
   });
 }
 function onIntegrationMessage(event) {
@@ -110,11 +129,18 @@ function onIntegrationMessage(event) {
   const data = event.data;
   if (!data || data.channel !== "nyatidraw" || data.version !== 1 || data.session !== integration.session) return;
   const pending = integration.pending;
+  if (hostToolbarActive() && integration.initialized && !pending && hostCommands.has(data.type)) {
+    hostToolbarHandler(data.type);
+    return;
+  }
   if (!pending || data.requestId !== pending.requestId) return;
   if (data.type === "ack") pending.finish(null, data.attached === true);
   else if (data.type === "error" && typeof data.message === "string") pending.finish(new Error(data.message.slice(0, 500)));
 }
-export function integrationInitialized() { sendIntegration("initialized"); }
+export function integrationInitialized() {
+  integration.initialized = true;
+  sendIntegration("initialized", hostToolbarActive() ? { capabilities: [...hostCommands.values()] } : {});
+}
 export function integrationError(message) {
   if (integration) sendIntegration("error", { message: String(message).slice(0, 500) });
 }
@@ -360,6 +386,9 @@ export function downloadBytes(bytes, filename, mime) {
   document.body.append(link);
   link.click();
   link.remove();
+  if (hostToolbarActive()) {
+    document.dispatchEvent(new CustomEvent("nyati-download-link", { detail: { url, filename } }));
+  }
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 export function pickFile(pngOnly = false) {
@@ -586,7 +615,9 @@ export function bindCanvas(canvas, callback) {
   };
   for (const phase of ["pointerdown", "pointermove", "pointerup", "pointercancel"])
     document.addEventListener(phase, observePen, true);
-  if (window.isSecureContext && "onpointerrawupdate" in window) {
+  // Chromium may report raw updates in parent coordinates inside an iframe.
+  // Coalesced pointermove samples stay in the same space as down and up.
+  if (!framed && window.isSecureContext && "onpointerrawupdate" in window) {
     document.addEventListener("pointerrawupdate", observePen, true);
     canvas.addEventListener("pointerrawupdate", sendStrokeMoves);
   }

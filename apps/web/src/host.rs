@@ -14,7 +14,7 @@ use crate::{
     runtime::{Editor, RecoveryStatus},
 };
 
-pub use crate::browser::can_start_standalone;
+pub use crate::browser::{can_start_standalone, host_toolbar_active, install_host_toolbar};
 pub use crate::runtime::{EditorModal, download_recovery_file};
 
 pub struct BrowserEditor {

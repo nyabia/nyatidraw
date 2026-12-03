@@ -90,7 +90,7 @@ impl EditorView {
                 })
     }
 
-    fn enabled_panel(&self, panel: PanelKind) -> bool {
+    pub(super) fn enabled_panel(&self, panel: PanelKind) -> bool {
         self.host.panel_visible(match panel {
             PanelKind::Tools => "tools",
             PanelKind::Brush | PanelKind::BrushSizes | PanelKind::ToolProperties => "brush",

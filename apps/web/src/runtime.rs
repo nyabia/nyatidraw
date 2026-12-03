@@ -1291,11 +1291,17 @@ impl Editor {
             let result = JsFuture::from(write).await;
             self.copying_png.set(false);
             match result {
-                Ok(_) => self.report(if self.read(|runtime| runtime.project_epoch) == Some(epoch) {
-                    "PNG를 복사했습니다. 돌아가서 붙여넣으세요."
-                } else {
-                    "이전 그림의 PNG를 복사했습니다. 돌아가서 붙여넣으세요."
-                }),
+                Ok(_) => {
+                    let message = if self.read(|runtime| runtime.project_epoch) == Some(epoch) {
+                        "PNG를 복사했습니다. 돌아가서 붙여넣으세요."
+                    } else {
+                        "이전 그림의 PNG를 복사했습니다. 돌아가서 붙여넣으세요."
+                    };
+                    self.report(message);
+                    if browser::host_toolbar_active() {
+                        self.warn(message);
+                    }
+                }
                 Err(error) => self.warn(format!(
                     "PNG 복사에 실패했습니다. 브라우저 권한을 확인하거나 PNG 내려받기를 이용해주세요: {}",
                     browser::error_text(&error)

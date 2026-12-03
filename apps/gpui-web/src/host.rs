@@ -19,7 +19,8 @@ use nyatidraw_editor_ui::{
 };
 use nyatidraw_input::{CanvasInputMode, PressurePreset};
 use nyatidraw_web::host::{
-    BrowserEditor, EditorModal, can_start_standalone, download_recovery_file,
+    BrowserEditor, EditorModal, can_start_standalone, download_recovery_file, host_toolbar_active,
+    install_host_toolbar,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -36,8 +37,10 @@ extern "C" {
         modal: &str,
         ready: bool,
         busy: bool,
-        hosted: bool,
+        integration_bar: bool,
     );
+    fn prompt_clipboard();
+    fn dismiss_host_action();
     fn display_recovery(description: &str, available: bool);
     fn display_picker(x: f64, y: f64, image: Option<String>, color: Option<String>, visible: bool);
     fn startup_error(error: &str);
@@ -53,6 +56,7 @@ struct WebSession {
     host: Rc<WebHost>,
     view: Entity<EditorView>,
     window: gpui_kit::AnyWindowHandle,
+    _host_toolbar: Closure<dyn Fn(String)>,
 }
 
 struct WebHost {
@@ -169,6 +173,9 @@ impl EditorHost for WebHost {
     fn panel_visible(&self, key: &str) -> bool {
         panel_visible(key)
     }
+    fn supports_compact_workspace(&self) -> bool {
+        true
+    }
     fn document_canvas_visible(&self, visible: bool) {
         show_canvas(visible);
     }
@@ -221,7 +228,7 @@ fn schedule_refresh() {
                 modal,
                 editor.ready(),
                 editor.busy(),
-                editor.hosted(),
+                editor.hosted() && !host_toolbar_active(),
             );
             display_recovery(editor.recovery_description(), editor.recovery_available());
             if let Some(picker) = editor.picker() {
@@ -256,6 +263,7 @@ pub fn canvas_key(key: String, modifiers: u8, repeat: bool) -> bool {
             host,
             view,
             window: handle,
+            ..
         }) = editor
         else {
             return false;
@@ -297,6 +305,26 @@ pub fn canvas_key(key: String, modifiers: u8, repeat: bool) -> bool {
     })
 }
 
+fn host_toolbar_action(command: &str) {
+    EDITOR.with_borrow(|state| {
+        let Some(WebSession { host, .. }) = state else {
+            return;
+        };
+        let editor = &host.editor;
+        if !editor.ready() || editor.busy() || editor.modal().is_some() {
+            return;
+        }
+        dismiss_host_action();
+        match command {
+            "request-complete" => editor.complete(),
+            "request-project-download" => editor.save(),
+            "request-png-download" => editor.export_png(),
+            "request-png-copy" => prompt_clipboard(),
+            _ => {}
+        }
+    });
+}
+
 #[wasm_bindgen]
 pub fn browser_action(action: &str, width: u32, height: u32) {
     EDITOR.with_borrow(|state| {
@@ -320,6 +348,15 @@ pub fn browser_action(action: &str, width: u32, height: u32) {
             ("save", None) if editor.hosted() && editor.ready() => editor.save(),
             ("png", None) if editor.hosted() && editor.ready() => editor.export_png(),
             ("copy", None) if editor.hosted() && editor.ready() => editor.copy_png(),
+            ("host-copy", None) if host_toolbar_active() && editor.ready() => {
+                dismiss_host_action();
+                editor.copy_png();
+            }
+            ("host-png", None) if host_toolbar_active() && editor.ready() => {
+                dismiss_host_action();
+                editor.export_png();
+            }
+            ("dismiss-host-action", _) => dismiss_host_action(),
             ("close", Some(_)) => editor.close_modal(),
             ("create", Some(EditorModal::NewDocument)) => editor.new_document(width, height),
             ("replace", Some(EditorModal::ReplaceDocument)) => editor.accept_replacement(),
@@ -361,11 +398,16 @@ pub fn run() -> Result<(), JsValue> {
             cx.new(|cx| EditorView::new(host.clone(), window, cx))
         }) {
             Ok((window_handle, view)) => {
+                let host_toolbar = Closure::<dyn Fn(String)>::new(|command: String| {
+                    host_toolbar_action(&command);
+                });
+                install_host_toolbar(host_toolbar.as_ref().unchecked_ref());
                 EDITOR.with_borrow_mut(|state| {
                     *state = Some(WebSession {
                         host,
                         view,
                         window: window_handle,
+                        _host_toolbar: host_toolbar,
                     });
                 });
                 schedule_refresh();

@@ -9,18 +9,38 @@
   <style>
     * { box-sizing: border-box }
     html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #25252a; color: #eee; font: 14px system-ui, sans-serif }
-    body.hosted { padding-bottom: 46px }
+    body { --footer-height: 0px }
+    body.hosted { --footer-height: calc(46px + env(safe-area-inset-bottom, 0px)); padding-bottom: var(--footer-height) }
     [hidden] { display: none !important }
     #drawing-canvas-slot { position: fixed; overflow: hidden; z-index: 1; touch-action: none }
+    #drawing-canvas-slot[data-hidden] { visibility: hidden; pointer-events: none }
     #drawing-canvas-slot[data-dock-drag] { pointer-events: none }
     #drawing-canvas { width: 100%; height: 100%; display: block; touch-action: none; outline: none }
     #startup-status, #notice, #integration { position: fixed; z-index: 2; padding: 8px 12px; background: #24252a }
     #recovery-status { position: fixed; right: 8px; bottom: 5px; z-index: 2; color: #aaa; background: #24252acc; padding: 3px 7px; border-radius: 4px; font-size: 11px; pointer-events: none }
     .hosted #recovery-status { bottom: 50px }
+    #recovery-status { max-width: calc(100% - 16px) }
     #startup-status { inset: 50% auto auto 50%; transform: translate(-50%,-50%); max-width: 90vw }
-    #notice { bottom: 4px; left: 4px; max-width: min(640px,95vw) }
-    .hosted #notice { bottom: 48px }
-    #integration { bottom: 0; right: 0; left: 0; height: 46px; display: flex; gap: 8px; justify-content: flex-end }
+    #notice { bottom: 26px; left: 4px; max-width: min(640px,95vw) }
+    .hosted #notice { bottom: 72px }
+    #integration { bottom: 0; right: 0; left: 0; height: var(--footer-height); display: flex; gap: 8px; justify-content: flex-end; padding: 8px max(12px, env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)) }
+    #integration button { flex-shrink: 0; white-space: nowrap }
+    #host-action { position: fixed; top: max(56px, env(safe-area-inset-top)); right: max(8px, env(safe-area-inset-right)); z-index: 3; max-width: min(360px, calc(100% - 16px)); padding: 12px; border: 1px solid #61636a; border-radius: 6px; background: #24252a }
+    #host-action p { margin: 0 0 8px }
+    #host-action > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+    #host-action a { color: #acd6ff }
+    @media (max-width: 679px), (max-width: 1099px) and (max-height: 565px) {
+      #recovery-status, .hosted #recovery-status { top: max(4px, env(safe-area-inset-top)); right: max(8px, env(safe-area-inset-right)); bottom: auto }
+      body:has(#drawing-canvas-slot[data-hidden]) #recovery-status {
+        top: auto;
+        bottom: calc(56px + max(var(--footer-height), env(safe-area-inset-bottom)));
+      }
+      #notice, .hosted #notice { top: calc(26px + env(safe-area-inset-top)); left: max(4px, env(safe-area-inset-left)); bottom: auto }
+    }
+    @media (max-width: 560px) {
+      #integration { gap: 4px; padding: 3px max(4px, env(safe-area-inset-right)) calc(3px + env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left)); justify-content: start; overflow-x: auto }
+      #integration button { padding-inline: 5px; font-size: 12px }
+    }
     dialog { color: #eee; background: #2d2e34; border: 1px solid #61636a; padding: 20px; max-width: 92vw }
     dialog::backdrop { background: #0009 }
     dialog h2 { font-size: 18px; margin-top: 0 }
@@ -35,6 +55,15 @@
   <div id="recovery-status" hidden></div>
   <div id="startup-status" role="status"><span>편집기를 여는 중…</span> <button data-action="recovery" hidden>복구 원본 내려받기</button></div>
   <div id="notice" role="alert" hidden><span></span> <button data-action="dismiss-notice">닫기</button></div>
+  <aside id="host-action" aria-label="내보내기 안내" hidden>
+    <p aria-live="polite"></p>
+    <div>
+      <button data-action="host-copy" hidden>PNG 복사</button>
+      <button data-action="host-png" hidden>PNG 내려받기</button>
+      <a hidden>파일 내려받기</a>
+      <button data-action="dismiss-host-action">닫기</button>
+    </div>
+  </aside>
   <nav id="integration" aria-label="호스트 편집 명령" hidden>
     <button data-action="save">작업 파일</button><button data-action="png">PNG 내려받기</button><button data-action="copy">PNG 복사</button>
     <button data-action="request-cancel">취소</button><button data-action="complete">완료</button>
