@@ -1,6 +1,7 @@
 mod canvas_dialog;
 mod canvas_workspace;
 mod color_wheel;
+mod compact_workspace;
 mod controls;
 mod dock;
 mod panels;
@@ -81,6 +82,9 @@ pub trait EditorHost {
     fn panel_visible(&self, _key: &str) -> bool {
         true
     }
+    fn supports_compact_workspace(&self) -> bool {
+        false
+    }
     fn palette_pins(&self) -> [Option<[u8; 4]>; 10] {
         [None; 10]
     }
@@ -112,6 +116,8 @@ pub struct EditorView {
     dock_hint: Option<(PanelKind, DockPosition)>,
     compact_dock: bool,
     compact_panels: dock::CompactPanels,
+    compact_workspace: bool,
+    compact_page: compact_workspace::Page,
     canvas_drawn: bool,
     dismissed: Option<String>,
     menu: bool,
@@ -135,6 +141,8 @@ impl EditorView {
             dock_hint: None,
             compact_dock: false,
             compact_panels: dock::CompactPanels::default(),
+            compact_workspace: false,
+            compact_page: compact_workspace::Page::Canvas,
             canvas_drawn: false,
             epoch: host.project_epoch(),
             dismissed: None,
@@ -545,6 +553,16 @@ impl EditorView {
             }
             return;
         }
+        if self.compact_workspace
+            && self.compact_page != compact_workspace::Page::Canvas
+            && key == "escape"
+        {
+            self.compact_page = compact_workspace::Page::Canvas;
+            window.focus(&self.focus, cx);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if !(self.focus.is_focused(window)
             || self.wheel.has_keyboard_focus(window)
             || self.panels.frames_have_focus(window))
@@ -659,13 +677,22 @@ impl Render for EditorView {
             self.notice = None;
             self.dismissed = None;
             self.pending_dock_resize = None;
+            self.compact_page = compact_workspace::Page::Canvas;
         }
         self.poll_dock_resize();
         self.poll_page_result(window, cx);
         self.projection = Rc::new(self.host.snapshot());
         let state = self.projection.clone();
-        let width = f32::from(window.viewport_size().width);
-        self.compact_dock = width < self.dock_min_width(state.dock.root(), false);
+        let viewport = window.viewport_size();
+        let width = f32::from(viewport.width);
+        let height = f32::from(viewport.height);
+        self.compact_workspace = self.host.supports_compact_workspace()
+            && (width < 680. || (width < 1100. && height < 520.));
+        if !self.compact_workspace {
+            self.compact_page = compact_workspace::Page::Canvas;
+        }
+        self.compact_dock =
+            !self.compact_workspace && width < self.dock_min_width(state.dock.root(), false);
         self.canvas_drawn = false;
         if self.dismissed != state.edit.error {
             self.dismissed = None;
@@ -684,23 +711,34 @@ impl Render for EditorView {
             .overflow_hidden()
             .bg(rgb(0x232323))
             .text_color(rgb(0xf1f1f1))
-            .text_size(px(12.))
-            .when(self.host.panel_visible("toolbar"), |d| {
-                d.child(self.actions(state.dock.top(), window, cx))
-            })
-            .when(
-                self.compact_dock && !self.host.panel_visible("toolbar"),
-                |d| d.child(self.compact_dock_controls(cx)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .pt(px(4.))
-                    .child(self.dock_node(state.dock.root(), 1, width, window, cx)),
-            );
-        if self.timeline && !state.animation.frames.is_empty() {
+            .text_size(px(12.));
+        if self.compact_workspace {
+            let safe_area = window.insets().safe_area;
+            root = root
+                .pt(safe_area.top)
+                .pb(safe_area.bottom)
+                .pl(safe_area.left)
+                .pr(safe_area.right)
+                .child(self.compact_workspace(window, cx));
+        } else {
+            root = root
+                .when(self.host.panel_visible("toolbar"), |d| {
+                    d.child(self.actions(state.dock.top(), window, cx))
+                })
+                .when(
+                    self.compact_dock && !self.host.panel_visible("toolbar"),
+                    |d| d.child(self.compact_dock_controls(cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .pt(px(4.))
+                        .child(self.dock_node(state.dock.root(), 1, width, window, cx)),
+                );
+        }
+        if !self.compact_workspace && self.timeline && !state.animation.frames.is_empty() {
             root = root.child(panels::animation(self, window, cx));
         }
         self.host.document_canvas_visible(

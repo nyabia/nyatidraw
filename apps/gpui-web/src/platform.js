@@ -3,6 +3,11 @@ const status = document.getElementById("startup-status");
 const dialog = document.getElementById("project-dialog");
 const bar = document.getElementById("integration");
 const noticeBox = document.getElementById("notice");
+const hostAction = document.getElementById("host-action");
+const copy = hostAction.querySelector('[data-action="host-copy"]');
+const png = hostAction.querySelector('[data-action="host-png"]');
+const download = hostAction.querySelector("a");
+let downloadExpiry;
 let previousBounds = "";
 let previousModal = "";
 
@@ -15,9 +20,10 @@ export function position_canvas(x, y, width, height) {
 }
 
 export function show_canvas(visible) {
-  if (slot.hidden === !visible) return;
+  if (slot.hasAttribute("data-hidden") === !visible) return;
   if (!visible) slot.querySelector("canvas")?.dispatchEvent(new Event("nyati-hide-canvas"));
-  slot.hidden = !visible;
+  // Zoom controls need the drawing surface bounds while its panel is hidden.
+  slot.toggleAttribute("data-hidden", !visible);
 }
 
 export function canvas_dock_drag(active) {
@@ -33,6 +39,39 @@ export function startup_error(text) {
   status.hidden = false;
   status.querySelector("span").textContent = text;
 }
+
+export function dismiss_host_action() {
+  clearTimeout(downloadExpiry);
+  download.removeAttribute("href");
+  hostAction.hidden = true;
+}
+
+export function prompt_clipboard() {
+  const policy = document.permissionsPolicy ?? document.featurePolicy;
+  const available = navigator.clipboard?.write && typeof ClipboardItem !== "undefined" &&
+    (!policy?.features?.().includes("clipboard-write") || policy.allowsFeature("clipboard-write"));
+  hostAction.querySelector("p").textContent = available
+    ? "브라우저가 복사를 허용하려면 편집기에서 PNG 복사를 눌러주세요."
+    : "이 브라우저나 페이지에서 이미지 복사가 허용되지 않습니다. PNG를 내려받아 주세요.";
+  copy.hidden = !available;
+  png.hidden = false;
+  download.hidden = true;
+  hostAction.hidden = false;
+  (available ? copy : png).focus({ preventScroll: true });
+}
+
+document.addEventListener("nyati-download-link", ({ detail: { url, filename } }) => {
+  dismiss_host_action();
+  hostAction.querySelector("p").textContent = "다운로드가 시작되지 않으면 아래 링크를 눌러주세요.";
+  copy.hidden = true;
+  png.hidden = true;
+  download.href = url;
+  download.download = filename;
+  download.textContent = `${filename} 내려받기`;
+  download.hidden = false;
+  hostAction.hidden = false;
+  downloadExpiry = setTimeout(dismiss_host_action, 60000);
+});
 
 export function display_recovery(description, available) {
   slot.setAttribute("aria-description", description);
@@ -54,11 +93,11 @@ export function display_picker(x, y, image, color, visible) {
   picker.querySelector("span").textContent = color || "투명";
 }
 
-export function display_status(text, notice, modal, ready, busy, hosted) {
+export function display_status(text, notice, modal, ready, busy, integrationBar) {
   status.hidden = ready;
   if (!ready) status.querySelector("span").textContent = text;
-  bar.hidden = !hosted;
-  document.body.classList.toggle("hosted", hosted);
+  bar.hidden = !integrationBar;
+  document.body.classList.toggle("hosted", integrationBar);
   for (const control of bar.querySelectorAll("button")) control.disabled = !ready || busy;
   noticeBox.hidden = !notice;
   if (notice) noticeBox.querySelector("span").textContent = notice;

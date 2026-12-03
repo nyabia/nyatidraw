@@ -268,14 +268,18 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
         matches!(key, Thumbnail::Frame(_) | Thumbnail::Brush) || live_targets.contains(&key)
     });
     let selected = selected_layer(ui.view, p);
+    let compact = ui.view.compact_workspace;
     let mut panel = column().child(
-        row().children(
+        row().when(compact, |d| d.flex_wrap()).children(
             [
                 ("레이어 추가", LayerCommand::AddRaster),
                 ("그룹 추가", LayerCommand::AddGroup),
                 ("흰 배경", LayerCommand::AddWhiteBackground),
             ]
-            .map(|(label, cmd)| ui.button(label, EditorCommand::Layer(cmd), false, enabled)),
+            .map(|(label, cmd)| {
+                ui.button(label, EditorCommand::Layer(cmd), false, enabled)
+                    .when(compact, |button| button.min_h(px(44.)))
+            }),
         ),
     );
     let mut hidden_below = None;

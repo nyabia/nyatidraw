@@ -24,6 +24,10 @@ extern "C" {
     pub fn begin_integration() -> Promise;
     #[wasm_bindgen(js_name = integrationInitialized)]
     pub fn integration_initialized();
+    #[wasm_bindgen(js_name = installHostToolbar)]
+    pub fn install_host_toolbar(handler: &Function);
+    #[wasm_bindgen(js_name = hostToolbarActive)]
+    pub fn host_toolbar_active() -> bool;
     #[wasm_bindgen(js_name = integrationError)]
     pub fn integration_error(message: &str);
     #[wasm_bindgen(js_name = integrationSend)]

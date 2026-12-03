@@ -87,9 +87,11 @@ const options = {
 
 `white`는 편집 가능한 흰색 래스터 레이어 `White`를 맨 아래에 만들고, 그 위의 투명한 `Layer 1`을 선택한다. `transparent`는 기존처럼 투명 레이어 하나를 만든다. 배경도 브라우저의 레이어·타일 한도를 사용한다. 복구된 그림의 크기·레이어에는 이 옵션이 적용되지 않는다.
 
-전체 패널은 가급적 1280×900 정도의 공간을 제공한다. 720px 안팎의 작은 임베드에는
-도구·색상처럼 필요한 패널만 남기거나 캔버스 전용 구성을 권장한다. 패널 숨김은 UI 설정이지
-기능 접근 권한이나 보안 경계가 아니다. 실제 확인 범위는 [연동 검증 기록](measurements/web-integration.md)을 참고한다.
+넓은 화면에서는 도킹 패널을 쓴다. 좁거나 낮은 브라우저 창에서는 캔버스부터 열리고,
+도구·브러시·색상·레이어 버튼으로 각 화면을 열 수 있다. 같은 버튼이나 **그림으로**를
+누르면 캔버스로 돌아온다. 하단 **더 보기**에서 확대·축소하거나 그림을 화면에 맞춘다.
+확대된 그림을 이동하려면 **도구 → 화면 이동**을 선택한 뒤 캔버스 위를 손가락으로 끈다.
+이어서 펜이나 브러시를 다시 선택하면 그리기를 계속할 수 있다. 패널 숨김은 UI 설정이지 보안 경계가 아니다.
 
 ## 호스팅과 보안
 
@@ -105,4 +107,18 @@ SDK와 편집기 간 메시지는 `{channel:"nyatidraw",version:1,session,type,.
 
 - 검증된 `ready.supportsRecovery === true`일 때만 `init` 최상위에 `recoveryKey`를 전달한다. 키는 URL·로그·PNG에 넣지 않는다. 키를 생략하면 항상 새 그림으로 시작한다.
 - 검증된 `ready.supportsCanvasBackground === true`일 때만 `init.config.canvas.background`를 전달한다. 이전 편집기에는 SDK가 이 옵션을 보내지 않는다.
+- 상단 통합 도구 모음을 직접 구현한 iframe 호스트는 검증된 `ready.supportsHostToolbar === true`를 받은 경우에만 `init.config.hostToolbar: true`를 보낸다. 편집기의 하단 통합 바와 그 공간이 함께 사라진다. 생략하거나 `false`이면 기존 바를 유지한다. SDK와 팝업은 이 옵션을 사용하지 않는다.
+- `initialized.capabilities`를 확인한 뒤 같은 v1 메시지 형식으로 아래 명령을 보낸다. **닫기**와 작업 종료 확인은 호스트가 제공한다. 초기화 전, 완료 응답 대기 중, 확인 창이 열려 있거나 세션이 종료된 상태의 명령은 처리하지 않는다.
 - 복구 세션에서 현재 `complete`의 `requestId`와 일치하는 `ack {requestId,attached:true}`만 저장본 정리를 시작한다. 실제 첨부가 끝났고 원래 초안에 붙은 것을 확인한 뒤에만 `attached:true`를 보낸다. 취소 ACK·오류·수신 확인에는 넣지 않는다. 호스트는 가급적 `closed`를 받은 뒤 편집기를 닫는다. 키를 보낸 세션의 Done 응답에 편집기는 최대 125초를 기다린다(SDK의 콜백 제한시간은 여전히 12초).
+
+| 기능 | 메시지 `type` | 동작 |
+| --- | --- | --- |
+| `host-complete` | `request-complete` | 기존 완료 버튼과 같은 `complete` → `ack` → `closed` |
+| `project-download` | `request-project-download` | 현재 작업을 NTDR로 내려받고 편집을 유지 |
+| `png-download` | `request-png-download` | 합성 PNG를 내려받고 편집을 유지 |
+| `png-copy` | `request-png-copy` | 편집기 안에 **PNG 복사**를 표시하고 사용자가 직접 누를 때 복사 |
+
+다운로드가 시작되지 않으면 편집기에 표시된 링크를 직접 누를 수 있다. 클립보드를 쓰는
+cross-origin iframe에는 `allow="clipboard-write"`를 위임한다. 브라우저가 정책 또는
+권한 때문에 PNG 쓰기를 막으면 복사되었다고 표시하지 않으며 PNG 내려받기를 이용할 수 있다.
+내려받기와 복사는 완료·첨부·복구 삭제를 일으키지 않는다.

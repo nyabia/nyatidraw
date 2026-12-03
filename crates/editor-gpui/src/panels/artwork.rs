@@ -37,94 +37,122 @@ const TOOLS: [(DrawingTool, &str); 13] = [
 ];
 
 pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {
+    let compact = ui.view.compact_workspace;
+    let first = if compact { 6 } else { 0 };
     column()
         .items_center()
+        .when(compact, |d| d.flex_row().flex_wrap())
         .gap_1()
-        .children(TOOLS.into_iter().map(|(tool, label)| {
-            let (icon, help) = match tool {
-                DrawingTool::Pencil => (IconName::Pencil, "연필 (B) · 필압으로 연필선 그리기"),
-                DrawingTool::Pen => (IconName::PenTool, "펜 (B) · 단단한 선 그리기"),
-                DrawingTool::Brush => (IconName::Paintbrush, "브러시 (B) · 부드러운 붓으로 칠하기"),
-                DrawingTool::Eraser => (IconName::Eraser, "지우개 (E) · 현재 레이어 지우기"),
-                DrawingTool::Eyedropper => (IconName::Pipette, "스포이트 (C) · 그림에서 색 채취"),
-                DrawingTool::Fill => (IconName::PaintBucket, "채우기 (F) · 연결된 영역 채우기"),
-                DrawingTool::Gradient => (IconName::Blend, "그라데이션 (F) · 끌어서 색 연결"),
-                DrawingTool::RectangleSelection => {
-                    (IconName::SquareDashed, "사각형 선택 (G) · 끌어서 영역 선택")
-                }
-                DrawingTool::Lasso => (IconName::Lasso, "올가미 (G) · 영역을 둘러싸서 선택"),
-                DrawingTool::Wand => (IconName::Wand, "마법봉 (G) · 색이 연결된 영역 선택"),
-                DrawingTool::MoveSelection => (
-                    IconName::Scaling,
-                    "자유 변형 (G) · 선택 영역 또는 레이어 변형",
-                ),
-                DrawingTool::MoveArtwork => (IconName::Move, "그림 이동 (G) · 그림 픽셀 이동"),
-                DrawingTool::Move => (IconName::Hand, "화면 이동 (G) · 보기 이동"),
-            };
-            let command = EditorCommand::Tool(ToolCommand::Select(tool));
-            let revision = p.revision;
-            let key = match tool {
-                DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush => "B",
-                DrawingTool::Eraser => "E",
-                DrawingTool::Fill | DrawingTool::Gradient => "F",
-                DrawingTool::Eyedropper => "C",
-                _ => "G",
-            };
-            let button = Button::new(label)
-                .compact()
-                .small()
-                .ghost()
-                .selected(p.drawing_tool == tool)
-                .toggled(p.drawing_tool == tool)
-                .tooltip(help)
-                .w(px(38.))
-                .h(px(36.))
-                .px_0()
-                .py_0()
-                .accessibility_label(label)
-                .disabled(
-                    p.edit.busy
-                        || p.animation.playing
-                        || p.edit
-                            .transform
-                            .as_ref()
-                            .is_some_and(|draft| !draft.can_commit)
-                        || p.edit.color_adjustment.is_some()
-                        || !ui.view.host.supports_command(&command),
-                )
-                .on_click(ui.cx.listener(move |view, _, window, cx| {
-                    window.focus(&view.focus, cx);
-                    view.send_at(revision, command.clone(), cx);
-                }));
-            match ToolIcons.load(icon.path().as_ref()) {
-                Ok(Some(bytes)) => button.child(
-                    div()
-                        .relative()
-                        .flex()
-                        .justify_center()
-                        .items_center()
-                        .w(px(32.))
-                        .h(px(30.))
-                        .child(svg().data(&bytes).size(px(21.)).text_color(rgb(0xf1f1f1)))
-                        .child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .right_0()
-                                .bg(rgb(0x454545))
-                                .text_color(rgb(0xf1f1f1))
-                                .text_size(px(10.))
-                                .line_height(px(12.))
-                                .px(px(2.))
-                                .child(key),
+        .children(
+            TOOLS[first..]
+                .iter()
+                .chain(&TOOLS[..first])
+                .map(|&(tool, label)| {
+                    let (icon, help) = match tool {
+                        DrawingTool::Pencil => {
+                            (IconName::Pencil, "연필 (B) · 필압으로 연필선 그리기")
+                        }
+                        DrawingTool::Pen => (IconName::PenTool, "펜 (B) · 단단한 선 그리기"),
+                        DrawingTool::Brush => {
+                            (IconName::Paintbrush, "브러시 (B) · 부드러운 붓으로 칠하기")
+                        }
+                        DrawingTool::Eraser => {
+                            (IconName::Eraser, "지우개 (E) · 현재 레이어 지우기")
+                        }
+                        DrawingTool::Eyedropper => {
+                            (IconName::Pipette, "스포이트 (C) · 그림에서 색 채취")
+                        }
+                        DrawingTool::Fill => {
+                            (IconName::PaintBucket, "채우기 (F) · 연결된 영역 채우기")
+                        }
+                        DrawingTool::Gradient => {
+                            (IconName::Blend, "그라데이션 (F) · 끌어서 색 연결")
+                        }
+                        DrawingTool::RectangleSelection => {
+                            (IconName::SquareDashed, "사각형 선택 (G) · 끌어서 영역 선택")
+                        }
+                        DrawingTool::Lasso => {
+                            (IconName::Lasso, "올가미 (G) · 영역을 둘러싸서 선택")
+                        }
+                        DrawingTool::Wand => (IconName::Wand, "마법봉 (G) · 색이 연결된 영역 선택"),
+                        DrawingTool::MoveSelection => (
+                            IconName::Scaling,
+                            "자유 변형 (G) · 선택 영역 또는 레이어 변형",
                         ),
-                ),
-                _ => button.label(label),
-            }
-        }))
+                        DrawingTool::MoveArtwork => {
+                            (IconName::Move, "그림 이동 (G) · 그림 픽셀 이동")
+                        }
+                        DrawingTool::Move => (IconName::Hand, "화면 이동 (G) · 보기 이동"),
+                    };
+                    let command = EditorCommand::Tool(ToolCommand::Select(tool));
+                    let revision = p.revision;
+                    let key = match tool {
+                        DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush => "B",
+                        DrawingTool::Eraser => "E",
+                        DrawingTool::Fill | DrawingTool::Gradient => "F",
+                        DrawingTool::Eyedropper => "C",
+                        _ => "G",
+                    };
+                    let button = Button::new(label)
+                        .compact()
+                        .small()
+                        .ghost()
+                        .selected(p.drawing_tool == tool)
+                        .toggled(p.drawing_tool == tool)
+                        .tooltip(help)
+                        .w(px(if compact { 92. } else { 38. }))
+                        .h(px(if compact { 44. } else { 36. }))
+                        .px_0()
+                        .py_0()
+                        .accessibility_label(label)
+                        .disabled(
+                            p.edit.busy
+                                || p.animation.playing
+                                || p.edit
+                                    .transform
+                                    .as_ref()
+                                    .is_some_and(|draft| !draft.can_commit)
+                                || p.edit.color_adjustment.is_some()
+                                || !ui.view.host.supports_command(&command),
+                        )
+                        .on_click(ui.cx.listener(move |view, _, window, cx| {
+                            window.focus(&view.focus, cx);
+                            view.send_at(revision, command.clone(), cx);
+                        }));
+                    if compact {
+                        return button.label(label);
+                    }
+                    match ToolIcons.load(icon.path().as_ref()) {
+                        Ok(Some(bytes)) => button.child(
+                            div()
+                                .relative()
+                                .flex()
+                                .justify_center()
+                                .items_center()
+                                .w(px(32.))
+                                .h(px(30.))
+                                .child(svg().data(&bytes).size(px(21.)).text_color(rgb(0xf1f1f1)))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .right_0()
+                                        .bg(rgb(0x454545))
+                                        .text_color(rgb(0xf1f1f1))
+                                        .text_size(px(10.))
+                                        .line_height(px(12.))
+                                        .px(px(2.))
+                                        .child(key),
+                                ),
+                        ),
+                        _ => button.label(label),
+                    }
+                }),
+        )
 }
 
 pub(super) fn sizes(ui: &PanelUi, p: &UiProjection) -> Div {
+    let compact = ui.view.compact_workspace;
     let size_button = |size: u16, recent: bool| {
         let value = f32::from(size) / 10.;
         let diameter = (2. + value.sqrt() * 1.7).clamp(3., 20.);
@@ -164,7 +192,13 @@ pub(super) fn sizes(ui: &PanelUi, p: &UiProjection) -> Div {
             .selected(size == p.brush_size_tenths)
             .flex_1()
             .min_w_0()
-            .h(px(if recent { 40. } else { 32. }))
+            .h(px(if compact {
+                44.
+            } else if recent {
+                40.
+            } else {
+                32.
+            }))
             .p_0()
             .border_1()
             .border_color(if size == p.brush_size_tenths {
@@ -189,7 +223,7 @@ pub(super) fn sizes(ui: &PanelUi, p: &UiProjection) -> Div {
             recent.child(
                 div()
                     .flex_1()
-                    .h(px(40.))
+                    .h(px(if compact { 44. } else { 40. }))
                     .border_b_1()
                     .border_color(rgb(0x767676)),
             )
@@ -598,7 +632,8 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
             d.child(
                 div()
                     .w_full()
-                    .h(px(48.))
+                    .h(px(if ui.view.compact_workspace { 86. } else { 48. }))
+                    .overflow_hidden()
                     .bg(rgb(0xf4f4f4))
                     .child(image.size_full()),
             )
