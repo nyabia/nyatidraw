@@ -1,6 +1,7 @@
 //! Actual adapter/actor acceptance, excluded from ordinary headless test runs.
 use super::*;
 use nyatidraw_api::{AffineTransform, HistoryCommand, TransformCommand};
+use nyatidraw_paint_cpu::{EditLimits, transform_selection_affine};
 use std::time::Duration;
 
 const VIEW: [u32; 2] = [640, 480];
@@ -60,6 +61,57 @@ fn compare_gpu(canvas: &ActiveCanvas, expected: &TileSnapshot, checked: &BTreeSe
             assert!(
                 expected.iter().all(|&value| value == 0),
                 "nonempty tile missing from GPU: {key:?}"
+            );
+        }
+    }
+}
+
+#[track_caller]
+fn compare_affine_composite(
+    canvas: &mut ActiveCanvas,
+    expected: &TileSnapshot,
+    checked: &BTreeSet<TileKey>,
+) {
+    canvas
+        .scene
+        .render_viewport(ViewportTransform {
+            revision: 1,
+            window_origin_physical: Point { x: 0.0, y: 0.0 },
+            physical_size: VIEW,
+            dpi_scale: 1.0,
+            pan: Point { x: 200.0, y: 100.0 },
+            zoom: 1.0,
+            rotation_radians: 0.0,
+            mirrored_horizontal: false,
+        })
+        .unwrap();
+    for key in checked {
+        let actual = canvas
+            .scene
+            .readback_resident_group_tile(ROOT_GROUP, key.coordinate())
+            .unwrap();
+        let expected = expected.get(*key).map_or(
+            &TRANSPARENT_HISTORY_TILE[..],
+            nyatidraw_tiles::TileObject::pixels,
+        );
+        if let Some(actual) = actual {
+            assert_eq!([actual.width, actual.height], [128; 2]);
+            if let Some((at, (gpu, cpu))) = actual
+                .pixels
+                .iter()
+                .zip(expected)
+                .enumerate()
+                .find(|(_, (a, b))| a.abs_diff(**b) > 1)
+            {
+                panic!(
+                    "wrong composited affine pixel at {key:?} byte {at}: GPU {gpu}, CPU {cpu}, pose {:?}",
+                    canvas.stroke.transform_projection
+                );
+            }
+        } else {
+            assert!(
+                expected.iter().all(|&value| value == 0),
+                "missing affine output at {key:?}"
             );
         }
     }
@@ -282,6 +334,7 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
         })
         .unwrap();
     settle(&mut canvas);
+    let selection = canvas.selection.clone().unwrap();
     dispatch(&mut canvas, TransformCommand::Begin);
     for command in [
         EditorCommand::Project(ProjectCommand::Save),
@@ -341,6 +394,10 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
             .offset_milli,
         [3000, 2000]
     );
+    assert!(
+        canvas.scene.has_affine_preview(),
+        "native gesture did not use the affine shader"
+    );
     assert_eq!(canvas.cpu_tiles, before_cpu);
     // A preview already executing must be discarded before its cancellation
     // response, while preserving the source selection and durable artwork.
@@ -364,25 +421,65 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
     assert_eq!(canvas.cpu_tiles, before_cpu);
     dispatch(&mut canvas, TransformCommand::Begin);
     let chosen = AffineTransform {
-        offset_milli: [132_000, 7000],
+        offset_milli: [266_000, 7000],
         scale_ppm: [1_500_000, 750_000],
         rotation_millidegrees: 27_000,
         ..Default::default()
     };
     dispatch(&mut canvas, TransformCommand::Preview(chosen));
-    let preview = canvas.transform_display.as_ref().unwrap().clone();
+    let expected = |pose: AffineTransform| {
+        transform_selection_affine(
+            &before,
+            &tree,
+            LIVE_LAYER,
+            &selection,
+            &pose,
+            EditLimits::default(),
+        )
+        .unwrap()
+        .paint
+        .after
+    };
+    let preview = expected(chosen);
     checked.extend(preview.iter().map(|(key, _)| key));
     assert_ne!(preview, before);
+    assert!(
+        canvas.scene.has_affine_preview(),
+        "signed destination must use the affine shader"
+    );
+    assert_eq!(canvas.transform_display.as_ref(), Some(&before));
+    assert!(Arc::ptr_eq(canvas.selection.as_ref().unwrap(), &selection));
     assert_eq!(
         canvas.cpu_tiles, before_cpu,
         "preview overwrote durable CPU cache"
     );
-    compare_gpu(&canvas, &preview, &checked);
+    compare_gpu(&canvas, &before, &checked);
+    compare_affine_composite(&mut canvas, &preview, &checked);
     dispatch(&mut canvas, TransformCommand::Cancel);
     assert_eq!(canvas.cpu_tiles, before_cpu);
     assert_eq!(canvas.selection.as_deref(), Some(selection.as_ref()));
     assert!(canvas.transform_display.is_none());
     compare_gpu(&canvas, &before, &checked);
+    compare_affine_composite(&mut canvas, &before, &checked);
+
+    dispatch(&mut canvas, TransformCommand::Begin);
+    dispatch(&mut canvas, TransformCommand::Preview(chosen));
+    // This pose is inside the CPU budget but exceeds the shader's scale range.
+    let unsupported = AffineTransform {
+        scale_ppm: [17_000_000, 1_000_000],
+        ..AffineTransform::default()
+    };
+    dispatch(&mut canvas, TransformCommand::Preview(unsupported));
+    assert!(!canvas.scene.has_affine_preview());
+    let fallback = expected(unsupported);
+    checked.extend(fallback.iter().map(|(key, _)| key));
+    assert_eq!(canvas.transform_display.as_ref(), Some(&fallback));
+    compare_gpu(&canvas, &fallback, &checked);
+    compare_affine_composite(&mut canvas, &fallback, &checked);
+    dispatch(&mut canvas, TransformCommand::Cancel);
+    assert_eq!(canvas.cpu_tiles, before_cpu);
+    compare_gpu(&canvas, &before, &checked);
+
     dispatch(&mut canvas, TransformCommand::Begin);
     canvas
         .enqueue_free_transform(TransformCommand::Preview(AffineTransform {
@@ -432,14 +529,22 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
     // Revalidate the last valid display after a failed candidate before a tool
     // transition. The failure must never commit a stale invalid generation.
     dispatch(&mut canvas, TransformCommand::Begin);
-    dispatch(
-        &mut canvas,
-        TransformCommand::Preview(AffineTransform {
-            offset_milli: [1000, 0],
-            ..Default::default()
-        }),
-    );
-    let valid = canvas.transform_display.as_ref().unwrap().clone();
+    let correction = AffineTransform {
+        offset_milli: [1000, 0],
+        ..Default::default()
+    };
+    let valid = transform_selection_affine(
+        &preview,
+        &tree,
+        LIVE_LAYER,
+        canvas.selection.as_ref().unwrap(),
+        &correction,
+        EditLimits::default(),
+    )
+    .unwrap()
+    .paint
+    .after;
+    dispatch(&mut canvas, TransformCommand::Preview(correction));
     canvas
         .enqueue_free_transform(TransformCommand::Preview(AffineTransform {
             scale_ppm: [0, 1_000_000],

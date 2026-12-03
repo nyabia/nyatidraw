@@ -1,8 +1,9 @@
 //! Disposable GPU preview adoption and native transform interaction.
 use super::{
     ActiveCanvas, BTreeSet, CommandRejectReason, CpuSnapshotAdoption, DrawingTool, EditCommand,
-    LayerId, LayerTreeNode, PointerPhase, StrokePipeline, StylusSample, TRANSPARENT_HISTORY_TILE,
-    TileKey, WorkerRequest, empty_raster, next_layer_node_id, sync_channel,
+    LayerId, LayerTree, LayerTreeNode, PointerPhase, StrokePipeline, StylusSample,
+    TRANSPARENT_HISTORY_TILE, TileKey, TileSnapshot, TrySendError, WorkerRequest, empty_raster,
+    next_layer_node_id, sync_channel,
 };
 use nyatidraw_api::{AffineTransform, ToolCommand, TransformCommand, TransformProjection};
 use nyatidraw_brush::BrushEvaluator;
@@ -139,26 +140,26 @@ impl ActiveCanvas {
             return Err(CommandRejectReason::CommandQueueBusy);
         }
         self.ensure_artwork_command_idle()?;
-        if matches!(
+        let pasting = matches!(
             command,
-            TransformCommand::Begin
-                | TransformCommand::BeginGroup(_)
-                | TransformCommand::Paste
-                | TransformCommand::ImportRaster(_)
-        ) {
+            TransformCommand::Paste | TransformCommand::ImportRaster(_)
+        );
+        let starting = pasting
+            || matches!(
+                command,
+                TransformCommand::Begin | TransformCommand::BeginGroup(_)
+            );
+        if starting {
             if active || (self.stroke.transform_starting && command != TransformCommand::Begin) {
                 return Err(CommandRejectReason::CommandQueueBusy);
             }
-            if matches!(
-                command,
-                TransformCommand::Paste | TransformCommand::ImportRaster(_)
-            ) {
+            if pasting {
                 self.validate_provisional_layer_capacity()?;
             }
         } else if !active {
             return Err(CommandRejectReason::UnsupportedCommand);
         }
-        // An active transform admits pointer moves while a CPU preview is in
+        // An active transform admits pointer moves while a preview is in
         // flight. All those samples are routed exclusively to transform input.
         // Explicit Begin/Commit need a clean native phase boundary. A native
         // Begin has already claimed this contact exclusively for transform.
@@ -169,32 +170,58 @@ impl ActiveCanvas {
             return Err(CommandRejectReason::CommandQueueBusy);
         }
         let (reply, received) = sync_channel(1);
-        let starting = matches!(
-            command,
-            TransformCommand::Begin
-                | TransformCommand::BeginGroup(_)
-                | TransformCommand::Paste
-                | TransformCommand::ImportRaster(_)
-        );
-        let pasting = matches!(
-            command,
-            TransformCommand::Paste | TransformCommand::ImportRaster(_)
-        );
-        let result = self.enqueue_artwork(
-            WorkerRequest::Edit {
+        let request = match command {
+            TransformCommand::Preview(transform) if self.scene.has_affine_preview() => {
+                WorkerRequest::TransformPose {
+                    transform,
+                    target: self.active_layer,
+                    reply,
+                }
+            }
+            command => WorkerRequest::Edit {
                 command: EditCommand::FreeTransform(command),
                 target: self.active_layer,
                 reply,
             },
-            received,
-            None,
-        );
+        };
+        let result = self.enqueue_artwork(request, received, None);
         if result.is_ok() && starting {
             self.stroke.transform_starting = true;
             self.stroke.transform_paste = pasting;
             self.select_transform_tool();
         }
         result
+    }
+
+    pub(super) fn enqueue_transform_fallback(&mut self) -> bool {
+        let job = self
+            .artwork_job
+            .as_mut()
+            .expect("fallback owns the artwork job");
+        let Some(TransformCommand::Preview(transform)) = job.transform else {
+            unreachable!("only an affine pose can request CPU fallback");
+        };
+        let (reply, received) = sync_channel(1);
+        let request = WorkerRequest::Edit {
+            command: EditCommand::FreeTransform(TransformCommand::Preview(transform)),
+            target: self.active_layer,
+            reply,
+        };
+        if let Some(sender) = &self.stroke.materializer.sender {
+            match sender.try_send(request) {
+                Ok(()) => {
+                    job.received = received;
+                    job.transform_cpu_fallback = false;
+                    return true;
+                }
+                Err(TrySendError::Full(_)) => return false,
+                Err(TrySendError::Disconnected(_)) => {}
+            }
+        }
+        self.stroke
+            .live_ink
+            .publish_workspace_error("Artwork worker disconnected".into());
+        false
     }
 
     fn select_transform_tool(&mut self) {
@@ -370,37 +397,43 @@ impl ActiveCanvas {
     pub(super) fn install_transform_outcome(
         &mut self,
         outcome: crate::transform_worker::TransformOutcome,
+        command: Option<&TransformCommand>,
     ) -> Result<(), String> {
-        // Neither preview nor Cancel goes through durable snapshot adoption:
-        // cpu_tiles remains the last committed state throughout the draft.
-        let mut keys: BTreeSet<TileKey> = self.cpu_tiles.keys().copied().collect();
-        if let Some(previous) = &self.transform_display {
-            keys.extend(previous.iter().map(|(key, _)| key));
+        // CPU preview, Commit and Cancel replace pixels; detach the disposable
+        // shader before touching the base raster. A rejected fallback never
+        // reaches here, so the last accepted GPU pose remains displayed.
+        if self.scene.has_affine_preview() {
+            self.scene.end_affine_preview();
+            self.scene
+                .set_selection_overlay(self.selection_gpu.as_ref());
         }
-        keys.extend(outcome.tiles.iter().map(|(key, _)| key));
         let render_tree = self.animation.render_tree(&outcome.tree)?;
-        if self.scene.tree() != &render_tree {
-            self.scene
-                .replace_tree(render_tree)
-                .map_err(|e| format!("Transform display tree: {e:?}"))?;
-        }
-        self.scene
-            .replace_mask_tiles(&outcome.tiles)
-            .map_err(|error| format!("Transform masks: {error:?}"))?;
-        for key in keys {
-            if self.scene.tree().raster(key.layer).is_none() {
-                continue;
-            }
-            let pixels = outcome.tiles.get(key).map_or(
-                &TRANSPARENT_HISTORY_TILE[..],
-                nyatidraw_tiles::TileObject::pixels,
-            );
-            self.scene
-                .upload_closed_tile(key, pixels)
-                .map_err(|e| format!("Transform display pixels: {e:?}"))?;
+        if self.scene.tree() != &render_tree
+            || self
+                .transform_display
+                .as_ref()
+                .is_none_or(|previous| previous.root() != outcome.tiles.root())
+        {
+            self.install_transform_pixels(&outcome.tiles, render_tree)?;
         }
         self.active_layer = outcome.active_layer;
         self.stroke.live_ink.set_admission_layer(self.active_layer);
+        let pin_source = matches!(
+            command,
+            Some(
+                TransformCommand::Begin
+                    | TransformCommand::Paste
+                    | TransformCommand::ImportRaster(_)
+            )
+        ) && !self.stroke.pending_transform_cancel;
+        if pin_source && let Some(mask) = &outcome.selection {
+            self.scene.try_begin_affine_preview(
+                outcome.active_layer,
+                mask.origin(),
+                mask.dimensions(),
+                mask.coverage_bytes(),
+            );
+        }
         self.install_selection(outcome.selection)?;
         self.projection.stage_history(outcome.history);
         if outcome.committed {
@@ -421,6 +454,11 @@ impl ActiveCanvas {
         self.stroke.revalidating_transform = false;
         self.transform_display = active.then_some(outcome.tiles);
         self.stroke.transform_projection = outcome.projection;
+        if self.scene.has_affine_preview() {
+            // The guide follows the pose; don't draw the stationary source
+            // marching ants or upload a resampled coverage plane per move.
+            self.scene.set_selection_overlay(None);
+        }
         if active {
             self.drawing.select_tool(DrawingTool::MoveSelection);
             self.stroke.live_ink.set_navigation_tool(false);
@@ -439,6 +477,39 @@ impl ActiveCanvas {
             self.drawing.background_color,
         );
         self.latest_preview_generation.clear();
+        Ok(())
+    }
+
+    fn install_transform_pixels(
+        &mut self,
+        tiles: &TileSnapshot,
+        render_tree: LayerTree,
+    ) -> Result<(), String> {
+        let mut keys: BTreeSet<TileKey> = self.cpu_tiles.keys().copied().collect();
+        if let Some(previous) = &self.transform_display {
+            keys.extend(previous.iter().map(|(key, _)| key));
+        }
+        keys.extend(tiles.iter().map(|(key, _)| key));
+        if self.scene.tree() != &render_tree {
+            self.scene
+                .replace_tree(render_tree)
+                .map_err(|error| format!("Transform display tree: {error:?}"))?;
+        }
+        self.scene
+            .replace_mask_tiles(tiles)
+            .map_err(|error| format!("Transform masks: {error:?}"))?;
+        for key in keys {
+            if self.scene.tree().raster(key.layer).is_none() {
+                continue;
+            }
+            let pixels = tiles.get(key).map_or(
+                &TRANSPARENT_HISTORY_TILE[..],
+                nyatidraw_tiles::TileObject::pixels,
+            );
+            self.scene
+                .upload_closed_tile(key, pixels)
+                .map_err(|error| format!("Transform display pixels: {error:?}"))?;
+        }
         Ok(())
     }
 }

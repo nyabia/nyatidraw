@@ -8,7 +8,8 @@ use nyatidraw_api::{
 use nyatidraw_document::{LayerNode, LayerTree, LayerTreeNode};
 
 use nyatidraw_paint_cpu::{
-    AffineDraft, EditLimits, RasterFragment, SelectionMask, paste_fragment, selection_all,
+    AffineDraft, EditLimits, RasterFragment, SelectionMask, affine_preview_corners, paste_fragment,
+    selection_all,
 };
 
 use nyatidraw_tiles::{TILE_BYTE_LEN, TileSnapshot};
@@ -60,6 +61,7 @@ struct Transaction {
     displayed: TileSnapshot,
     displayed_selection: Arc<SelectionMask>,
     retained_bytes: u64,
+    gpu_pose: bool,
 }
 
 pub struct TransformOutcome {
@@ -102,6 +104,47 @@ impl TransformSession {
     #[must_use]
     pub fn target(&self) -> Option<LayerId> {
         self.draft.as_ref().map(|tx| tx.layer)
+    }
+
+    /// Stage only geometry; the caller presents this pose from the immutable GPU source.
+    /// No readback, save, mask traversal or raster resampling occurs here.
+    /// # Errors
+    /// Rejects stale artwork, unsupported layers and unrepresentable poses.
+    #[allow(clippy::ref_option)] // The guard compares the caller's pinned selection to the original.
+    pub fn preview_on_gpu(
+        &mut self,
+        transform: AffineTransform,
+        target: LayerId,
+        canvas: CanvasSpec,
+        tree: &LayerTree,
+        selection: &Option<Arc<SelectionMask>>,
+        store: &dyn TransformStore,
+    ) -> Result<TransformProjection, TransformError> {
+        let generation = self.next_generation()?;
+        let tx = self.draft.as_mut().ok_or_else(|| rejected("NoTransform"))?;
+        tx.projection.can_commit = false;
+        tx.guard(target, canvas, tree, selection, store)?;
+        if tx.layers.len() != 1 {
+            return Err(rejected("MultiLayerTransform"));
+        }
+        let p = &mut tx.projection;
+        let corners = affine_preview_corners(
+            p.origin,
+            p.size,
+            &transform,
+            tx.selection.dimensions(),
+            tx.source.len(),
+            tx.affine
+                .preview_budget(preview_limits(tx.retained_bytes)?)
+                .map_err(rejected)?,
+        )
+        .map_err(rejected)?;
+        p.corners_milli = corners_milli(corners);
+        p.generation = generation;
+        p.transform = transform;
+        p.can_commit = true;
+        tx.gpu_pose = true;
+        Ok(p.clone())
     }
 
     /// # Errors
@@ -277,7 +320,7 @@ impl TransformSession {
                     can_commit: true,
                 };
                 let displayed = result.paint.after.clone();
-                let displayed_selection = Arc::new(result.selection.clone());
+                let displayed_selection = Arc::clone(&mask);
                 self.draft = Some(Transaction {
                     pasted,
                     snapshot: session.current_snapshot(),
@@ -296,6 +339,7 @@ impl TransformSession {
                     displayed,
                     displayed_selection,
                     retained_bytes,
+                    gpu_pose: false,
                 });
             }
             TransformCommand::Preview(transform) => {
@@ -320,13 +364,31 @@ impl TransformSession {
                 tx.projection.can_commit = true;
                 tx.displayed = result.paint.after.clone();
                 tx.displayed_selection = Arc::new(result.selection.clone());
+                tx.gpu_pose = false;
             }
             TransformCommand::Commit { generation } => {
-                let tx = self.draft.as_ref().ok_or_else(|| rejected("NoTransform"))?;
-                if !tx.projection.can_commit {
+                let tx = self.draft.as_mut().ok_or_else(|| rejected("NoTransform"))?;
+                if !tx.projection.can_commit || generation != tx.projection.generation {
                     return Err(rejected("미리보기를 다시 갱신한 뒤 확정하세요."));
                 }
                 tx.guard(target, canvas, tree, selection, session)?;
+                if tx.gpu_pose {
+                    // Only a confirmed pose enters the deterministic tile journal and Undo.
+                    tx.projection.can_commit = false;
+                    let result = tx
+                        .affine
+                        .preview(
+                            generation,
+                            &tx.projection.transform,
+                            preview_limits(tx.retained_bytes)?,
+                        )
+                        .map_err(rejected)?;
+                    session
+                        .validate_preview(&result.paint.after, &tx.tree)
+                        .map_err(TransformError::Rejected)?;
+                    tx.gpu_pose = false;
+                    tx.projection.can_commit = true;
+                }
                 let result = tx
                     .affine
                     .prepare_commit(

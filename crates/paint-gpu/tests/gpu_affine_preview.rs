@@ -1,0 +1,304 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::collections::BTreeMap;
+
+use nyatidraw_api::{
+    AffineTransform, ContentRootId, GroupId, LayerBlendMode, LayerId, MaskId, TileCoordinate,
+    TransformProjection,
+};
+use nyatidraw_document::{GroupNode, LayerMask, LayerNode, LayerTree, LayerTreeNode};
+use nyatidraw_input::{Point, ViewportTransform};
+use nyatidraw_paint_cpu::{
+    EditLimits, SelectionMask, sample_display_pixel, transform_selection_affine,
+};
+use nyatidraw_paint_gpu::GpuCompositeScene;
+use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey, TileSnapshot};
+
+const PAGE: [u32; 2] = [278, 112];
+const ROOT: GroupId = GroupId(1);
+const GROUP: GroupId = GroupId(2);
+const UNDER: LayerId = LayerId(3);
+const INK: LayerId = LayerId(4);
+const CLIP: LayerId = LayerId(5);
+const OVER: LayerId = LayerId(6);
+const VIEW: ViewportTransform = ViewportTransform {
+    revision: 1,
+    window_origin_physical: Point { x: 0.0, y: 0.0 },
+    physical_size: [368, 176],
+    dpi_scale: 1.0,
+    pan: Point { x: 32.0, y: 24.0 },
+    zoom: 1.0,
+    rotation_radians: 0.0,
+    mirrored_horizontal: false,
+};
+
+fn raster(id: LayerId, opacity_u16: u16, clip_to_below: bool) -> LayerTreeNode {
+    LayerTreeNode::Raster(LayerNode {
+        id,
+        mask: (id == OVER).then_some(LayerMask {
+            id: MaskId(7),
+            enabled: true,
+            default_coverage: 210,
+        }),
+        alpha_locked: false,
+        clip_to_below,
+        blend_mode: if clip_to_below {
+            LayerBlendMode::Screen
+        } else {
+            LayerBlendMode::Normal
+        },
+        name: format!("Ink {id:?}"),
+        visible: true,
+        locked: false,
+        reference: false,
+        opacity_u16,
+        content_root: ContentRootId(0),
+        color_effect: None,
+    })
+}
+
+fn group(id: GroupId, opacity_u16: u16, children: Vec<LayerTreeNode>) -> GroupNode {
+    GroupNode {
+        id,
+        clip_to_below: false,
+        blend_mode: LayerBlendMode::Normal,
+        name: format!("Group {id:?}"),
+        visible: true,
+        opacity_u16,
+        children,
+    }
+}
+
+fn fixture() -> (LayerTree, TileSnapshot, SelectionMask) {
+    let tree = LayerTree::new(group(
+        ROOT,
+        u16::MAX,
+        vec![
+            raster(UNDER, u16::MAX, false),
+            LayerTreeNode::Group(group(
+                GROUP,
+                51_904,
+                vec![raster(INK, 52_883, false), raster(CLIP, 38_016, true)],
+            )),
+            raster(OVER, u16::MAX, false),
+        ],
+    ))
+    .unwrap();
+    let mut tiles = BTreeMap::<TileKey, Vec<u8>>::new();
+    let mut set = |layer, x: i32, y: i32, color: [u8; 4]| {
+        let key = TileKey {
+            layer,
+            mip: 0,
+            x: x.div_euclid(128),
+            y: y.div_euclid(128),
+        };
+        let at = usize::try_from(y.rem_euclid(128) * 128 + x.rem_euclid(128)).unwrap() * 4;
+        tiles.entry(key).or_insert_with(|| vec![0; TILE_BYTE_LEN])[at..at + 4]
+            .copy_from_slice(&color);
+    };
+    let mut coverage = [0; 21 * 13];
+    for y in 25_i32..34 {
+        for x in -8_i32..9 {
+            let at = usize::try_from((y - 23) * 21 + x + 10).unwrap();
+            let chroma = u8::try_from((x * 11 + y * 19).rem_euclid(95)).unwrap();
+            coverage[at] = match (x, y) {
+                (0, 29) => 105,
+                (_, _) if (x - y).rem_euclid(7) == 0 => 0,
+                (_, _) if chroma < 35 => 119,
+                _ => 255,
+            };
+            if (x + y).rem_euclid(5) != 0 {
+                set(INK, x, y, [chroma, 16, 126 - chroma, 151]);
+            }
+            set(UNDER, x, y, [0, 64, 0, 96]);
+        }
+    }
+    for x in 255..281 {
+        for y in 100..119 {
+            set(CLIP, x, y, [32, 14, 12, 45]);
+            set(UNDER, x, y, [24, 0, 17, 73]);
+            if x % 3 == 0 {
+                set(OVER, x, y, [7, 25, 44, 111]);
+            }
+        }
+    }
+    set(INK, 9, 31, [19, 33, 60, 91]);
+    set(INK, 266, 108, [27, 1, 0, 65]);
+    set(INK, 144, 13, [92, 21, 10, 112]);
+    (
+        tree,
+        TileSnapshot::from_tiles(tiles).unwrap(),
+        SelectionMask::from_coverage_at([-10, 23], [21, 13], &coverage).unwrap(),
+    )
+}
+
+fn projection(
+    generation: u64,
+    mask: &SelectionMask,
+    transform: AffineTransform,
+) -> TransformProjection {
+    let (origin, size) = mask.bounds_signed().unwrap();
+    TransformProjection {
+        generation,
+        transform,
+        origin,
+        size,
+        corners_milli: [[0; 2]; 4],
+        can_commit: true,
+    }
+}
+
+fn pixel(scene: &GpuCompositeScene, p: [i32; 2]) -> [u8; 4] {
+    let tile = TileCoordinate {
+        mip: 0,
+        x: p[0].div_euclid(128),
+        y: p[1].div_euclid(128),
+    };
+    let image = scene
+        .readback_resident_group_tile(ROOT, tile)
+        .unwrap()
+        .unwrap();
+    let at = usize::try_from(p[1].rem_euclid(128)).unwrap() * usize::try_from(image.width).unwrap()
+        + usize::try_from(p[0].rem_euclid(128)).unwrap();
+    image.pixels[at * 4..at * 4 + 4].try_into().unwrap()
+}
+
+fn assert_display(scene: &GpuCompositeScene, expected: &TileSnapshot, delta: u8) -> Vec<u8> {
+    let display = scene.readback_display().unwrap().unwrap();
+    let width = usize::try_from(display.width).unwrap();
+    for (at, actual) in display.pixels.chunks_exact(4).enumerate() {
+        let [x, y] = [
+            i32::try_from(at % width).unwrap() - 32,
+            i32::try_from(at / width).unwrap() - 24,
+        ];
+        if !((-20..25).contains(&x) && (12..49).contains(&y)
+            || (253..294).contains(&x) && (86..126).contains(&y)
+            || [x, y] == [144, 13])
+        {
+            continue;
+        }
+        let raw = sample_display_pixel(expected, scene.tree(), [x, y], None).unwrap();
+        let checker = (x.div_euclid(16) + y.div_euclid(16)) & 1 == 0;
+        let outside_x = (-x).max(x - 277);
+        let outside_y = (-y).max(y - 111);
+        if (1..=2).contains(&outside_x.max(outside_y)) {
+            assert_eq!(actual, [0, 0, 0, 255], "viewport page border at {x},{y}");
+            continue;
+        }
+        let background = match outside_x.max(outside_y) {
+            3.. => 0.035,
+            _ if checker => 0.72,
+            _ => 0.58,
+        };
+        for (actual, raw_channel) in actual.iter().zip(raw).take(3) {
+            let expected = (f64::from(raw_channel) + background * f64::from(255 - raw[3])).round();
+            assert!(
+                (f64::from(*actual) - expected).abs() <= f64::from(delta + 1),
+                "display mismatch at {x},{y}: {actual} vs {expected}; raw {raw:?}"
+            );
+        }
+        assert_eq!(actual[3], 255);
+    }
+    display.pixels
+}
+
+#[test]
+fn affine_preview_matches_committable_artwork_and_restores_cached_stack() {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default())
+            .await
+            .unwrap();
+        let info = adapter.get_info();
+        eprintln!("GPU affine parity: {} ({:?})", info.name, info.backend);
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+            .unwrap();
+        let (tree, before, mask) = fixture();
+        let mut scene = GpuCompositeScene::new(&device, &queue, PAGE, tree.clone()).unwrap();
+        for (key, tile) in before.iter() {
+            scene.upload_closed_tile(key, tile.pixels()).unwrap();
+        }
+        let begin = |scene: &mut GpuCompositeScene, layer| {
+            scene.try_begin_affine_preview(
+                layer,
+                mask.origin(),
+                mask.dimensions(),
+                mask.coverage_bytes(),
+            )
+        };
+        assert!(!begin(&mut scene, OVER));
+        assert!(begin(&mut scene, INK)); // captures cold signed originals, not an already-rendered root
+        scene.render_viewport(VIEW).unwrap();
+        let baseline = assert_display(&scene, &before, 0);
+        let first = AffineTransform {
+            offset_milli: [269_000, 79_000],
+            rotation_millidegrees: 90_000,
+            flip_x: true,
+            ..Default::default()
+        };
+        let second = AffineTransform {
+            offset_milli: [1_400, -875],
+            scale_ppm: [1_210_000, 845_000],
+            rotation_millidegrees: 31_500,
+            flip_x: false,
+            flip_y: true,
+        };
+        let third = AffineTransform {
+            flip_x: true,
+            ..Default::default()
+        };
+        let mut previous = baseline.clone();
+        for (i, transform, delta) in [(1, first, 0), (2, second, 1), (3, third, 0)] {
+            let cpu = transform_selection_affine(
+                &before,
+                &tree,
+                INK,
+                &mask,
+                &transform,
+                EditLimits::default(),
+            )
+            .unwrap();
+            assert!(scene.update_affine_preview(&projection(i, &mask, transform)));
+            let rebuilt = scene.render_viewport(VIEW).unwrap();
+            assert!(rebuilt.group_tiles_rebuilt > 0);
+            let display = assert_display(&scene, &cpu.paint.after, delta);
+            assert_ne!(display, previous, "pose must change observed pixels");
+            previous = display;
+            for point in [
+                [-5, 28],
+                [0, 29],
+                [7, 27],
+                [9, 31],
+                [144, 13],
+                [264, 111],
+                [270, 114],
+            ] {
+                let expected = sample_display_pixel(&cpu.paint.after, &tree, point, None).unwrap();
+                for (actual, expected) in pixel(&scene, point).into_iter().zip(expected) {
+                    assert!(
+                        actual.abs_diff(expected) <= delta,
+                        "raw pixel mismatch at {point:?}"
+                    );
+                }
+            }
+            assert_eq!(scene.render_viewport(VIEW).unwrap().group_tiles_rebuilt, 0);
+        }
+        assert!(
+            !scene.update_affine_preview(&projection(2, &mask, first)),
+            "stale generation"
+        );
+        let unsupported = AffineTransform {
+            offset_milli: [i64::MAX, 0],
+            ..Default::default()
+        };
+        assert!(!scene.update_affine_preview(&projection(4, &mask, unsupported)));
+        assert_eq!(scene.render_viewport(VIEW).unwrap().group_tiles_rebuilt, 0);
+        assert_eq!(scene.readback_display().unwrap().unwrap().pixels, previous);
+        scene.end_affine_preview();
+        assert!(scene.render_viewport(VIEW).unwrap().group_tiles_rebuilt > 0);
+        assert_eq!(scene.readback_display().unwrap().unwrap().pixels, baseline);
+    });
+}

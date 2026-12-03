@@ -420,10 +420,7 @@ fn successive_rotation_previews_erase_tiles_left_behind_without_editing_artwork(
     let source = original.iter().next().unwrap().0;
     doc.apply_edit(E::FreeTransform(T::Begin)).unwrap();
     let mut previous = doc.display_snapshot().clone();
-    for (offset_milli, rotation_millidegrees) in [
-        ([60_000, 0], 90_000),
-        ([0, 60_000], 270_000),
-    ] {
+    for (offset_milli, rotation_millidegrees) in [([60_000, 0], 90_000), ([0, 60_000], 270_000)] {
         let update = doc
             .apply_edit(E::FreeTransform(T::Preview(AffineTransform {
                 offset_milli,
@@ -445,6 +442,83 @@ fn successive_rotation_previews_erase_tiles_left_behind_without_editing_artwork(
     }
     doc.apply_edit(E::FreeTransform(T::Cancel)).unwrap();
     assert_eq!(doc.display_snapshot(), &original);
+}
+
+#[test]
+fn staged_gpu_transform_keeps_artwork_until_the_latest_pose_commits() {
+    use nyatidraw_api::{AffineTransform, EditCommand as E, TransformCommand as T};
+    const WIDTH: usize = 9;
+    let mut pixels = [0; WIDTH * 6 * 4];
+    let offset = |x, y| (y * WIDTH + x) * 4;
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let green = [0, 255, 0, 255];
+    pixels[offset(1, 1)..][..4].copy_from_slice(&red);
+    pixels[offset(4, 2)..][..4].copy_from_slice(&blue);
+    pixels[offset(8, 5)..][..4].copy_from_slice(&green);
+    let mut doc = WebDocument::import_rgba8(9, 6, &pixels).unwrap();
+    doc.apply_edit(E::SelectLasso {
+        vertices: vec![[0, 0], [6, 0], [6, 4], [0, 4]],
+    })
+    .unwrap();
+    let original = doc.snapshot().clone();
+    let selection = doc.selection().unwrap().clone();
+    let undo_len = doc.undo_len();
+    let first = AffineTransform {
+        offset_milli: [1_000, 0],
+        ..Default::default()
+    };
+    let last = AffineTransform {
+        offset_milli: [-2_000, 1_000],
+        rotation_millidegrees: 180_000,
+        ..Default::default()
+    };
+
+    doc.apply_edit(E::FreeTransform(T::Begin)).unwrap();
+    let earlier = doc.preview_transform_on_gpu(first).unwrap();
+    let cancelled = doc.preview_transform_on_gpu(last).unwrap();
+    assert!(cancelled.generation > earlier.generation);
+    assert_eq!(doc.display_snapshot(), &original);
+    assert_eq!(doc.snapshot(), &original);
+    assert!(matches!(
+        doc.export_rgba8(),
+        Err(WebError::StrokeInProgress)
+    ));
+    assert!(matches!(
+        doc.encode_portable(),
+        Err(WebError::StrokeInProgress)
+    ));
+    assert!(doc.undo().is_err());
+    doc.apply_edit(E::FreeTransform(T::Cancel)).unwrap();
+    assert_eq!(doc.export_rgba8().unwrap(), pixels);
+    assert_eq!(doc.selection(), Some(&selection));
+    assert_eq!(doc.undo_len(), undo_len);
+
+    doc.apply_edit(E::FreeTransform(T::Begin)).unwrap();
+    doc.preview_transform_on_gpu(first).unwrap();
+    let latest = doc.preview_transform_on_gpu(last).unwrap();
+    assert!(
+        doc.apply_edit(E::FreeTransform(T::Commit {
+            generation: cancelled.generation,
+        }))
+        .is_err()
+    );
+    let commit = E::FreeTransform(T::Commit {
+        generation: latest.generation,
+    });
+    assert!(doc.apply_edit(commit.clone()).unwrap().committed);
+    assert!(doc.apply_edit(commit).is_err());
+    assert_eq!(doc.undo_len(), undo_len + 1);
+    let mut expected = [0; WIDTH * 6 * 4];
+    expected[offset(2, 3)..][..4].copy_from_slice(&red);
+    expected[offset(8, 5)..][..4].copy_from_slice(&green);
+    assert_eq!(doc.export_rgba8().unwrap(), expected);
+    assert!(doc.snapshot().iter().any(|(key, _)| key.x < 0));
+
+    doc.undo().unwrap();
+    assert_eq!(doc.snapshot(), &original);
+    doc.redo().unwrap();
+    assert_eq!(doc.export_rgba8().unwrap(), expected);
 }
 
 #[test]

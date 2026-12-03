@@ -882,8 +882,7 @@ impl UiBackend for WebUiBackend {
                         nyatidraw_api::TransformCommand::BeginGroup(_)
                     )
                 );
-                self.editor
-                    .try_edit(|document| document.apply_edit(command))?;
+                self.editor.try_edit_command(command)?;
                 if begin_group {
                     if let Some(runtime) = self.editor.runtime.peek().borrow_mut().as_mut() {
                         runtime.selected_tool = DrawingTool::MoveSelection;
