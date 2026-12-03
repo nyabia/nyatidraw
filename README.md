@@ -1,8 +1,8 @@
 # NyatiDraw
 
-NyatiDraw는 Godot 프로젝트의 PNG를 빠르게 열고 수정하기 위한 Windows 우선
-래스터 드로잉 편집기입니다. 편집 가능한 `.ntdr` 프로젝트를 PNG 옆에 두고,
-저장 시 프로젝트의 내구성 있는 스냅샷과 PNG export를 별도 실패 영역으로 처리합니다.
+NyatiDraw는 게임을 만드는 도중 Godot 프로젝트의 PNG를 열어 러프를 그리고 바로 작업으로
+돌아가기 위한 Windows 우선 래스터 편집기입니다. 편집할 레이어와 복구 기록은 `.ntdr`에,
+게임에 쓸 그림은 바로 옆 PNG에 보관합니다. PNG 내보내기 실패가 저장된 프로젝트를 되돌리지는 않습니다.
 
 Windows x64 알파판을 배포하고 있습니다. 최신 게시 버전은
 [Releases](https://github.com/nyabia/nyatidraw/releases)에서 확인할 수 있습니다.
@@ -17,19 +17,16 @@ Linux/macOS 설치판·고급 텍스처/습식 브러시·벡터 기능은 후�
 `NyatiDraw-win-Setup.exe`를 실행합니다. 사용자 계정에 설치되며,
 시작 메뉴의 **NyatiDraw**로 실행합니다. 현재 Windows 게시자 서명은 없습니다.
 
-- 처음 실행하면 `%LOCALAPPDATA%\NyatiDraw\Sketchbook\작업 중.ntdr`를 엽니다.
-  이 기본 그림은 다음 실행에도 다시 열립니다.
+- 파일 없이 열면 최근에 사용한 그림을 이어 엽니다. 최근 그림이 없으면 로컬 Sketchbook에서 시작합니다.
 - **새 그림**은 파일 이름·경로를 정하지 않고 시작합니다. **열기**는 PNG 또는 `.ntdr`를 엽니다.
 - **저장**은 프로젝트를 저장하고 같은 이름의 PNG를 옆에 내보냅니다.
   PNG 옆에 `.ntdr`가 있으면 이후 열기에서 편집 가능한 프로젝트를 우선합니다.
 - 새 알파판을 받으면 **저장 후 업데이트**로 적용하고 현재 그림을 다시 엽니다.
   다운로드 실패 시 기존 앱은 계속 사용할 수 있습니다.
 
-공용 편집 화면 전환과 도킹·레이어·저장 조작의 변경 내용은
-[alpha.24 변경 기록](docs/releases/0.1.0-alpha.24.md)을 참고하세요.
-실제 펜/고주사율 하드웨어 검증과 설치·업데이트 검증은 별도입니다.
-고급 메시 변형과 물리 장치별 필기 감각은 별도 검토 범위입니다.
-자동 업데이트의 운영·검증 범위는 [배포 문서](docs/releasing.md)를 참고하세요.
+배포판에서 바뀐 동작은 [버전별 변경 기록](docs/releases/)에서 확인하세요.
+[alpha.25](docs/releases/0.1.0-alpha.25.md)는 작성창 안에서의 그림 복구를,
+[alpha.24](docs/releases/0.1.0-alpha.24.md)는 공용 GPUI 화면 전환을 설명합니다.
 
 ## 현재 구현 범위
 
@@ -38,7 +35,7 @@ Linux/macOS 설치판·고급 텍스처/습식 브러시·벡터 기능은 후�
 - Windows pointer/pen 입력과 WGPU live ink
 - 무한 작업공간 좌표와 출력 페이지 crop
 - sparse signed tiles, raster layer/group, undo/history
-- SQLite 기반 `.ntdr` 저장·재실행·복구
+- `.ntdr` 저장·재실행·복구 ([저장 형식](docs/project-format.md))
 - colocated PNG import/export와 single-instance activation
 - 사용자별 Windows 개발판 설치 및 `.ntdr`/PNG Open With 등록
 
@@ -93,14 +90,14 @@ UI와 플랫폼 어댑터의 경계는 [공용 GPUI 편집기 결정](docs/decis
 참고하세요. 자동 테스트는 작품 손상, 입력 전이 손실, 결정성, 히스토리 및 복구
 보장처럼 핵심 데이터 위험이 있는 로직에만 둡니다.
 
-## 프로젝트 상태
+## 더 읽기
 
-- 제품명: `NyatiDraw`
-- 프로젝트 확장자: `.ntdr`
-- 현재 우선순위: Godot 작업 중 PNG open → draw → save/export → pair reopen
-- Godot 전용 addon은 후속 범위입니다.
-
-로드맵은 [Godot 우선 스프린트 계획](docs/sprints/README.md)에 있습니다.
+| 알고 싶은 것 | 문서 |
+|---|---|
+| 왜 빠른 시작·종료, 자동 저장, GPU 편집을 우선하나? | [제품 원칙](PRODUCT.md) |
+| PNG를 고쳐 게임에 쓰고 나중에 다시 편집하려면? | [사용자 안내](https://nyabia.github.io/nyatidraw/docs/) |
+| 플랫폼별로 실제 확인한 범위는? | [지원표](docs/platform-support.md) |
+| 어떤 소스를 읽고 어디에 결정을 기록하나? | [개발 문서 지도](docs/README.md) |
 
 ## 라이선스
 

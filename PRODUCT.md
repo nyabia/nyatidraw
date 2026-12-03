@@ -4,80 +4,44 @@
 
 ## Platform
 
-Windows-first desktop, with a separately bounded browser edition using the same
-Dioxus editor UI, editing core and `.ntdr` format. Native macOS and Linux remain
-deferred. See [current priorities](docs/sprints/current-priorities.md) and
-[web support boundaries](docs/web-support.md).
+Windows-first; the experimental browser edition shares the editor UI and `.ntdr` format, not the operating system's file or pen APIs. See the [support table](docs/platform-support.md).
 
 ## Stack
 
-Rust workspace. Dioxus Desktop owns the WebView editor chrome while a native
-Windows child HWND owns raw pointer input and the wgpu canvas. The core document,
-brush, history, and project layers do not depend on the UI framework.
-
-## Users
-
-Primary user: a digital artist who wants to open a PNG beside a Godot project through the Windows image-opening workflow, draw immediately with a pressure-sensitive pen, and save both the paired editable source and a game-ready export without manual synchronization.
-
-The active workflow also covers illustration practice: rough sketch, shape
-correction, linework, flat color and shading. A public Windows alpha and a web
-experimental edition exist; publication is not a claim of production readiness.
-Vector layers, animation and timelapse remain later work.
+Rust. GPUI provides the editing controls; separate hosts connect input and wgpu to the artwork. Document, brush, history and project formats do not belong to the UI framework.
 
 ## Product Purpose
 
-NyatiDraw is a cross-platform raster-first drawing application built for low startup latency, low ink latency, and dependable save/export behavior. Opening an empty project file initializes it; saving durably records the editable project and schedules its colocated export; closing waits only for the latest required durable work.
+NyatiDraw is for making **draft-quality game art without breaking the flow of development**. Open a PNG next to a Godot project, sketch or adjust it, save, and get back to the game. Returning tomorrow should reopen the editable artwork, not just its flattened export. “Draft” describes how soon a drawing is useful, not permission to lose pixels, layers or history.
+
+## Users
+
+The starting point is a game developer or artist who needs a placeholder, a pose or a sprite now. The same drawing may grow into linework, shading, an illustration or a raster frame animation. These are extensions of the short workflow, not a requirement that every user set up a project or wait for advanced tools before the first stroke.
 
 ## Positioning
 
-The differentiator is one continuous native workflow from pen sample to GPU-visible ink to durable project snapshot and colocated engine-ready export. The UI framework is replaceable; the drawing engine and project format are the product.
+The unit of success is not the number of brushes: it is the trip from the first stroke to a game-ready asset and back to the same editable drawing.
 
 ## Operating Context
 
-- Desktop-first use with pen tablets and high-frequency stylus input.
-- Editable project files live beside exported PNG or other game assets.
-- NyatiDraw is registered as a Windows PNG `Open with` application. Opening a PNG resolves an exact sibling `.ntdr` before creating an imported project.
-- Godot may watch and reload exported files while the editor remains open.
-- A dedicated Godot editor addon is backlog outside the active sprint plan.
-- Projects can become large and should load visible content lazily.
-- Users expect Clip Studio-like brush dynamics and docking behavior, without requiring feature parity at launch.
+On Windows, a drawing can start without a save dialog or from a PNG opened alongside a game. An existing sibling `.ntdr` takes precedence over importing its flattened PNG. A game engine can watch the exported image without accessing editor state. Tablet pressure is a first-class input; additional pen axes and buttons depend on the device.
 
 ## Capabilities and Constraints
 
-- Raster-first; vector, animation, advanced image editing, embedded-web integrations, and canonical Git export are later layers.
-- Starting a desktop drawing does not require choosing a save location. Local
-  Sketchbook storage supplies recovery; Save As assigns a user-chosen destination.
-- Pressure support is mandatory. Tilt, twist, eraser, and barrel buttons are capability-detected.
-- Native desktop on Windows, macOS, and Linux is the product target; backend coverage may ship in stages.
-- Fast launch, responsive drawing, and bounded shutdown outrank Git-friendly storage.
-- The project file may be binary and single-file. A zero-byte project file must initialize safely; an invalid non-empty file must never be overwritten automatically.
-- Save and export are linked in the user experience but remain separate failure domains internally.
-- Dioxus Desktop is a replaceable WebView shell; the Windows child HWND and WGPU canvas retain
-  the hot input/render loop so UI framework churn cannot own artwork or latency authority.
-
-## Evidence on Hand
-
-The Windows alpha includes bounded native input, WGPU live ink and compositing,
-immutable signed tiles, redb reopen/history, paired PNG export, file associations,
-and an installer/update feed. Basic selection, affine transform, fill, gradient,
-layer groups, alpha lock and clipping are implemented. Desktop and web share
-editor commands; browser clipboard, history navigation and file access retain
-explicit host limitations. [Release evidence](docs/releasing.md) and
-[workflow gates](docs/illustration-workflow.md) distinguish implementation,
-local acceptance, public deployment and unverified hardware behavior.
+Raster editing comes first. Keep input queues bounded, load visible content before unrelated content, and keep a precise fault boundary between saving a project and exporting it. Initializing an empty project must be safe; never automatically overwrite a non-empty invalid file. [Godot integration](docs/godot-integration.md) and [project format](docs/project-format.md) define the details.
 
 ## Product Principles
 
-1. Ink reaches the screen before application chrome gets a vote.
-2. The latest durable artwork is never coupled to export success.
-3. Hot paths are bounded, allocation-aware, and observable.
-4. Replaceable shells surround stable document and drawing contracts.
-5. Advanced features earn their place after the first complete stroke-to-reopen loop works.
+1. **Open fast.** Get to a drawable canvas before initializing tools the artist has not used. Measure time to a usable canvas, not just time to create a window.
+2. **Let the GPU draw.** Prefer wgpu for live ink, compositing and interactive pixel transforms. Rendering a CPU-resampled image on the GPU is not GPU-accelerated resampling. Keep a reproducible representation for undo, recovery and headless export; “GPU-first” is a design goal, not a claim that every operation on every platform runs there today.
+3. **Autosave confirmed artwork.** A preview can be discarded. A confirmed edit must survive a successful save and reopen. A queued write is not a completed save; a recovery copy is not a backup.
+4. **Close fast, without pretending to save.** Keep compression and file I/O off the input path. Wait for necessary durable work and expose failures rather than silently losing the last edit. Do not promise that a forced process or tab termination flushes pending work.
+5. **Keep game assets usable.** The editable `.ntdr` and the engine-ready PNG have different jobs. An export failure must not destroy a saved project. Add features only if opening, drawing, saving and returning to the game still works.
+
+## Evidence on Hand
+
+[README](README.md) describes current use; the [platform table](docs/platform-support.md) distinguishes the Windows alpha, the experimental web editor and unverified hardware. [Architecture](docs/architecture.md) explains platform-specific implementation; [decisions](docs/decisions/README.md) explain choices. Use [performance measurements](docs/performance.md) and [versioned release notes](docs/releases/) when making claims about latency or shipped behavior.
 
 ## Open Decisions
 
-- The product name is `NyatiDraw` and its editable project extension is `.ntdr`.
-- Dependency versions are locked by `Cargo.lock`; Vello remains a later adapter decision.
-- Linux/macOS input and window adapters remain deferred, not implicitly supported.
-- Current raster storage is 128px RGBA8 tiles. Wider gamut, higher bit depth and
-  advanced color management require separate format and rendering decisions.
+Physical pen response and high-refresh input latency need device measurements. Native macOS and Linux hosts and future high-bit-depth color are separate platform or format decisions, not promises made by the cross-platform core.

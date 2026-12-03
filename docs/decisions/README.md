@@ -1,6 +1,6 @@
 # 아키텍처 결정 기록
 
-문서 정리 기준 시각: 2026-09-09T18:52:14+09:00
+이 색인은 선택의 이유와 대체 관계를 기록한다. 제품 목표는 [제품 원칙](../../PRODUCT.md), 현재 구현과 기기 검증 범위는 [지원표](../platform-support.md), 공개 버전에 들어간 동작은 [변경 기록](../releases/)을 본다. **채택**은 선택한 설계, **검증**은 기록된 환경에서 확인한 동작이며, 둘 다 그 자체로 배포를 뜻하지 않는다.
 
 | 상태 | 결정 | 근거 |
 |---|---|---|
@@ -10,7 +10,7 @@
 | 확정 | Save와 export는 별도 failure domain | export 실패가 프로젝트 보존을 취소하지 않게 하기 위해 |
 | 확정 | semantic stroke와 exact tile result를 함께 기록 | timelapse와 미래 brush version 변화 모두 견디기 위해 |
 | 확정 | Vello는 vector renderer adapter | raster brush, document schema, history의 소유자가 아니므로 |
-| 확정 | [Dioxus Desktop UI + native WGPU child canvas](ADR-0008-dioxus-desktop-child-canvas.md) | Native/Blitz 불안정성을 제거하면서 raw input과 GPU hot path를 WebView 밖에 유지 |
+| 대체됨(UI) | [Dioxus Desktop UI + native WGPU child canvas](ADR-0008-dioxus-desktop-child-canvas.md) → [Windows·웹 공용 GPUI](ADR-0066-gpui-editor.md) | 네이티브 입력·캔버스 분리는 유지하고 기본 편집 UI를 교체했다. |
 | 조건부 | [redb를 native project backend로 채택](ADR-0002-project-store.md) | durable stroke/DAG reopen, invalid 보존, scratch process-kill probe 통과; 대용량·power-loss recovery 대기 |
 | 조건부 | [persistent GPU texture로 첫 잉크 표시](ADR-0003-gpu-live-stroke.md) | release GPU 제출과 layer/viewport readback 통과; 실제 input-to-visible/present 대기 |
 | 조건부 | [닫힌 round stroke를 CPU replay로 durable materialize](ADR-0005-stroke-materialization.md) | deterministic bytes/root, live End→writer, redb reopen 통과; GPU strategy 비교·latency benchmark 대기 |
@@ -72,8 +72,7 @@
 
 | 상태 | 결정과 근거 |
 |---|---|
-| 제한 채택·초기 배포 확인 | [별도 Dioxus Web 호스트, 공용 CPU 브러시와 WebGPU 합성, bounded 로컬 복구](ADR-0059-web-editor-spike.md). Windows GPU-first 성능 동등성이나 `.ntdr` 호환성을 의미하지 않는다. |
-| 공용 UI 전환·로컬 검증 중 | [데스크톱 기준 공용 Dioxus 편집 화면](ADR-0060-shared-dioxus-editor-ui.md). 축소 웹 디자인 대신 동일한 컴포넌트·스타일·도킹을 사용한다. |
+| 초기 실험·UI 대체됨 | [별도 웹 호스트와 복구 실험](ADR-0059-web-editor-spike.md) → [공용 Dioxus 화면](ADR-0060-shared-dioxus-editor-ui.md) → [공용 GPUI](ADR-0066-gpui-editor.md). 이전 웹 파일 및 Dioxus UI 제한을 현재 계약으로 읽지 않는다. |
 | 저장 형식 통합·로컬 검증 중 | [브라우저와 데스크톱의 NTDR 저장 형식 공유](ADR-0061-shared-ntdr-browser-storage.md). 별도 웹 파일 대신 같은 redb/레코드/타일 코덱을 사용한다. |
 | 로컬 검증 | [저장 Worker와 NTDR 복구](ADR-0062-worker-ntdr-recovery.md), [짧은 획과 연필 양자화](ADR-0063-short-stroke-contact-and-pencil-quantization.md) |
 | 공용 편집 연결·로컬 검증 | [선택·채움·변형·그룹·도킹과 저장 위치 없는 새 그림](ADR-0064-shared-editor-commands.md). 편집 코드는 공유하고 commit/클립보드/수명은 호스트가 담당한다. |
