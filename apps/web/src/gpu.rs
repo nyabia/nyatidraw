@@ -242,7 +242,7 @@ impl WebRenderer {
                 continue;
             }
             let pixels = doc
-                .snapshot()
+                .display_snapshot()
                 .get(*key)
                 .map_or(self.zero_tile.as_ref(), |tile| tile.pixels());
             self.scene
@@ -262,7 +262,7 @@ impl WebRenderer {
             if !ids.contains(&key.mask) {
                 continue;
             }
-            if let Some(tile) = doc.snapshot().get_coverage(key) {
+            if let Some(tile) = doc.display_snapshot().get_coverage(key) {
                 self.scene
                     .upload_mask_tile(key, tile.pixels())
                     .map_err(|error| format!("Upload mask: {error:?}"))?;

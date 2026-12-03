@@ -2,7 +2,7 @@ use std::{cell::RefCell, io::Cursor, rc::Rc};
 
 use crate::model_state::{ReadableExt, Signal, WritableExt};
 use js_sys::{Array, Uint8Array};
-use nyatidraw_api::DrawingTool;
+use nyatidraw_api::{AffineTransform, DrawingTool, EditCommand, TransformCommand};
 use nyatidraw_input::{LivePressureMapper, Point, PointerPhase, PressurePreset, ViewportTransform};
 use nyatidraw_project_web::{RecoveryCheckpoint, WebProject};
 use nyatidraw_web_core::{CanvasSpec, CanvasUpdate, StrokePoint, WebDocument, WebError, WebTool};
@@ -135,6 +135,12 @@ fn app_pressure_preset() -> PressurePreset {
         .unwrap_or_default()
 }
 
+struct PendingTransform {
+    candidate: AffineTransform,
+    viewport_revision: u64,
+    generation: u64,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct Runtime {
     pub pressure_preset: PressurePreset,
@@ -154,6 +160,7 @@ pub struct Runtime {
     animation_loop: bool,
     animation_onion: bool,
     transform_drag: Option<(nyatidraw_editor::transform_gesture::TransformGesture, u64)>,
+    pending_transform: Option<PendingTransform>,
     pub project_epoch: u64,
     pub preview_generation: u64,
     preview_dirty: bool,
@@ -382,6 +389,7 @@ impl Editor {
                 return Err("화면이 중단되었습니다. 작업 저장 후 새로고침해주세요.".into());
             }
             runtime.cancel_artwork_move()?;
+            runtime.clear_transform_drag();
             let correction_before = runtime.document.color_adjustment_projection().is_some();
             let edited = operation(&mut runtime.document);
             if correction_before || runtime.document.color_adjustment_projection().is_some() {
@@ -494,7 +502,7 @@ impl Editor {
                     runtime.pan_start = None;
                     runtime.rotation_start = None;
                     runtime.pressure_mapper.clear();
-                    runtime.transform_drag = None;
+                    runtime.clear_transform_drag();
                     runtime.gesture = None;
                     runtime.renderer.set_gesture_preview(&[], false);
                     save = runtime.document.is_drawing() || runtime.save_pending;
@@ -579,7 +587,7 @@ impl Editor {
                     }
                     runtime.rotation_start = None;
                     runtime.pressure_mapper.clear();
-                    runtime.transform_drag = None;
+                    runtime.clear_transform_drag();
                     runtime.pan_start = None;
                     let update = if runtime.document.color_adjustment_projection().is_some() {
                         runtime
@@ -691,34 +699,38 @@ impl Editor {
                 runtime.apply(&update)?;
                 refresh = true;
             }
-            if let Some(projection) = runtime.document.transform_projection().cloned()
+            if let Some(projection) = runtime.document.transform_projection()
                 && matches!(phase, "begin" | "move" | "end")
             {
                 if phase == "begin" {
                     runtime.transform_drag =
                         nyatidraw_editor::transform_gesture::TransformGesture::begin(
-                            &projection,
+                            projection,
                             [position.x, position.y],
                             7.0 / runtime.viewport.zoom,
                         )
                         .map(|gesture| (gesture, runtime.viewport.revision));
                 } else if let Some((gesture, revision)) = &runtime.transform_drag {
                     if *revision != runtime.viewport.revision {
-                        runtime.transform_drag = None;
+                        runtime.clear_transform_drag();
                         return Err("화면 이동으로 변형 드래그를 취소했습니다.".into());
                     }
-                    let candidate = gesture.update([position.x, position.y])?;
-                    let update = runtime
-                        .document
-                        .apply_edit(nyatidraw_api::EditCommand::FreeTransform(
-                            nyatidraw_api::TransformCommand::Preview(candidate),
-                        ))
-                        .map_err(|e| e.to_string())?;
-                    runtime.apply(&update)?;
-                    refresh = true;
-                }
-                if phase == "end" {
-                    runtime.transform_drag = None;
+                    let pending = gesture.update([position.x, position.y]).map(|candidate| {
+                        PendingTransform {
+                            candidate,
+                            viewport_revision: *revision,
+                            generation: projection.generation,
+                        }
+                    });
+                    runtime.pending_transform = None;
+                    if phase == "end" {
+                        runtime.transform_drag = None;
+                    }
+                    runtime.pending_transform = Some(pending?);
+                    if phase == "end" {
+                        refresh = true;
+                        runtime.flush_transform_preview()?;
+                    }
                 }
                 return Ok(());
             }
@@ -887,15 +899,17 @@ impl Editor {
             runtime.frame_pending = true;
         }
         let callback = Closure::once_into_js(move || {
-            let (result, changed, playing, move_error) = {
+            let (result, changed, playing, move_error, transform_error) = {
                 let mut borrow = cell.borrow_mut();
                 let Some(runtime) = borrow.as_mut() else {
                     return;
                 };
                 runtime.frame_pending = false;
                 let move_error = runtime.flush_artwork_move().err();
+                let transform = runtime.flush_transform_preview();
                 let advanced = runtime.advance_animation();
-                let changed = advanced.as_ref().is_ok_and(|changed| *changed);
+                let changed = advanced.as_ref().is_ok_and(|changed| *changed)
+                    || !matches!(transform, Ok(false));
                 let result = advanced.and_then(|_| {
                     runtime.renderer.transform_guide(
                         runtime.document.transform_projection(),
@@ -913,9 +927,13 @@ impl Editor {
                     changed,
                     runtime.animation_playback.is_some(),
                     move_error,
+                    transform.err(),
                 )
             };
             if let Some(error) = move_error {
+                self.warn(error);
+            }
+            if let Some(error) = transform_error {
                 self.warn(error);
             }
             if changed {
@@ -1524,7 +1542,7 @@ impl Editor {
                     runtime.document = document;
                     runtime.gesture = None;
                     runtime.artwork_move = None;
-                    runtime.transform_drag = None;
+                    runtime.clear_transform_drag();
                     runtime.renderer.set_gesture_preview(&[], false);
                     runtime.project_epoch += 1;
                     runtime
@@ -1597,6 +1615,7 @@ impl Runtime {
             animation_loop: true,
             animation_onion: false,
             transform_drag: None,
+            pending_transform: None,
             artwork_move: None,
             project_epoch: 1,
             preview_generation: 1,
@@ -1620,11 +1639,39 @@ impl Runtime {
         }
     }
 
+    fn clear_transform_drag(&mut self) {
+        self.transform_drag = None;
+        self.pending_transform = None;
+    }
+
+    fn flush_transform_preview(&mut self) -> Result<bool, String> {
+        let Some(pending) = self.pending_transform.take() else {
+            return Ok(false);
+        };
+        if pending.viewport_revision != self.viewport.revision
+            || !self.document.transform_projection().is_some_and(|current| {
+                current.generation == pending.generation
+                    && (!current.can_commit || current.transform != pending.candidate)
+            })
+        {
+            return Ok(false);
+        }
+        let update = self
+            .document
+            .apply_edit(EditCommand::FreeTransform(TransformCommand::Preview(
+                pending.candidate,
+            )))
+            .map_err(|error| error.to_string())?;
+        self.apply(&update)?;
+        Ok(true)
+    }
+
     pub fn apply(&mut self, update: &CanvasUpdate) -> Result<(), String> {
         let had_overlay = self.document.has_animation_display();
         if (update.structure_changed
             || update.committed
-            || (had_overlay && self.document.is_drawing()))
+            || (had_overlay
+                && (self.document.is_drawing() || self.document.transform_projection().is_some())))
             && let Err(error) = self.rebuild_onion(self.animation_onion)
         {
             self.animation_onion = false;

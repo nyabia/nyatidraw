@@ -1,4 +1,4 @@
-use crate::{CanvasUpdate, WebDocument, WebError, difference};
+use crate::{CanvasUpdate, WebDocument, WebError, difference, tile_difference};
 use nyatidraw_api::{LayerId, SnapshotId, TransformCommand, TransformProjection};
 use nyatidraw_document::LayerTree;
 use nyatidraw_editor::transform::{TransformError, TransformStore};
@@ -71,7 +71,12 @@ impl WebDocument {
         let mut selection = self.selection.clone();
         let mut next_id = self.next_layer_id;
         let tree = self.edit_tree()?;
-        let before = self.artwork.clone();
+        let before =
+            matches!(command, TransformCommand::Commit { .. }).then(|| self.artwork.clone());
+        let reuse_scene = matches!(
+            command,
+            TransformCommand::Begin | TransformCommand::BeginGroup(_) | TransformCommand::Preview(_)
+        );
         let target = transform.target().unwrap_or(self.active_layer());
         let result = transform.execute(
             command,
@@ -96,18 +101,18 @@ impl WebDocument {
         outcome.tree = self.merge_edit_tree(&outcome.tree)?;
         self.next_layer_id = next_id;
         self.selection = selection;
-        let update = if outcome.projection.is_some() {
-            self.transform_preview = Some(outcome);
-            CanvasUpdate {
-                structure_changed: true,
-                ..CanvasUpdate::default()
-            }
+        let update = if reuse_scene {
+            // Compare consecutive displays so a preview also erases tiles that
+            // only the previous angle occupied.
+            tile_difference(self.display_snapshot(), &outcome.tiles, false)
         } else {
-            self.transform_preview = None;
-            let mut update = difference(&before, &self.artwork, outcome.committed);
+            let mut update = before.map_or_else(CanvasUpdate::default, |before| {
+                difference(&before, &self.artwork, outcome.committed)
+            });
             update.structure_changed = true;
             update
         };
+        self.transform_preview = outcome.projection.is_some().then_some(outcome);
         self.refresh_preview_projection()?;
         Ok(update)
     }
