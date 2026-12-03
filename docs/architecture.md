@@ -1,13 +1,15 @@
 # 전체 아키텍처
 
+[소스 읽기 지도](briefing.md)는 열기·입력·저장 흐름을 실제 파일에 연결한다. 아래 도식은 Windows 네이티브 잉크 경로를 설명한다. 웹 편집 화면은 공용 GPUI지만 웹의 브러시·저장 방식은 [별도 계약](web-support.md#구조와-소유권)을 따른다.
+
 ## 설계 원칙
 
 핫 패스와 영속 경로를 분리한다. 핫 패스는 펜 샘플을 같은 프레임의 픽셀로 바꾸며, 영속 경로는 닫힌 stroke를 재현·저장·export 가능한 객체로 바꾼다. 둘 사이의 계약은 `StrokeCommit`과 immutable content root다.
 
 ```text
 ┌────────────── main / render thread ──────────────┐
-│ winit events → raw input adapter                 │
-│ Dioxus panels     │                              │
+│ native input adapter                             │
+│ GPUI panels       │                              │
 │                   ├── UiCommand ─────┐           │
 │ GPU compositor ◀──┼── RenderDelta    │           │
 │ surface present   │                  │           │
@@ -76,16 +78,12 @@ layers, brush, color, history로 고정하며 duplicate/missing panel, invalid a
 
 ### UI projection
 
-Dioxus가 구독하는 작은 불변 모델이다. tile pixels, pressure samples, GPU handles를 포함하지 않는다. projection 갱신 빈도는 화면에 의미 있는 변화로 제한한다. Navigator와 raster thumbnail PNG data URI는 이 projection 밖의 bounded desktop mailbox에만 있고, durable CPU page crop 뒤에만 갱신된다.
+편집 화면이 구독하는 작은 불변 모델이다. 타일 픽셀, 필압 샘플, GPU 핸들은 포함하지 않는다. UI 갱신은 도구·레이어·저장 상태처럼 조작에 필요한 변화로 제한한다.
 
 `UiProjection` revision은 semantic publish마다 checked increment한다. Desktop
 control은 실행 시점의 authoritative mailbox revision으로 bounded
 `CommandEnvelope`를 만들고, renderer가 `EditorEvent`와 새 projection을 함께
-publish한다. 오래된 projection은 최신 UI/mailbox를 덮을 수 없다. Root-owned
-`use_wgpu` source는 DockTree remount를 넘어 유지되고 resume은 mailbox의 viewport,
-active layer, revision을 복원한다. `api` crate는 `input`에 의존하지 않으며 command
-type에는 `StylusSample`을 표현할 field/variant가 없다. Native pen hook과 bounded
-sample queue는 계속 Dioxus state를 우회한다.
+publish한다. 오래된 projection은 최신 UI/mailbox를 덮을 수 없다. `api` crate는 `input`에 의존하지 않으며 command type에는 `StylusSample`을 담지 않는다. 네이티브 펜 샘플은 UI 상태를 거치지 않는다.
 
 ## 실시간 잉크 경로
 
@@ -147,7 +145,7 @@ pub trait RasterPaintBackend {
 
 | 실행 위치 | 소유권 | 금지 |
 |---|---|---|
-| main/render | winit, Dioxus, GPU, present | 압축, fsync, PNG encode |
+| main/render | 편집 화면, GPU 명령, present | 압축, fsync, PNG encode |
 | paint/editor | active stroke, reducer, history head | DOM 접근, DB transaction |
 | materializer pool | replay/readback 후처리, hash, compression | document head 변경 |
 | project writer | repository transaction | mutable document 참조 |
@@ -166,13 +164,16 @@ telemetry로 남긴다.
 ```text
 nyatidraw/
 ├── apps/
-│   ├── desktop/          # Dioxus Desktop UI + child-HWND WGPU/input host
+│   ├── desktop/          # Windows GPUI 호스트·네이티브 입력/캔버스
+│   ├── gpui-web/         # 브라우저 GPUI 호스트
+│   ├── web/              # WebGPU 캔버스·입력·파일·임베드 연결
+│   ├── web-worker/       # NTDR 복구·출력 Worker
 │   └── cli/              # validate/PPM export/diagnostic smoke
 ├── crates/
 │   ├── api/              # command, event, projection contracts
 │   ├── document/         # canvas, layers, color, vector-neutral model
 │   ├── input/            # StylusSample and platform-neutral processing
-│   ├── input-platform/   # Win32/AppKit/Wayland adapters
+│   ├── input-platform/   # 플랫폼 입력 경계; 현재 네이티브 대상은 Windows
 │   ├── brush/            # preset, dynamics, resampler, recorded stroke
 │   ├── tiles/            # keys, roots, COW/storage representation
 │   ├── paint-gpu/        # working tiles and paint pipelines
@@ -180,16 +181,14 @@ nyatidraw/
 │   ├── stroke/           # seal contract and materialization strategies
 │   ├── history/          # DAG, roots, timelapse records
 │   ├── project/          # repository trait, wire schema, migrations
-│   ├── project-redb/     # candidate native repository backend
-│   ├── editor/           # reducer, lifecycle, orchestration
+│   ├── project-redb/     # native repository backend
+│   ├── editor/           # 공용 편집 명령·세션
+│   ├── editor-gpui/      # Windows·웹 공용 편집 화면
+│   ├── web-core/         # 웹 문서·히스토리·자원 한도
 │   └── diagnostics/      # tracing and latency probes
 └── docs/
 ```
 
 ## 의존성 규칙
 
-`document`, `input`, `brush`, `tiles`, `history`는 Dioxus/wgpu/Vello/redb에
-의존하지 않는다. `stroke`도 platform/GPU/storage 타입을 받지 않고 CPU
-materializer 계약만 소유한다. `ui-dioxus`는 `api`와 projection만 본다. 저장
-writer는 immutable `ProjectCommitBatch`만 받는다. native 타입은
-`input-platform` 밖으로 새지 않는다.
+`document`, `input`, `brush`, `tiles`, `history`는 UI·GPU·저장소 타입에 의존하지 않는다. `stroke`가 다루는 확정 결과와 writer가 받는 불변 `ProjectCommitBatch`는 화면에 제출한 GPU 명령과 구별한다. 플랫폼별 호스트 경계는 [공용 GPUI 결정](decisions/ADR-0066-gpui-editor.md)에 있다.

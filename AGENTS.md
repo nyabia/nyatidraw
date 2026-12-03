@@ -1,18 +1,8 @@
 # NyatiDraw implementation rules
 
-## Current milestone
+## Start here
 
-Follow `docs/illustration-workflow.md` and its W0-W5 illustration workflow
-gates. Preserve the Sprint 1-3 architecture and evidence requirements; do not
-automatically continue feature-count-driven F3b/merge work. Basic brush control,
-shape correction, flat coloring, shading, and finishing take precedence over
-performance optimization and advanced features. The current product target is
-both illustration and game-art production; follow `docs/game-and-illustration.md`
-for the expanded scope. Raster frame animation and game export are now in scope,
-not a replacement for illustration workflows. Windows and the shared web editor
-remain the implementation targets; macOS/Linux, vector/Vello, and advanced
-textured/wet brushes remain deferred. Optimize measured bottlenecks while
-preserving artwork, input, and recovery invariants.
+Read [PRODUCT.md](PRODUCT.md) for durable product priorities and [README.md](README.md) for current usage. Use the [document map](docs/README.md) to locate architecture, decisions and measurements relevant to the change. Illustration and game-art workflow gates extend the fast open → draw → save → close loop; do not interpret the historical sequence of a sprint as current product policy.
 
 Physical-pen, high-refresh display, and backend-specific hardware evidence may
 remain explicitly unverified when the required hardware interaction is not
@@ -22,8 +12,8 @@ later features merely to make an earlier spike look complete.
 
 ## Architectural boundaries
 
-- `crates/document`, `crates/input`, `crates/brush`, `crates/tiles`, and `crates/history` must not depend on Dioxus, wgpu, Vello, redb, Win32, AppKit, or Wayland types.
-- UI commands never carry raw stylus samples. The native input path bypasses Dioxus state updates.
+- `crates/document`, `crates/input`, `crates/brush`, `crates/tiles`, and `crates/history` must not depend on GPUI, Dioxus, wgpu, Vello, redb, Win32, AppKit, or Wayland types.
+- UI commands never carry raw stylus samples. The native input path bypasses editor UI state.
 - Hot-path queues are bounded. Within the configured primary and retry
   capacities, stroke phase transitions are preserved. Exhausting both lanes
   must latch one explicit discontinuity, cancel/quarantine the partial stroke,
@@ -51,6 +41,8 @@ later features merely to make an earlier spike look complete.
 - Record benchmark hardware, OS, backend, release profile, p50, p95, and p99.
 - A feature that changes artwork is complete only after save, process restart, and reopen verification.
 - Add dependencies only for the current spike and record the chosen exact versions in an ADR after the gate passes.
+- Record long-lived tradeoffs in the [ADR index](docs/decisions/README.md); keep existing IDs and link superseded choices to their replacements. Keep lasting product principles in `PRODUCT.md`, not in a new status memo.
+- For user-visible changes, update the current guide and its existing versioned release note when assigned to a release. Distinguish local implementation, tested build and public release. Do not rewrite past measurements as present guarantees.
 
 ## Test policy
 
