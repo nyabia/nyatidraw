@@ -24,9 +24,9 @@ Linux/macOS 설치판·고급 텍스처/습식 브러시·벡터 기능은 후�
 - 새 알파판을 받으면 **저장 후 업데이트**로 적용하고 현재 그림을 다시 엽니다.
   다운로드 실패 시 기존 앱은 계속 사용할 수 있습니다.
 
-배포판에서 바뀐 동작은 [버전별 변경 기록](docs/releases/)에서 확인하세요.
-[alpha.25](docs/releases/0.1.0-alpha.25.md)는 작성창 안에서의 그림 복구를,
-[alpha.24](docs/releases/0.1.0-alpha.24.md)는 공용 GPUI 화면 전환을 설명합니다.
+배포판과 준비 중인 변경은 [버전별 변경 기록](docs/releases/)에서 확인하세요.
+[alpha.26 준비 내용](docs/releases/0.1.0-alpha.26.md)은 선택 회전 미리보기를,
+[alpha.25](docs/releases/0.1.0-alpha.25.md)는 작성창 안에서의 그림 복구를 설명합니다.
 
 ## 현재 구현 범위
 

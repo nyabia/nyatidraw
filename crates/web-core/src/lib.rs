@@ -832,9 +832,7 @@ fn tile_difference(
         .collect();
     if !layout_changed {
         keys.retain(|key| {
-            before
-                .get(*key)
-                .map(nyatidraw_tiles::TileObject::hash)
+            before.get(*key).map(nyatidraw_tiles::TileObject::hash)
                 != after.get(*key).map(nyatidraw_tiles::TileObject::hash)
         });
     }
