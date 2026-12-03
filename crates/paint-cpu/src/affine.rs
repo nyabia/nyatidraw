@@ -150,6 +150,83 @@ impl Region {
     }
 }
 
+fn raster_budget(
+    source: Region,
+    output: Region,
+    mask_pixels: u64,
+    source_tiles: usize,
+    limits: EditLimits,
+) -> Result<u64, EditError> {
+    let work = mask_pixels
+        .saturating_add(source.pixels())
+        .saturating_add(output.pixels().saturating_mul(6));
+    let baseline = (source_tiles as u64)
+        .saturating_mul(256)
+        .saturating_add(mask_pixels)
+        .saturating_add(output.pixels().saturating_mul(2));
+    let worst_bytes = baseline.saturating_add(
+        source
+            .tile_count()
+            .saturating_add(output.tile_count())
+            .saturating_mul(TILE_BYTE_LEN as u64 * 2 + 256),
+    );
+    if mask_pixels > limits.max_pixels
+        || source.pixels() > limits.max_pixels
+        || output.pixels() > limits.max_pixels
+        || work > limits.max_polygon_work
+        || worst_bytes > limits.max_workspace_bytes
+    {
+        return Err(EditError::LimitExceeded);
+    }
+    Ok(baseline)
+}
+
+fn validate_mask_budget(
+    mask_pixels: u64,
+    source_tiles: usize,
+    limits: EditLimits,
+) -> Result<(), EditError> {
+    if mask_pixels > limits.max_pixels
+        || mask_pixels > limits.max_polygon_work
+        || mask_pixels
+            .saturating_mul(2)
+            .saturating_add(source_tiles as u64 * 256)
+            > limits.max_workspace_bytes
+    {
+        return Err(EditError::LimitExceeded);
+    }
+    Ok(())
+}
+
+/// Geometry for a renderer presenting an immutable selection. No pixel buffer is visited.
+/// `origin` and `size` are the tight bounds cached on Begin, not the mask's padded extent.
+/// # Errors
+/// Rejects geometry that the eventual raster commit cannot address or afford.
+pub fn affine_preview_corners(
+    origin: [i32; 2],
+    size: [u32; 2],
+    transform: &AffineTransform,
+    mask_dimensions: [u32; 2],
+    source_tiles: usize,
+    limits: EditLimits,
+) -> Result<[[f64; 2]; 4], EditError> {
+    let mapping = Mapping::new(origin, size, transform)?;
+    let limits = limits.bounded();
+    let mask_pixels = u64::from(mask_dimensions[0]) * u64::from(mask_dimensions[1]);
+    validate_mask_budget(mask_pixels, source_tiles, limits)?;
+    if *transform != AffineTransform::default() {
+        let output = Region::enclosing(mapping.corners(origin, size, 0.5))?;
+        raster_budget(
+            Region { origin, size },
+            output,
+            mask_pixels,
+            source_tiles,
+            limits,
+        )?;
+    }
+    Ok(mapping.corners(origin, size, 0.0))
+}
+
 /// Cuts the selected pixels once and resamples that immutable source. Callers
 /// must reuse the original snapshot/mask for every preview, then accept just
 /// the final result as one edit. Selection geometry includes nonzero bilinear
@@ -199,15 +276,7 @@ pub(crate) fn transform_selection_affine_with_pivot(
     }
     let [mw, mh] = mask.dimensions();
     let mask_pixels = u64::from(mw) * u64::from(mh);
-    if mask_pixels > limits.max_pixels
-        || mask_pixels > limits.max_polygon_work
-        || mask_pixels
-            .saturating_mul(2)
-            .saturating_add(snapshot.len() as u64 * 256)
-            > limits.max_workspace_bytes
-    {
-        return Err(EditError::LimitExceeded);
-    }
+    validate_mask_budget(mask_pixels, snapshot.len(), limits)?;
     let (origin, size) = mask.bounds_signed().ok_or(EditError::InvalidMask)?;
     let source = Region { origin, size };
     let (pivot_origin, pivot_size) = pivot.unwrap_or((origin, size));
@@ -226,26 +295,7 @@ pub(crate) fn transform_selection_affine_with_pivot(
     // A pixel-center tent kernel extends half a source pixel beyond the
     // geometric selection rectangle. Bound that support before rasterization.
     let output = Region::enclosing(mapping.corners(origin, size, 0.5))?;
-    let work = mask_pixels
-        .saturating_add(source.pixels())
-        .saturating_add(output.pixels().saturating_mul(6));
-    let baseline = (snapshot.len() as u64)
-        .saturating_mul(256)
-        .saturating_add(mask_pixels)
-        .saturating_add(output.pixels().saturating_mul(2));
-    let worst_bytes = baseline.saturating_add(
-        source
-            .tile_count()
-            .saturating_add(output.tile_count())
-            .saturating_mul(TILE_BYTE_LEN as u64 * 2 + 256),
-    );
-    if source.pixels() > limits.max_pixels
-        || output.pixels() > limits.max_pixels
-        || work > limits.max_polygon_work
-        || worst_bytes > limits.max_workspace_bytes
-    {
-        return Err(EditError::LimitExceeded);
-    }
+    let baseline = raster_budget(source, output, mask_pixels, snapshot.len(), limits)?;
     let mut replacements = Replacements {
         before: snapshot,
         tiles: BTreeMap::new(),
@@ -525,6 +575,50 @@ mod tests {
             [0, 64, 0, 64]
         );
         assert_eq!(pixel(&source, LayerId(1), [10, 10]), [128, 0, 0, 128]);
+    }
+
+    #[test]
+    fn retained_cpu_candidate_counts_against_gpu_pose_and_apply() {
+        let layer = LayerId(1);
+        let source = fixture(&[(layer, [10, 10], [255, 0, 0, 255])]);
+        let tree = tree();
+        let mask = crate::selection_all([10, 10], [1, 1], EditLimits::default()).unwrap();
+        let mut draft = crate::AffineDraft::new_layers(
+            nyatidraw_api::SnapshotId(1),
+            &source,
+            &tree,
+            &[layer],
+            &mask,
+        )
+        .unwrap();
+        let shift = AffineTransform {
+            offset_milli: [1000, 0],
+            ..AffineTransform::default()
+        };
+        draft.preview(1, &shift, EditLimits::default()).unwrap();
+        let limit = EditLimits {
+            max_workspace_bytes: TILE_BYTE_LEN as u64 * 4 + 1024,
+            ..EditLimits::default()
+        };
+        let geometry = |budget| {
+            affine_preview_corners(
+                [10, 10],
+                [1, 1],
+                &shift,
+                mask.dimensions(),
+                source.len(),
+                budget,
+            )
+        };
+        assert!(geometry(limit).is_ok());
+        assert!(matches!(
+            geometry(draft.preview_budget(limit).unwrap()),
+            Err(EditError::LimitExceeded)
+        ));
+        assert!(matches!(
+            draft.preview(2, &shift, limit),
+            Err(crate::AffineDraftError::Edit(EditError::LimitExceeded))
+        ));
     }
 
     #[test]

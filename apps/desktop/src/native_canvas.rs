@@ -1166,6 +1166,7 @@ struct ActiveCanvas {
     artwork_move: artwork_move::State,
     frame_preview_job: Option<frame_previews::Job>,
     selection: Option<Arc<nyatidraw_paint_cpu::SelectionMask>>,
+    selection_gpu: Option<nyatidraw_paint_gpu::GpuSelectionMask>,
     canvas_spec: CanvasSpec,
     drawing: DrawingConfig,
     projection: ProjectionState,
@@ -1362,6 +1363,7 @@ impl ActiveCanvas {
             artwork_move: artwork_move::State::default(),
             frame_preview_job: None,
             selection: None,
+            selection_gpu: None,
             canvas_spec,
             drawing,
             projection,
@@ -3130,6 +3132,7 @@ impl ActiveCanvas {
     fn clear_history_selection(&mut self) {
         self.selection = None;
         self.stroke.selection = None;
+        self.selection_gpu = None;
         self.painter.set_selection_mask(None);
         self.alpha_painter.set_selection_mask(None);
         self.eraser.set_selection_mask(None);
@@ -3189,6 +3192,7 @@ impl ActiveCanvas {
     ) -> Result<bool, CommandRejectReason> {
         let kind = match &request {
             WorkerRequest::Edit { .. } => "edit",
+            WorkerRequest::TransformPose { .. } => "transform-pose",
             WorkerRequest::MoveHistory { .. } => "history",
             WorkerRequest::Animation { .. } | WorkerRequest::AnimationDisplay { .. } => "animation",
             WorkerRequest::CommitLayerTree { .. } => "layer",
@@ -3207,6 +3211,9 @@ impl ActiveCanvas {
                 command: EditCommand::FreeTransform(command),
                 ..
             } => Some(command.clone()),
+            WorkerRequest::TransformPose { transform, .. } => {
+                Some(nyatidraw_api::TransformCommand::Preview(*transform))
+            }
             _ => None,
         };
         let color_adjustment = match &request {
@@ -3239,6 +3246,7 @@ impl ActiveCanvas {
             transform: transform.clone(),
             temporary_picker,
             picker_token: None,
+            transform_cpu_fallback: false,
             received,
             active_layer,
             history_timing: (kind == "history").then(HistoryTiming::queued).flatten(),
@@ -3264,9 +3272,11 @@ impl ActiveCanvas {
         );
         edit.error = None;
         self.projection.stage_edit(edit);
-        println!(
-            "native-canvas event=artwork-queued kind={kind} pending=1 response_capacity=1 wait=nonblocking"
-        );
+        if kind != "transform-pose" {
+            println!(
+                "native-canvas event=artwork-queued kind={kind} pending=1 response_capacity=1 wait=nonblocking"
+            );
+        }
         Ok(false)
     }
 
@@ -3368,6 +3378,14 @@ impl ActiveCanvas {
     // Keep outcome adoption and release of its owned input barrier together.
     #[allow(clippy::too_many_lines)]
     fn poll_artwork(&mut self) -> Option<HistoryTiming> {
+        if self
+            .artwork_job
+            .as_ref()
+            .is_some_and(|job| job.transform_cpu_fallback)
+            && !self.enqueue_transform_fallback()
+        {
+            return None;
+        }
         let Some(job) = &self.artwork_job else {
             return None;
         };
@@ -3385,6 +3403,12 @@ impl ActiveCanvas {
         let picker_cancelled =
             picker_token.is_some_and(|token| !self.stroke.picker_token_valid(token));
         let transform_command = job.transform.clone();
+        let transform_cancelled = self.stroke.pending_transform_cancel
+            && matches!(
+                transform_command,
+                Some(nyatidraw_api::TransformCommand::Preview(_))
+            );
+        let geometry_only = matches!(&result, Ok(ArtworkOutcome::TransformPose(_)));
         let color_command = job.color_adjustment.clone();
         let mut history_timing = job.history_timing;
         let mut history_changed = false;
@@ -3430,8 +3454,27 @@ impl ActiveCanvas {
                 }
             }
             Ok(ArtworkOutcome::Edit(_)) | Err(EditFailure::Rejected(_)) if picker_cancelled => {}
+            Ok(ArtworkOutcome::TransformPose(_) | ArtworkOutcome::Transform(_))
+            | Err(EditFailure::Rejected(_))
+                if transform_cancelled => {}
+            Ok(ArtworkOutcome::TransformPose(projection)) => {
+                if !self.scene.update_affine_preview(&projection) {
+                    // Leave the last accepted image intact until the worker
+                    // produces replacement pixels from the immutable draft.
+                    self.artwork_job
+                        .as_mut()
+                        .expect("received job")
+                        .transform_cpu_fallback = true;
+                    self.enqueue_transform_fallback();
+                    return None;
+                }
+                self.stroke.revalidating_transform = false;
+                self.stroke.transform_projection = Some(projection);
+            }
             Ok(ArtworkOutcome::Transform(outcome)) => {
-                if let Err(reason) = self.install_transform_outcome(outcome) {
+                if let Err(reason) =
+                    self.install_transform_outcome(outcome, transform_command.as_ref())
+                {
                     self.stroke.live_ink.publish_workspace_error(reason);
                     return None;
                 }
@@ -3537,7 +3580,11 @@ impl ActiveCanvas {
         self.async_publication_base_revision
             .get_or_insert(self.projection.current().revision);
         self.publish_current_projection();
-        println!("native-canvas event=artwork-adopted selected_pixels={selected_pixels} pending=0");
+        if !geometry_only {
+            println!(
+                "native-canvas event=artwork-adopted selected_pixels={selected_pixels} pending=0"
+            );
+        }
         let mut timing = history_timing.filter(|_| history_changed);
         if let Some(timing) = &mut timing {
             timing.adopted();
@@ -3555,7 +3602,7 @@ impl ActiveCanvas {
             _ => false,
         };
         if !unchanged {
-            let mask = selection
+            self.selection_gpu = selection
                 .as_ref()
                 .map(|mask| {
                     self.painter.create_selection_coverage_at(
@@ -3566,10 +3613,12 @@ impl ActiveCanvas {
                 })
                 .transpose()
                 .map_err(|error| format!("Selection could not be adopted by the GPU: {error:?}"))?;
-            self.painter.set_selection_mask(mask.as_ref());
-            self.alpha_painter.set_selection_mask(mask.as_ref());
-            self.eraser.set_selection_mask(mask.as_ref());
-            self.scene.set_selection_overlay(mask.as_ref());
+            self.painter.set_selection_mask(self.selection_gpu.as_ref());
+            self.alpha_painter
+                .set_selection_mask(self.selection_gpu.as_ref());
+            self.eraser.set_selection_mask(self.selection_gpu.as_ref());
+            self.scene
+                .set_selection_overlay(self.selection_gpu.as_ref());
         }
         self.stroke.selection = selection.clone();
         self.selection = selection;
@@ -5630,6 +5679,11 @@ enum WorkerRequest {
         target: LayerId,
         reply: SyncSender<Result<ArtworkOutcome, EditFailure>>,
     },
+    TransformPose {
+        transform: nyatidraw_api::AffineTransform,
+        target: LayerId,
+        reply: SyncSender<Result<ArtworkOutcome, EditFailure>>,
+    },
     CommitLayerTree {
         tree: LayerTree,
         pixel_change: Option<LayerPixelChange>,
@@ -5659,6 +5713,7 @@ enum ArtworkOutcome {
     ColorAdjustment(color_adjustment::Outcome),
     Edit(EditOutcome),
     Transform(crate::transform_worker::TransformOutcome),
+    TransformPose(nyatidraw_api::TransformProjection),
     History(HistoryMove),
 }
 
@@ -5666,6 +5721,7 @@ struct ArtworkJob {
     animation_display: bool,
     color_adjustment: Option<nyatidraw_api::ColorAdjustmentCommand>,
     transform: Option<nyatidraw_api::TransformCommand>,
+    transform_cpu_fallback: bool,
     temporary_picker: Option<(u64, u64)>,
     picker_token: Option<picker_preview::PickerToken>,
     received: Receiver<Result<ArtworkOutcome, EditFailure>>,
@@ -6307,6 +6363,27 @@ fn materialization_loop(
         // Dequeue freed a bounded writer slot. Wake a Save retained by the
         // canvas even when this work only changes metadata or exports a PNG.
         live_ink.request_redraw();
+        let work = match work {
+            WorkerRequest::TransformPose {
+                transform,
+                target,
+                reply,
+            } => {
+                let result = transform_worker.preview_on_gpu(
+                    transform,
+                    target,
+                    preview_canvas,
+                    &preview_tree,
+                    &selection,
+                    &mut session,
+                    db,
+                );
+                let _ = reply.send(result.map(ArtworkOutcome::TransformPose));
+                live_ink.request_redraw();
+                continue;
+            }
+            work => work,
+        };
         let probe = match &work {
             WorkerRequest::Edit {
                 command: EditCommand::ResizePage { .. } | EditCommand::CropPageToSelection,
@@ -6326,6 +6403,9 @@ fn materialization_loop(
         }
         let edit_tree = animation_state.edit_tree(&preview_tree);
         let request = match work {
+            WorkerRequest::TransformPose { .. } => {
+                unreachable!("handled before frame tree projection")
+            }
             WorkerRequest::MovePreview(request) => {
                 artwork_move::execute(
                     request,
@@ -6471,7 +6551,15 @@ fn materialization_loop(
                 target,
                 reply,
             } => {
-                if edit_tree.raster(target).is_none()
+                let continuing_transform = matches!(
+                    command,
+                    EditCommand::FreeTransform(
+                        nyatidraw_api::TransformCommand::Preview(_)
+                            | nyatidraw_api::TransformCommand::Commit { .. }
+                            | nyatidraw_api::TransformCommand::Cancel
+                    )
+                );
+                if (!continuing_transform && edit_tree.raster(target).is_none())
                     || (animation_state.timeline.is_some()
                         && matches!(
                             &command,

@@ -25,6 +25,37 @@ impl WebDocument {
     pub fn transform_projection(&self) -> Option<&TransformProjection> {
         self.transform.projection()
     }
+
+    /// Stages the next pose without replacing the CPU display or authoritative artwork.
+    ///
+    /// # Errors
+    /// Rejects stale drafts and poses outside the editor's transform limits.
+    pub fn preview_transform_on_gpu(
+        &mut self,
+        pose: nyatidraw_api::AffineTransform,
+    ) -> Result<TransformProjection, WebError> {
+        let target = self.transform.target().ok_or(WebError::InvalidInput)?;
+        let canvas = self.canvas();
+        let frame_tree = self
+            .animation_timeline()
+            .map(|_| self.edit_tree())
+            .transpose()?;
+        let source = BrowserTransformSource {
+            revision: SnapshotId(self.revision),
+            tiles: &self.artwork.tiles,
+        };
+        self.transform
+            .preview_on_gpu(
+                pose,
+                target,
+                canvas,
+                frame_tree.as_ref().unwrap_or(&self.artwork.layers),
+                &self.selection,
+                &source,
+            )
+            .map_err(transform_error)
+    }
+
     #[must_use]
     pub fn display_snapshot(&self) -> &TileSnapshot {
         if let Some(display) = &self.animation_display {
@@ -66,16 +97,18 @@ impl WebDocument {
         if self.is_drawing() || self.color_adjustment_projection().is_some() {
             return Err(WebError::StrokeInProgress);
         }
+        let tree = self.edit_tree()?;
         let mut transform = std::mem::take(&mut self.transform);
         let mut clipboard = std::mem::take(&mut self.clipboard);
         let mut selection = self.selection.clone();
         let mut next_id = self.next_layer_id;
-        let tree = self.edit_tree()?;
         let before =
             matches!(command, TransformCommand::Commit { .. }).then(|| self.artwork.clone());
         let reuse_scene = matches!(
             command,
-            TransformCommand::Begin | TransformCommand::BeginGroup(_) | TransformCommand::Preview(_)
+            TransformCommand::Begin
+                | TransformCommand::BeginGroup(_)
+                | TransformCommand::Preview(_)
         );
         let target = transform.target().unwrap_or(self.active_layer());
         let result = transform.execute(
@@ -93,11 +126,7 @@ impl WebDocument {
         );
         self.transform = transform;
         self.clipboard = clipboard;
-        let mut outcome = result.map_err(|error| match error {
-            TransformError::Rejected(message) | TransformError::Fatal(message) => {
-                WebError::EditRejected(message)
-            }
-        })?;
+        let mut outcome = result.map_err(transform_error)?;
         outcome.tree = self.merge_edit_tree(&outcome.tree)?;
         self.next_layer_id = next_id;
         self.selection = selection;
@@ -115,6 +144,33 @@ impl WebDocument {
         self.transform_preview = outcome.projection.is_some().then_some(outcome);
         self.refresh_preview_projection()?;
         Ok(update)
+    }
+}
+
+fn transform_error(error: TransformError) -> WebError {
+    match error {
+        TransformError::Rejected(message) | TransformError::Fatal(message) => {
+            WebError::EditRejected(message)
+        }
+    }
+}
+
+struct BrowserTransformSource<'a> {
+    revision: SnapshotId,
+    tiles: &'a TileSnapshot,
+}
+
+impl TransformStore for BrowserTransformSource<'_> {
+    fn current_snapshot(&self) -> SnapshotId {
+        self.revision
+    }
+
+    fn tiles(&self) -> &TileSnapshot {
+        self.tiles
+    }
+
+    fn commit(&mut self, _: u128, _: TileSnapshot, _: &LayerTree) -> Result<(), String> {
+        Err("GPU transform staging cannot commit artwork".into())
     }
 }
 

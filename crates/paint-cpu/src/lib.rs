@@ -26,7 +26,7 @@ mod selection;
 #[cfg(test)]
 mod short_stroke_tests;
 mod transform;
-pub use affine::{AffineResult, transform_selection_affine};
+pub use affine::{AffineResult, affine_preview_corners, transform_selection_affine};
 pub use affine_draft::{AffineDraft, AffineDraftError};
 pub use color_adjustment::{ColorAdjustment, adjust_raster_colors};
 pub use flat_fill::{FloodFillRequest, flood_fill, wand_selection_signed};

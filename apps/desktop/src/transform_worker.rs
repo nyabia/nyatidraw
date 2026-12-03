@@ -1,7 +1,8 @@
 use crate::artwork_clipboard::{ArtworkClipboard, SystemClipboard};
 use crate::edit_worker::EditFailure;
 use nyatidraw_api::{
-    CanvasSpec, HistoryNodeId, HistoryProjection, LayerId, SnapshotId, TransformCommand,
+    AffineTransform, CanvasSpec, HistoryNodeId, HistoryProjection, LayerId, SnapshotId,
+    TransformCommand, TransformProjection,
 };
 use nyatidraw_document::LayerTree;
 use nyatidraw_editor::{
@@ -21,7 +22,7 @@ pub(crate) struct TransformOutcome {
     pub(crate) tree: LayerTree,
     pub(crate) active_layer: LayerId,
     pub(crate) selection: Option<Arc<SelectionMask>>,
-    pub(crate) projection: Option<nyatidraw_api::TransformProjection>,
+    pub(crate) projection: Option<TransformProjection>,
     pub(crate) committed: bool,
     pub(crate) history: HistoryProjection,
 }
@@ -55,6 +56,29 @@ impl TransformStore for DurableTransform<'_> {
     }
 }
 impl TransformWorker {
+    #[allow(clippy::ref_option, clippy::too_many_arguments)]
+    pub(crate) fn preview_on_gpu(
+        &mut self,
+        transform: AffineTransform,
+        target: LayerId,
+        canvas: CanvasSpec,
+        tree: &LayerTree,
+        selection: &Option<Arc<SelectionMask>>,
+        session: &mut HeadlessStrokeSession,
+        db: &ProjectDb,
+    ) -> Result<TransformProjection, EditFailure> {
+        self.0
+            .preview_on_gpu(
+                transform,
+                target,
+                canvas,
+                tree,
+                selection,
+                &DurableTransform { session, db },
+            )
+            .map_err(edit_failure)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute(
         &mut self,
@@ -104,10 +128,7 @@ impl TransformWorker {
                 next_id,
                 clipboard,
             )
-            .map_err(|error| match error {
-                TransformError::Rejected(message) => EditFailure::Rejected(message),
-                TransformError::Fatal(message) => EditFailure::Fatal(message),
-            })?;
+            .map_err(edit_failure)?;
         Ok(TransformOutcome {
             tiles: result.tiles,
             tree: result.tree,
@@ -120,13 +141,142 @@ impl TransformWorker {
     }
 }
 
+fn edit_failure(error: TransformError) -> EditFailure {
+    match error {
+        TransformError::Rejected(message) => EditFailure::Rejected(message),
+        TransformError::Fatal(message) => EditFailure::Fatal(message),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::artwork_clipboard::MemoryClipboard;
-    use nyatidraw_api::AffineTransform;
     use nyatidraw_paint_cpu::{EditLimits, selection_all};
     use nyatidraw_paint_cpu::{RasterFragment, flatten_layer_tree_rgba8};
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One transaction from immutable source to reopened project.
+    fn gpu_geometry_commits_only_latest_pose_from_original_pixels() {
+        use crate::native_canvas::{default_layer_tree, system_timestamp_ns};
+        use nyatidraw_paint_cpu::transform_selection_affine;
+        use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey};
+
+        const LAYER: LayerId = LayerId(1);
+
+        let path = std::env::temp_dir().join(format!(
+            "nyatidraw-transform-pose-{}-{}.ntdr",
+            std::process::id(),
+            system_timestamp_ns()
+        ));
+        let db = ProjectDb::open(&path).unwrap();
+        let tree = default_layer_tree();
+        let canvas = CanvasSpec {
+            width_px: 16,
+            height_px: 16,
+            ..CanvasSpec::default()
+        };
+        db.persist_canvas_spec(canvas).unwrap();
+        let mut pixel = vec![0; TILE_BYTE_LEN];
+        pixel[TILE_BYTE_LEN - 4..].copy_from_slice(&[128, 32, 0, 128]);
+        let key = TileKey {
+            layer: LAYER,
+            mip: 0,
+            x: -1,
+            y: -1,
+        };
+        let before = TileSnapshot::from_tiles([(key, pixel)]).unwrap();
+        let mut session = HeadlessStrokeSession::new(SnapshotId(0), TileSnapshot::default());
+        let seed = session
+            .prepare_structural_change(SnapshotId(1), HistoryNodeId(1), 1, before.clone())
+            .unwrap();
+        db.commit_structural_with_layer_tree(&seed, &tree).unwrap();
+        session.accept_structural_change(&seed).unwrap();
+
+        let mask = Arc::new(selection_all([-2, -2], [4, 4], EditLimits::default()).unwrap());
+        let mut selection = Some(Arc::clone(&mask));
+        let mut worker = TransformWorker::default();
+        let mut next = 2;
+        let mut execute =
+            |worker: &mut TransformWorker, command, selection: &mut _, session: &mut _| {
+                worker.execute(
+                    command, LAYER, canvas, &tree, selection, session, &mut next, &db,
+                )
+            };
+        assert!(
+            execute(
+                &mut worker,
+                TransformCommand::Begin,
+                &mut selection,
+                &mut session
+            )
+            .is_ok()
+        );
+        let mut pose = |worker: &mut TransformWorker, transform| {
+            worker.preview_on_gpu(
+                transform,
+                LAYER,
+                canvas,
+                &tree,
+                &selection,
+                &mut session,
+                &db,
+            )
+        };
+        let first = AffineTransform {
+            offset_milli: [-9500, 5000],
+            ..AffineTransform::default()
+        };
+        let old = pose(&mut worker, first).ok().unwrap().generation;
+        let last = AffineTransform {
+            offset_milli: [20_000, -8500],
+            rotation_millidegrees: 27_500,
+            ..AffineTransform::default()
+        };
+        let current = pose(&mut worker, last).ok().unwrap();
+        assert!(
+            current
+                .corners_milli
+                .iter()
+                .all(|[x, y]| *x > 16_000 && *y < 0)
+        );
+        assert_eq!(session.current_snapshot(), SnapshotId(1));
+        assert_eq!(
+            db.load_reopened().unwrap().unwrap().current_tiles(),
+            &before
+        );
+        assert!(Arc::ptr_eq(selection.as_ref().unwrap(), &mask));
+        assert!(
+            execute(
+                &mut worker,
+                TransformCommand::Commit { generation: old },
+                &mut selection,
+                &mut session,
+            )
+            .is_err()
+        );
+
+        let expected =
+            transform_selection_affine(&before, &tree, LAYER, &mask, &last, EditLimits::default())
+                .unwrap();
+        let committed = execute(
+            &mut worker,
+            TransformCommand::Commit {
+                generation: current.generation,
+            },
+            &mut selection,
+            &mut session,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(committed.tiles, expected.paint.after);
+        assert_eq!(selection.as_deref(), Some(&expected.selection));
+        let reopened = db.load_reopened().unwrap().unwrap();
+        assert_eq!(reopened.current_tiles(), &expected.paint.after);
+        assert_eq!(reopened.history().node_count(), 2);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]

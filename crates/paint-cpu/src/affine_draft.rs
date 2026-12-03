@@ -21,6 +21,7 @@ pub struct AffineDraft {
     latest_generation: u64,
     candidate_generation: u64,
     candidate: Option<AffineResult>,
+    candidate_bytes: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -96,11 +97,25 @@ impl AffineDraft {
             latest_generation: 0,
             candidate_generation: 0,
             candidate: None,
+            candidate_bytes: 0,
         })
     }
 
     pub fn include_whole_layer_masks(&mut self) {
         self.whole_layer_masks = true;
+    }
+
+    /// The last successful candidate remains alive until its replacement is accepted.
+    /// GPU geometry preflight and final materialization must reserve the same bytes.
+    /// # Errors
+    /// Returns `LimitExceeded` if the existing candidate already exhausts the budget.
+    pub fn preview_budget(&self, limits: EditLimits) -> Result<EditLimits, EditError> {
+        let mut budget = limits.bounded();
+        budget.max_workspace_bytes = budget
+            .max_workspace_bytes
+            .checked_sub(self.candidate_bytes)
+            .ok_or(EditError::LimitExceeded)?;
+        Ok(budget)
     }
 
     /// Replaces a single candidate only after successful bounded calculation.
@@ -119,32 +134,9 @@ impl AffineDraft {
             return Err(AffineDraftError::StaleGeneration);
         }
         self.latest_generation = generation;
-        // A previous successful preview remains alive while its replacement
-        // computes. Count its changed tile payload and mask against the budget.
-        let retained = self.candidate.as_ref().map_or(0, |candidate| {
-            let [w, h] = candidate.selection.dimensions();
-            (candidate.paint.changed_tiles.len() as u64)
-                .saturating_mul(TILE_BYTE_LEN as u64)
-                .saturating_add(u64::from(w) * u64::from(h))
-                .saturating_add(
-                    candidate
-                        .paint
-                        .after
-                        .coverage_iter()
-                        .filter(|(key, tile)| {
-                            self.source
-                                .get_coverage(*key)
-                                .is_none_or(|original| original.hash() != tile.hash())
-                        })
-                        .count() as u64
-                        * nyatidraw_tiles::COVERAGE_TILE_BYTE_LEN as u64,
-                )
-        });
-        let mut budget = limits.bounded();
-        budget.max_workspace_bytes = budget
-            .max_workspace_bytes
-            .checked_sub(retained)
-            .ok_or(AffineDraftError::Edit(EditError::LimitExceeded))?;
+        let budget = self
+            .preview_budget(limits)
+            .map_err(AffineDraftError::Edit)?;
         let result = transform_layers_affine(
             &self.source,
             &self.tree,
@@ -155,6 +147,27 @@ impl AffineDraft {
             budget,
         )
         .map_err(AffineDraftError::Edit)?;
+        let [width, height] = result.selection.dimensions();
+        let changed_masks = if *transform == AffineTransform::default() {
+            0
+        } else {
+            result
+                .paint
+                .after
+                .coverage_iter()
+                .filter(|(key, tile)| {
+                    self.source
+                        .get_coverage(*key)
+                        .is_none_or(|original| original.hash() != tile.hash())
+                })
+                .count() as u64
+        };
+        self.candidate_bytes = (result.paint.changed_tiles.len() as u64)
+            .saturating_mul(TILE_BYTE_LEN as u64)
+            .saturating_add(u64::from(width) * u64::from(height))
+            .saturating_add(
+                changed_masks.saturating_mul(nyatidraw_tiles::COVERAGE_TILE_BYTE_LEN as u64),
+            );
         self.candidate = Some(result);
         self.candidate_generation = generation;
         self.candidate.as_ref().ok_or(AffineDraftError::NoPreview)

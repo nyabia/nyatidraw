@@ -366,6 +366,30 @@ impl Editor {
         self,
         operation: impl FnOnce(&mut WebDocument) -> Result<CanvasUpdate, WebError>,
     ) -> Result<(), String> {
+        self.try_runtime_edit(false, |runtime| {
+            operation(&mut runtime.document)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    pub(crate) fn try_edit_command(self, command: EditCommand) -> Result<(), String> {
+        let begin_transform = matches!(
+            command,
+            EditCommand::FreeTransform(
+                TransformCommand::Begin
+                    | TransformCommand::Paste
+                    | TransformCommand::ImportRaster(_)
+            ) | EditCommand::PasteSelection
+        );
+        self.try_runtime_edit(begin_transform, |runtime| runtime.edit_command(command))
+    }
+
+    fn try_runtime_edit(
+        self,
+        begin_transform: bool,
+        operation: impl FnOnce(&mut Runtime) -> Result<Option<CanvasUpdate>, String>,
+    ) -> Result<(), String> {
         if self.modal.peek().is_some()
             || *self.integration_busy.peek()
             || *self.integration_closed.peek()
@@ -390,17 +414,18 @@ impl Editor {
             }
             runtime.cancel_artwork_move()?;
             runtime.clear_transform_drag();
-            let correction_before = runtime.document.color_adjustment_projection().is_some();
-            let edited = operation(&mut runtime.document);
-            if correction_before || runtime.document.color_adjustment_projection().is_some() {
-                persist_edit = edited.as_ref().is_ok_and(|update| update.committed);
+            let draft_before = runtime.has_edit_draft();
+            let edited = operation(runtime);
+            if draft_before || runtime.has_edit_draft() {
+                persist_edit = edited
+                    .as_ref()
+                    .is_ok_and(|update| update.as_ref().is_some_and(|update| update.committed));
             }
-            edited.map_err(|e| e.to_string()).and_then(|update| {
-                let result = runtime.apply(&update);
-                if result.is_err() {
-                    runtime.gpu_failed = true;
+            edited.and_then(|update| {
+                if let Some(update) = update {
+                    runtime.sync_edit(&update, begin_transform)?;
                 }
-                result
+                Ok(())
             })
         };
         match result {
@@ -589,6 +614,7 @@ impl Editor {
                     runtime.pressure_mapper.clear();
                     runtime.clear_transform_drag();
                     runtime.pan_start = None;
+                    let had_transform = runtime.document.transform_projection().is_some();
                     let update = if runtime.document.color_adjustment_projection().is_some() {
                         runtime
                             .document
@@ -596,7 +622,7 @@ impl Editor {
                                 nyatidraw_api::ColorAdjustmentCommand::Cancel,
                             ))
                             .map_err(|e| e.to_string())?
-                    } else if runtime.document.transform_projection().is_some() {
+                    } else if had_transform {
                         runtime
                             .document
                             .apply_edit(nyatidraw_api::EditCommand::FreeTransform(
@@ -615,7 +641,7 @@ impl Editor {
                     };
                     runtime.renderer.set_gesture_preview(&[], false);
                     refresh = true;
-                    save = true;
+                    save = !had_transform;
                     runtime.apply(&update)?;
                     if phase == "overflow" {
                         return Err(
@@ -692,11 +718,9 @@ impl Editor {
             {
                 let update = runtime
                     .document
-                    .apply_edit(nyatidraw_api::EditCommand::FreeTransform(
-                        nyatidraw_api::TransformCommand::Begin,
-                    ))
-                    .map_err(|e| e.to_string())?;
-                runtime.apply(&update)?;
+                    .apply_edit(EditCommand::FreeTransform(TransformCommand::Begin))
+                    .map_err(|error| error.to_string())?;
+                runtime.sync_edit(&update, true)?;
                 refresh = true;
             }
             if let Some(projection) = runtime.document.transform_projection()
@@ -1481,11 +1505,9 @@ impl Editor {
                 size,
                 pixels: pixels.into(),
             };
-            self.try_edit(|document| {
-                document.apply_edit(nyatidraw_api::EditCommand::FreeTransform(
-                    nyatidraw_api::TransformCommand::ImportRaster(import),
-                ))
-            })?;
+            self.try_edit_command(EditCommand::FreeTransform(TransformCommand::ImportRaster(
+                import,
+            )))?;
             if let Some(runtime) = self.runtime.peek().borrow_mut().as_mut() {
                 runtime.selected_tool = DrawingTool::MoveSelection;
                 runtime
@@ -1532,6 +1554,13 @@ impl Editor {
             }
             if let Err(error) = runtime.tool_preferences.restore_fallback(&mut document) {
                 return self.warn(error);
+            }
+            if let Err(error) = runtime
+                .renderer
+                .validate_document(document.canvas(), document.display_layers())
+            {
+                self.warn(error);
+                return;
             }
             match runtime.renderer.sync_document(&document) {
                 Ok(()) => {
@@ -1656,17 +1685,69 @@ impl Runtime {
         {
             return Ok(false);
         }
-        let update = self
-            .document
-            .apply_edit(EditCommand::FreeTransform(TransformCommand::Preview(
-                pending.candidate,
-            )))
-            .map_err(|error| error.to_string())?;
-        self.apply(&update)?;
+        if let Some(update) = self.edit_command(EditCommand::FreeTransform(
+            TransformCommand::Preview(pending.candidate),
+        ))? {
+            self.sync_edit(&update, false)?;
+        }
         Ok(true)
     }
 
+    fn has_edit_draft(&self) -> bool {
+        self.document.transform_projection().is_some()
+            || self.document.color_adjustment_projection().is_some()
+    }
+
+    fn edit_command(&mut self, command: EditCommand) -> Result<Option<CanvasUpdate>, String> {
+        if let EditCommand::FreeTransform(TransformCommand::Preview(pose)) = command
+            && self.renderer.has_affine_preview()
+        {
+            let previous = self.document.transform_projection().map(|p| p.transform);
+            let staged = self.document.preview_transform_on_gpu(pose);
+            if let Ok(projection) = &staged
+                && self.renderer.update_affine_preview(projection)
+            {
+                return Ok(None);
+            }
+            match self.document.apply_edit(command) {
+                Ok(update) => {
+                    self.renderer.end_affine_preview();
+                    return Ok(Some(update));
+                }
+                Err(error) => {
+                    // GPU geometry was staged but the renderer did not accept
+                    // it. Keep the last presented pose if CPU fallback also fails.
+                    if staged.is_ok()
+                        && let Some(previous) = previous
+                        && let Ok(restored) = self.document.preview_transform_on_gpu(previous)
+                    {
+                        self.renderer.update_affine_preview(&restored);
+                    }
+                    return Err(error.to_string());
+                }
+            }
+        }
+        self.document
+            .apply_edit(command)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
+    fn sync_edit(&mut self, update: &CanvasUpdate, begin_transform: bool) -> Result<(), String> {
+        if let Err(error) = self.apply(update) {
+            self.gpu_failed = true;
+            return Err(error);
+        }
+        if begin_transform {
+            self.renderer.begin_affine_preview(&self.document);
+        }
+        Ok(())
+    }
+
     pub fn apply(&mut self, update: &CanvasUpdate) -> Result<(), String> {
+        if self.document.transform_projection().is_none() {
+            self.renderer.end_affine_preview();
+        }
         let had_overlay = self.document.has_animation_display();
         if (update.structure_changed
             || update.committed

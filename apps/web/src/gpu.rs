@@ -162,11 +162,49 @@ impl WebRenderer {
         self.sync_chrome(doc)
     }
 
+    pub fn begin_affine_preview(&mut self, doc: &WebDocument) {
+        if let Some(mask) = doc.selection() {
+            self.scene.try_begin_affine_preview(
+                doc.display_active_layer(),
+                mask.origin(),
+                mask.dimensions(),
+                mask.coverage_bytes(),
+            );
+        }
+    }
+
+    pub const fn has_affine_preview(&self) -> bool {
+        self.scene.has_affine_preview()
+    }
+
+    pub fn update_affine_preview(
+        &mut self,
+        projection: &nyatidraw_api::TransformProjection,
+    ) -> bool {
+        if !self.scene.update_affine_preview(projection) {
+            return false;
+        }
+        // The live handles follow the pose. Do not draw the pinned source
+        // marquee over the moving pixels or regenerate a selection per frame.
+        if self.selection.take().is_some() {
+            self.scene.set_selection_overlay(None);
+        }
+        true
+    }
+
+    pub fn end_affine_preview(&mut self) {
+        self.scene.end_affine_preview();
+    }
+
     pub fn sync_chrome(&mut self, doc: &WebDocument) -> Result<(), String> {
         self.scene
             .set_solo(doc.solo_node())
             .map_err(|e| format!("Solo: {e:?}"))?;
-        self.sync_selection(doc.selection())
+        if self.scene.has_affine_preview() {
+            Ok(())
+        } else {
+            self.sync_selection(doc.selection())
+        }
     }
 
     pub fn preview_artwork_move(
