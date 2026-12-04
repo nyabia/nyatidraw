@@ -217,7 +217,7 @@ fn FileButtons(#[props(default = false)] extended: bool) -> Element {
                             async move {
                                 if busy() { return; }
                                 if file_action == 1 {
-                                    if let Some(host) = &host && let Err(error) = host.new_drawing() {
+                                    if let Some(host) = &host && let Err(error) = host.new_drawing(nyatidraw_api::CanvasSpec::DEFAULT) {
                                         live_ink.publish_activation_notice(error);
                                     }
                                     return;

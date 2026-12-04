@@ -525,7 +525,7 @@ pub(crate) fn panel(
         PanelKind::ToolProperties => format!("panel-ToolProperties-{:?}", p.drawing_tool),
         _ => format!("panel-{kind:?}"),
     };
-    div()
+    let panel = div()
         .id(panel_id)
         .size_full()
         .overflow_y_scroll()
@@ -538,8 +538,8 @@ pub(crate) fn panel(
                     .text_color(ui.cx.theme().danger)
                     .child(message.clone()),
             )
-        })
-        .into_any_element()
+        });
+    ui.view.protect_panel_touch(kind, panel)
 }
 
 pub(crate) fn animation(

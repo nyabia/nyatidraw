@@ -159,6 +159,9 @@ impl WebRenderer {
             .replace_document(size, doc.display_layers().clone())
             .map_err(|error| format!("Replace canvas scene: {error:?}"))?;
         upload_snapshot(&mut self.scene, doc)?;
+        if doc.is_drawing() && doc.has_animation_display() {
+            upload_tiles(&mut self.scene, doc.snapshot(), doc.display_layers())?;
+        }
         self.sync_chrome(doc)
     }
 
@@ -279,8 +282,12 @@ impl WebRenderer {
             if doc.display_layers().raster(key.layer).is_none() {
                 continue;
             }
-            let pixels = doc
-                .display_snapshot()
+            let snapshot = if doc.is_drawing() && doc.has_animation_display() {
+                doc.snapshot()
+            } else {
+                doc.display_snapshot()
+            };
+            let pixels = snapshot
                 .get(*key)
                 .map_or(self.zero_tile.as_ref(), |tile| tile.pixels());
             self.scene
@@ -295,18 +302,23 @@ impl WebRenderer {
         doc: &WebDocument,
         keys: &[nyatidraw_tiles::CoverageTileKey],
     ) -> Result<(), String> {
+        let snapshot = if doc.is_drawing() && doc.has_animation_display() {
+            doc.snapshot()
+        } else {
+            doc.display_snapshot()
+        };
         let ids = doc.display_layers().mask_ids();
         for &key in keys {
             if !ids.contains(&key.mask) {
                 continue;
             }
-            if let Some(tile) = doc.display_snapshot().get_coverage(key) {
+            if let Some(tile) = snapshot.get_coverage(key) {
                 self.scene
                     .upload_mask_tile(key, tile.pixels())
                     .map_err(|error| format!("Upload mask: {error:?}"))?;
             } else {
                 self.scene
-                    .replace_mask_tiles(doc.display_snapshot())
+                    .replace_mask_tiles(snapshot)
                     .map_err(|error| format!("Restore mask: {error:?}"))?;
                 break;
             }

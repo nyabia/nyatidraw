@@ -1,61 +1,192 @@
 use super::*;
-use gpui_kit::component::input::{Input, InputEvent};
+use gpui_kit::component::{
+    Selectable,
+    input::{Input, InputEvent},
+};
 use nyatidraw_editor_ui::canvas_size::{
     COMMON_PRESETS, CanvasDraft, CanvasPreset, MORE_PRESETS, scaled_export_axis,
     scaled_export_percent,
 };
 
-pub(super) struct PageDraft {
-    model: CanvasDraft,
-    dimensions: [Entity<InputState>; 2],
-    source: [u32; 2],
-    _inputs: Vec<Subscription>,
-    more: bool,
-    pub(super) export: bool,
-    pending: Option<u128>,
-    accepted: bool,
-    percent: Entity<InputState>,
-    export_axis: usize,
-    error: Option<String>,
+const MULTIPLIERS: [u32; 3] = [2, 3, 5];
+const RESIZE_HELP: &str = "왼쪽 위 기준으로 출력 영역만 바뀝니다. 그림은 회전하거나 지워지지 않습니다.";
+const NEW_HELP: &str = "투명한 레이어 하나로 시작합니다. 지금 그림을 보관하려면 먼저 저장하세요.";
+
+/// A presentation of the shared draft for a host with real browser text inputs.
+pub struct CanvasDialog<'a> {
+    pub creating: bool,
+    pub dimensions: [&'a str; 2],
+    pub source: String,
+    pub selected_preset: Option<&'static str>,
+    pub help: &'static str,
+    pub error: Option<&'a str>,
+    pub invalid_dimensions: bool,
+    pub more: bool,
+    pub busy: bool,
+    pub can_apply: bool,
+    pub can_crop: bool,
+    pub can_undo: bool,
+    pub can_scale: [bool; MULTIPLIERS.len()],
+}
+
+impl CanvasDialog<'_> {
+    pub fn presets() -> impl Iterator<Item = (CanvasPreset, bool)> {
+        COMMON_PRESETS
+            .into_iter()
+            .map(|preset| (preset, false))
+            .chain(MORE_PRESETS.into_iter().map(|preset| (preset, true)))
+    }
+}
+
+pub enum CanvasDialogAction {
+    Width(String),
+    Height(String),
+    Preset(usize),
+    More,
+    Swap,
+    Scale(u32),
+    Undo,
+    Apply,
+    Crop,
+    Cancel,
 }
 
 #[derive(Clone, Copy)]
-enum SizeAction {
-    Preset(CanvasPreset),
-    Multiply(u32),
-    Swap,
-    Undo,
+enum PageMode {
+    New(CanvasSpec),
+    Resize,
+    Export,
+}
+
+struct NativeInputs {
+    dimensions: [Entity<InputState>; 2],
+    _subscriptions: [Subscription; 2],
+}
+
+struct ExportDraft {
+    source: [u32; 2],
+    percent: Entity<InputState>,
+    axis: usize,
+    _subscription: Subscription,
+}
+
+#[derive(Clone, Copy)]
+enum ResizeOutcome {
+    Dimensions([u32; 2]),
+    Crop,
+}
+
+struct PendingResize {
+    id: u128,
+    outcome: ResizeOutcome,
+    revision: Revision,
+    baseline_error: Option<String>,
+    accepted: bool,
+}
+
+pub(super) struct PageDraft {
+    model: CanvasDraft,
+    mode: PageMode,
+    native: Option<NativeInputs>,
+    export: Option<ExportDraft>,
+    more: bool,
+    pending: Option<PendingResize>,
+    error: Option<String>,
+    last_axis: Option<usize>,
+    edge_limit: Option<u32>,
+    edge_error: Option<String>,
 }
 
 impl PageDraft {
-    pub(super) fn is_pending(&self) -> bool {
-        self.pending.is_some()
+    fn size(&self) -> Result<[u32; 2], &str> {
+        self.check_edge(self.model.current.size()?)
     }
+
+    fn check_edge(&self, size: [u32; 2]) -> Result<[u32; 2], &str> {
+        if self.edge_limit.is_some_and(|max| size.into_iter().any(|edge| edge > max)) {
+            Err(self.edge_error.as_deref().expect("message for edge limit"))
+        } else {
+            Ok(size)
+        }
+    }
+
+    fn can_scale(&self, factor: u32) -> bool {
+        self.size().is_ok_and(|size| {
+            size.into_iter().all(|edge| edge.checked_mul(factor).is_some_and(|edge| {
+                self.edge_limit.is_none_or(|max| edge <= max)
+            })) && u64::from(size[0]) * u64::from(size[1]) * u64::from(factor).pow(2)
+                <= nyatidraw_tiles::MAX_FLATTENED_PIXELS
+        })
+    }
+
+    fn type_dimension(&mut self, axis: usize, value: String) {
+        let current = &self.model.current;
+        if value == *[&current.width, &current.height][axis] {
+            return;
+        }
+        if self.last_axis != Some(axis) {
+            self.model.finish_typing();
+        }
+        self.last_axis = Some(axis);
+        self.model.type_dimension(axis == 0, value);
+        self.error = None;
+    }
+
+    fn busy(&self, snapshot: &UiProjection) -> bool {
+        self.pending.is_some() || snapshot.edit.busy || snapshot.edit.transform.is_some()
+            || snapshot.edit.color_adjustment.is_some() || snapshot.animation.playing
+    }
+
+    fn controls(&self, snapshot: &UiProjection) -> CanvasDialog<'_> {
+        let size = self.size();
+        let busy = self.busy(snapshot);
+        let creating = matches!(self.mode, PageMode::New(_));
+        CanvasDialog {
+            creating,
+            dimensions: [&self.model.current.width, &self.model.current.height],
+            source: self.model.current.label(),
+            selected_preset: self.model.current.source.and_then(|(preset, multiplier)| (multiplier == 1).then_some(preset.name)),
+            help: if creating { NEW_HELP } else { RESIZE_HELP },
+            error: self.error.as_deref().or_else(|| size.as_ref().err().copied()),
+            invalid_dimensions: size.is_err(),
+            more: self.more,
+            busy,
+            can_apply: !busy && size.is_ok(),
+            can_crop: !creating && !busy && snapshot.edit.has_selection
+                && snapshot.animation.frames.is_empty(),
+            can_undo: !busy && self.model.can_undo(),
+            can_scale: MULTIPLIERS.map(|factor| !busy && self.can_scale(factor)),
+        }
+    }
+
     fn scaled_size(&self, cx: &App) -> Result<[u32; 2], String> {
-        let axis = self.export_axis;
+        let export = self.export.as_ref().expect("open export dialog");
+        let axis = export.axis;
         if axis == 2 {
-            return self
+            return export
                 .percent
                 .read(cx)
                 .value()
                 .parse::<f64>()
                 .ok()
-                .and_then(|value| scaled_export_percent(self.source, value))
+                .and_then(|value| scaled_export_percent(export.source, value))
                 .ok_or_else(|| "비율은 0보다 크고 100 이하로 입력하세요.".into());
         }
-        self.dimensions[axis]
+        self.native.as_ref().expect("export inputs").dimensions[axis]
             .read(cx)
             .value()
             .parse::<u32>()
             .ok()
-            .and_then(|value| scaled_export_axis(self.source, axis, value))
-            .ok_or_else(|| format!("크기는 1~{} px로 입력하세요.", self.source[axis]))
+            .and_then(|value| scaled_export_axis(export.source, axis, value))
+            .ok_or_else(|| format!("크기는 1~{} px로 입력하세요.", export.source[axis]))
     }
-    fn read_fields(&mut self, cx: &App) {
-        for (i, field) in self.dimensions.iter().enumerate() {
-            let value = field.read(cx).value().to_string();
-            if value != *[&self.model.current.width, &self.model.current.height][i] {
-                self.model.type_dimension(i == 0, value);
+
+    fn sync_native_fields(&self, window: &mut Window, cx: &mut App) {
+        if let Some(native) = &self.native {
+            for (field, value) in native.dimensions.iter().zip([&self.model.current.width, &self.model.current.height]) {
+                if field.read(cx).value().as_ref() != value {
+                    field.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+                }
             }
         }
     }
@@ -63,424 +194,366 @@ impl PageDraft {
 
 impl EditorView {
     pub(super) fn poll_page_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.page.as_ref().and_then(|page| page.pending) else {
-            return;
-        };
-        let accepted = self.page.as_ref().is_some_and(|page| page.accepted);
-        if accepted {
-            let snapshot = self.host.snapshot();
-            if let WorkspaceProjection::Error { summary } = snapshot.workspace {
-                if let Some(page) = self.page.as_mut() {
+        let Some(page) = self.page.as_mut() else { return; };
+        let Some(pending) = page.pending.as_mut() else { return; };
+        if !pending.accepted {
+            match self.host.take_command_result(pending.id) {
+                Some(Ok(())) => pending.accepted = true,
+                Some(Err(error)) => {
                     page.pending = None;
-                    page.accepted = false;
-                    page.error = Some(summary);
-                }
-                return;
-            }
-            if snapshot.edit.busy {
-                return;
-            }
-            if let Some(error) = snapshot.edit.error {
-                if let Some(page) = self.page.as_mut() {
-                    page.pending = None;
-                    page.accepted = false;
                     page.error = Some(error);
+                    return;
                 }
-            } else {
-                self.page = None;
-                window.focus(&self.focus, cx);
+                None => return,
             }
+        }
+        let snapshot = self.host.snapshot();
+        let error = match snapshot.workspace {
+            WorkspaceProjection::Error { summary } => Some(summary),
+            _ if snapshot.edit.busy => return,
+            _ => snapshot.edit.error.filter(|error| {
+                snapshot.revision != pending.revision || Some(error) != pending.baseline_error.as_ref()
+            }),
+        };
+        if error.is_some() {
+            page.pending = None;
+            page.error = error;
             return;
         }
-        match self.host.take_command_result(id) {
-            Some(Ok(())) => {
-                if let Some(page) = self.page.as_mut() {
-                    page.accepted = true;
-                }
-                cx.notify();
-            }
-            Some(Err(error)) => {
-                if let Some(page) = self.page.as_mut() {
-                    page.pending = None;
-                    page.error = Some(error);
-                }
-            }
-            None => {}
+        let applied = match pending.outcome {
+            ResizeOutcome::Dimensions(size) => size == [snapshot.canvas.width_px, snapshot.canvas.height_px],
+            ResizeOutcome::Crop => !snapshot.edit.has_selection,
+        };
+        if applied {
+            self.page = None;
+            window.focus(&self.focus, cx);
         }
     }
+
     pub(super) fn open_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let snapshot = self.host.snapshot();
-        let model = CanvasDraft::new(snapshot.canvas);
-        let dimensions = [&model.current.width, &model.current.height]
-            .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value.clone())));
-        let percent = cx.new(|cx| InputState::new(window, cx).default_value("100"));
-        let mut subscriptions: Vec<Subscription> = dimensions
-            .iter()
-            .enumerate()
-            .map(|(axis, field)| {
-                cx.subscribe_in(
-                    field,
-                    window,
-                    move |view, _, event: &InputEvent, window, cx| match event {
-                        InputEvent::Change => {
-                            if let Some(page) = view.page.as_mut().filter(|page| page.export) {
-                                page.export_axis = axis;
-                                page.error = None;
-                                if let Ok(size) = page.scaled_size(cx) {
-                                    let other = 1 - axis;
-                                    page.dimensions[other].update(cx, |input, cx| {
-                                        input.set_value(size[other].to_string(), window, cx)
-                                    });
-                                    let percent = f64::from(size[axis]) * 100.0
-                                        / f64::from(page.source[axis]);
-                                    page.percent.update(cx, |input, cx| {
-                                        input.set_value(format!("{percent:.2}"), window, cx)
-                                    });
-                                }
-                            }
-                            cx.notify();
-                        }
+        self.open_page_mode(PageMode::Resize, snapshot.canvas, window, cx);
+    }
+
+    pub(super) fn open_new_page(&mut self, canvas: CanvasSpec, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_page_mode(PageMode::New(canvas), canvas, window, cx);
+    }
+
+    pub(super) fn open_export_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let snapshot = self.host.snapshot();
+        self.open_page_mode(PageMode::Export, snapshot.canvas, window, cx);
+    }
+
+    fn open_page_mode(&mut self, mode: PageMode, canvas: CanvasSpec, window: &mut Window, cx: &mut Context<Self>) {
+        let model = CanvasDraft::new(canvas);
+        let native = (!self.host.uses_browser_canvas_dialog() || matches!(mode, PageMode::Export))
+            .then(|| {
+                let dimensions = [&model.current.width, &model.current.height]
+                    .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value.clone())));
+                let subscriptions = std::array::from_fn(|axis| cx.subscribe_in(
+                    &dimensions[axis], window,
+                    move |view, field, event: &InputEvent, window, cx| match event {
+                        InputEvent::Change => view.page_dimension_changed(axis, field.read(cx).value().to_string(), window, cx),
                         InputEvent::PressEnter { .. } => view.commit_page(false, window, cx),
-                        _ => {}
-                    },
-                )
-            })
-            .collect();
-        subscriptions.push(cx.subscribe_in(
-            &percent,
-            window,
-            |view, field, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change)
-                    && let Some(page) = view.page.as_mut().filter(|page| page.export)
-                {
-                    if let Ok(value) = field.read(cx).value().parse::<f64>() {
-                        if value.is_finite() && value > 0.0 && value <= 100.0 {
-                            let size = scaled_export_percent(page.source, value)
-                                .expect("validated percent");
-                            for (field, value) in page.dimensions.iter().zip(size) {
-                                field.update(cx, |input, cx| {
-                                    input.set_value(value.to_string(), window, cx)
-                                });
+                        InputEvent::Blur => {
+                            if let Some(page) = view.page.as_mut() {
+                                page.model.finish_typing();
                             }
-                            page.export_axis = 2;
-                            page.error = None;
-                        } else {
-                            page.error = Some("비율은 0보다 크고 100 이하로 입력하세요.".into());
                         }
-                    } else {
-                        page.error = Some("비율을 입력하세요.".into());
-                    }
-                    cx.notify();
+                        InputEvent::Focus => {}
+                    },
+                ));
+                NativeInputs { dimensions, _subscriptions: subscriptions }
+            });
+        let export = matches!(mode, PageMode::Export).then(|| {
+            let percent = cx.new(|cx| InputState::new(window, cx).default_value("100"));
+            let subscription = cx.subscribe_in(&percent, window, |view, field, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => view.export_percent_changed(field.read(cx).value().as_ref(), window, cx),
+                    InputEvent::PressEnter { .. } => view.commit_page(false, window, cx),
+                    _ => {}
                 }
-            },
-        ));
-        let focus = dimensions[0].read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+            });
+            ExportDraft { source: [canvas.width_px, canvas.height_px], percent, axis: 0, _subscription: subscription }
+        });
+        let focus = native.as_ref().map(|native| native.dimensions[0].read(cx).focus_handle(cx));
+        let edge_limit = self.host.canvas_edge_limit();
         self.page = Some(PageDraft {
             model,
-            dimensions,
-            source: [snapshot.canvas.width_px, snapshot.canvas.height_px],
-            _inputs: subscriptions,
-            export: false,
+            mode,
+            native,
+            export,
             more: false,
             pending: None,
-            accepted: false,
-            percent,
-            export_axis: 0,
             error: None,
+            last_axis: None,
+            edge_limit,
+            edge_error: edge_limit.map(|limit| format!("가로와 세로는 각각 1~{limit} px로 입력하세요.")),
         });
+        self.notice = None;
+        if let Some(focus) = focus {
+            window.focus(&focus, cx);
+        }
         cx.notify();
     }
 
-    fn size_button(
+    pub(super) fn close_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page.as_ref().is_some_and(|page| page.pending.is_none()) {
+            self.page = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn focus_page_field(
         &self,
-        label: &'static str,
-        action: SizeAction,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        control(label, true)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                let Some(page) = view.page.as_mut() else {
-                    return;
-                };
-                page.read_fields(cx);
-                match action {
-                    SizeAction::Preset(preset) => page.model.choose_preset(preset),
-                    SizeAction::Swap => page.model.swap_axes(),
-                    SizeAction::Multiply(factor) => {
-                        if page.model.current.multiplied(factor).is_none() {
-                            page.error = Some(
-                                "현재 출력 한도를 초과하거나 크기가 올바르지 않습니다.".into(),
-                            );
-                            cx.notify();
-                            return;
-                        }
-                        page.model.multiply(factor);
-                    }
-                    SizeAction::Undo => page.model.undo(),
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = &self.page else { return; };
+        let Some(native) = &page.native else { return; };
+        if page.pending.is_some() { return; }
+        let fields = [
+            Some(&native.dimensions[0]),
+            Some(&native.dimensions[1]),
+            page.export.as_ref().map(|export| &export.percent),
+        ];
+        let len = if page.export.is_some() { 3 } else { 2 };
+        let focused = fields.iter().position(|field| {
+            field.is_some_and(|field| field.read(cx).focus_handle(cx).is_focused(window))
+        });
+        let index = focused.map_or(0, |i| (i + if reverse { len - 1 } else { 1 }) % len);
+        if let Some(field) = fields[index] {
+            let focus = field.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    fn page_dimension_changed(&mut self, axis: usize, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.page.as_mut() else { return; };
+        if let Some(export) = &mut page.export {
+            export.axis = axis;
+            page.error = None;
+            if let Ok(size) = page.scaled_size(cx) {
+                let export = page.export.as_ref().expect("export fields");
+                let other = 1 - axis;
+                page.native.as_ref().expect("export inputs").dimensions[other].update(cx, |input, cx| {
+                    input.set_value(size[other].to_string(), window, cx);
+                });
+                let percent = f64::from(size[axis]) * 100.0 / f64::from(export.source[axis]);
+                export.percent.update(cx, |input, cx| input.set_value(format!("{percent:.2}"), window, cx));
+            }
+        } else {
+            page.type_dimension(axis, value);
+        }
+        cx.notify();
+    }
+
+    fn export_percent_changed(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.page.as_mut() else { return; };
+        let Some(export) = page.export.as_mut() else { return; };
+        export.axis = 2;
+        if let Some(size) = value.parse::<f64>().ok().and_then(|value| scaled_export_percent(export.source, value)) {
+            for (field, value) in page.native.as_ref().expect("export inputs").dimensions.iter().zip(size) {
+                field.update(cx, |input, cx| input.set_value(value.to_string(), window, cx));
+            }
+        }
+        page.error = None;
+        cx.notify();
+    }
+
+    pub(super) fn browser_canvas_dialog(&self) -> Option<CanvasDialog<'_>> {
+        let page = self.page.as_ref()?;
+        page.native.is_none().then(|| page.controls(&self.projection))
+    }
+
+    pub fn canvas_dialog_action(&mut self, action: CanvasDialogAction, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.page.as_mut().filter(|page| page.export.is_none()) else { return; };
+        if matches!(action, CanvasDialogAction::Cancel) {
+            self.close_page(window, cx);
+            return;
+        }
+        if page.busy(&self.host.snapshot()) {
+            return;
+        }
+        match action {
+            CanvasDialogAction::Apply => return self.commit_page(false, window, cx),
+            CanvasDialogAction::Crop => return self.commit_page(true, window, cx),
+            CanvasDialogAction::Width(value) => page.type_dimension(0, value),
+            CanvasDialogAction::Height(value) => page.type_dimension(1, value),
+            CanvasDialogAction::Preset(index) => {
+                if let Some((preset, _)) = CanvasDialog::presets().nth(index) {
+                    page.model.choose_preset(preset);
                 }
-                page.error = None;
-                for (field, value) in page
-                    .dimensions
-                    .iter()
-                    .zip([&page.model.current.width, &page.model.current.height])
-                {
-                    field.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
-                }
-                cx.notify();
-            }))
-            .into_any_element()
+            }
+            CanvasDialogAction::More => page.more = !page.more,
+            CanvasDialogAction::Swap => page.model.swap_axes(),
+            CanvasDialogAction::Scale(factor) if MULTIPLIERS.contains(&factor) && page.can_scale(factor) => page.model.multiply(factor),
+            CanvasDialogAction::Undo => page.model.undo(),
+            CanvasDialogAction::Scale(_) | CanvasDialogAction::Cancel => return,
+        }
+        page.error = None;
+        page.sync_native_fields(window, cx);
+        cx.notify();
     }
 
     pub(super) fn commit_page(&mut self, crop: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.poll_dock_resize();
-        let Some(page) = self.page.as_mut() else {
-            return;
-        };
-        if page.pending.is_some() {
-            return;
-        }
-        page.read_fields(cx);
-        if page.export {
-            let result = page
-                .scaled_size(cx)
-                .and_then(|size| self.host.file_action(FileAction::ExportSizedPng(size)));
+        let Some(page) = self.page.as_mut() else { return; };
+        if page.pending.is_some() { return; }
+        if matches!(page.mode, PageMode::Export) {
+            let result = page.scaled_size(cx).and_then(|size| self.host.file_action(FileAction::ExportSizedPng(size)));
             match result {
-                Ok(()) => {
-                    self.page = None;
-                    window.focus(&self.focus, cx);
-                }
-                Err(error) => {
-                    page.error = Some(error);
-                }
+                Ok(()) => self.close_page(window, cx),
+                Err(error) => { page.error = Some(error); cx.notify(); }
             }
-            cx.notify();
             return;
         }
+        let snapshot = self.host.snapshot();
+        if page.busy(&snapshot) { return; }
         if self.pending_dock_resize.is_some() {
             page.error = Some("작업공간 경계를 저장 중입니다. 잠시 후 다시 시도하세요.".into());
             cx.notify();
             return;
         }
-        let command = if crop {
-            EditCommand::CropPageToSelection
+        let outcome = if crop {
+            if !matches!(page.mode, PageMode::Resize) || !snapshot.edit.has_selection
+                || !snapshot.animation.frames.is_empty()
+            {
+                return;
+            }
+            ResizeOutcome::Crop
         } else {
-            match page.model.current.size() {
-                Ok(size) => EditCommand::ResizePage { size },
-                Err(error) => {
-                    page.error = Some(error.into());
-                    cx.notify();
-                    return;
-                }
+            match page.size() {
+                Ok(size) => ResizeOutcome::Dimensions(size),
+                Err(_) => return,
             }
         };
-        let result = self
-            .host
-            .begin_tracked_command(self.host.snapshot().revision, EditorCommand::Edit(command));
-        match result {
-            Ok(Some(id)) => page.pending = Some(id),
-            Ok(None) => {
-                self.page = None;
-                window.focus(&self.focus, cx);
+        let command = match outcome {
+            ResizeOutcome::Dimensions([width_px, height_px]) => {
+                if let PageMode::New(canvas) = page.mode {
+                    let action = FileAction::New(CanvasSpec { width_px, height_px, ..canvas });
+                    match self.host.file_action(action) {
+                        Ok(()) => self.close_page(window, cx),
+                        Err(error) => { page.error = Some(error); cx.notify(); }
+                    }
+                    return;
+                }
+                if [width_px, height_px] == [snapshot.canvas.width_px, snapshot.canvas.height_px] {
+                    self.close_page(window, cx);
+                    return;
+                }
+                EditCommand::ResizePage { size: [width_px, height_px] }
             }
+            ResizeOutcome::Crop => EditCommand::CropPageToSelection,
+        };
+        match self.host.begin_tracked_command(snapshot.revision, EditorCommand::Edit(command)) {
+            Ok(Some(id)) => {
+                page.pending = Some(PendingResize {
+                    id,
+                    outcome,
+                    revision: snapshot.revision,
+                    baseline_error: snapshot.edit.error,
+                    accepted: false,
+                });
+                page.error = None;
+            }
+            Ok(None) => self.close_page(window, cx),
             Err(error) => page.error = Some(error),
         }
         cx.notify();
     }
 
-    pub(super) fn page_dialog(&self, _window: &mut Window, cx: &Context<Self>) -> AnyElement {
-        let page = self.page.as_ref().expect("open canvas dialog");
-        if page.export {
-            return self.export_dialog(page, cx);
+    pub(super) fn page_dialog(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let page = self.page.as_ref()?;
+        let native = page.native.as_ref()?;
+        if let Some(export) = &page.export {
+            return Some(self.export_dialog(page, native, export, cx));
         }
-        if page.pending.is_some() {
-            return div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba(0x000000a8))
-                .child(
-                    div()
-                        .p_4()
-                        .rounded_md()
-                        .bg(rgb(0x393939))
-                        .child("캔버스 변경 적용 중…"),
-                )
-                .into_any_element();
-        }
+        let controls = page.controls(&self.projection);
         let mut presets = div().flex().flex_wrap().gap_1();
-        for preset in COMMON_PRESETS
-            .into_iter()
-            .chain(MORE_PRESETS.into_iter().filter(|_| page.more))
-        {
-            presets = presets.child(self.size_button(preset.name, SizeAction::Preset(preset), cx));
-        }
-        let more = if page.more { "접기" } else { "더 보기" };
-        presets = presets.child(control(more, true).on_click(cx.listener(|view, _, _, cx| {
-            if let Some(page) = view.page.as_mut() {
-                page.more = !page.more;
-                cx.notify();
+        for (index, (preset, more)) in CanvasDialog::presets().enumerate() {
+            if !more || controls.more {
+                presets = presets.child(control(preset.name, !controls.busy)
+                    .selected(controls.selected_preset == Some(preset.name))
+                    .tooltip(format!("{} · {} ({} × {})", preset.name, preset.ratio, preset.size[0], preset.size[1]))
+                    .on_click(cx.listener(move |v, _, w, cx| v.canvas_dialog_action(CanvasDialogAction::Preset(index), w, cx))));
             }
+        }
+        let more = if controls.more { "접기" } else { "더 보기" };
+        presets = presets.child(control(more, !controls.busy).on_click(cx.listener(|v, _, w, cx| {
+            v.canvas_dialog_action(CanvasDialogAction::More, w, cx);
         })));
-        let mut scale = div().flex().gap_1();
-        for (label, action) in [
-            ("되돌리기", SizeAction::Undo),
-            ("×2", SizeAction::Multiply(2)),
-            ("×3", SizeAction::Multiply(3)),
-            ("×5", SizeAction::Multiply(5)),
-            ("가로세로 교환", SizeAction::Swap),
-        ] {
-            scale = scale.child(self.size_button(label, action, cx));
+        let mut scale = div().flex().flex_wrap().gap_1().child(control("되돌리기", controls.can_undo)
+            .on_click(cx.listener(|v, _, w, cx| v.canvas_dialog_action(CanvasDialogAction::Undo, w, cx))));
+        for ((label, factor), enabled) in ["×2", "×3", "×5"].into_iter().zip(MULTIPLIERS).zip(controls.can_scale) {
+            scale = scale.child(control(label, enabled).on_click(cx.listener(move |v, _, w, cx| {
+                v.canvas_dialog_action(CanvasDialogAction::Scale(factor), w, cx);
+            })));
         }
-        let mut fields = div().flex().gap_2().items_center();
-        for (field, label) in page.dimensions.iter().zip(["가로", "세로"]) {
-            fields = fields
-                .child(label)
-                .child(div().w(px(104.)).child(Input::new(field)))
-                .child("px");
-        }
-        let selection =
-            page.pending.is_none() && !page.export && self.projection.edit.has_selection;
-        let dialog = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_4()
-            .w(px(392.))
-            .bg(rgb(0x393939))
-            .rounded_md()
-            .child(if page.export {
-                "PNG 크기 지정"
+        let field = |axis: usize, label: &'static str| div().flex().flex_col().gap_1().child(label).child(
+            div().w(px(105.)).child(Input::new(&native.dimensions[axis]).aria_label(label).disabled(controls.busy)),
+        );
+        let fields = div().flex().gap_2().items_end()
+            .child(field(0, "가로 (px)"))
+            .child(control("가로·세로 교환", !controls.busy).on_click(cx.listener(|v, _, w, cx| {
+                v.canvas_dialog_action(CanvasDialogAction::Swap, w, cx);
+            })))
+            .child(field(1, "세로 (px)"));
+        let dialog = div().id("canvas-dimensions-dialog").flex().flex_col().gap_2()
+            .p_4().w(px(440.)).max_w_full().max_h_full().overflow_y_scroll()
+            .bg(rgb(0x393939)).rounded_md()
+            .child(if controls.creating { "새 그림" } else { "캔버스 크기" })
+            .child(presets).child(scale).child(controls.source).child(fields).child(controls.help)
+            .children(if page.pending.is_some() {
+                Some("캔버스 변경 적용 중…".into())
             } else {
-                "캔버스 크기"
+                controls.error.map(str::to_owned)
             })
-            .child(presets)
-            .child(scale)
-            .child(fields)
-            .children(
-                page.pending
-                    .map(|_| "적용 중…".to_string())
-                    .or_else(|| page.error.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .justify_end()
-                    .child(
-                        control("선택 영역으로 자르기", selection).when(selection, |b| {
-                            b.on_click(cx.listener(|v, _, w, cx| v.commit_page(true, w, cx)))
-                        }),
-                    )
-                    .child(control("닫기", page.pending.is_none()).when(
-                        page.pending.is_none(),
-                        |b| {
-                            b.on_click(cx.listener(|v, _, w, cx| {
-                                v.page = None;
-                                w.focus(&v.focus, cx);
-                                cx.notify();
-                            }))
-                        },
-                    ))
-                    .child(
-                        control("적용", page.pending.is_none()).when(page.pending.is_none(), |b| {
-                            b.on_click(cx.listener(|v, _, w, cx| v.commit_page(false, w, cx)))
-                        }),
-                    ),
-            );
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x000000a8))
-            .child(dialog)
-            .into_any_element()
+            .child(div().flex().flex_wrap().gap_2().justify_end()
+                .when(!controls.creating, |d| d.child(control("선택 영역으로 자르기", controls.can_crop)
+                    .tooltip("선택 경계에 맞추고 바깥 그림도 함께 이동합니다.")
+                    .on_click(cx.listener(|v, _, w, cx| v.commit_page(true, w, cx)))))
+                .child(control("취소", page.pending.is_none()).on_click(cx.listener(|v, _, w, cx| v.close_page(w, cx))))
+                .child(control(if controls.creating { "새 그림 만들기" } else { "적용" }, controls.can_apply)
+                    .on_click(cx.listener(|v, _, w, cx| v.commit_page(false, w, cx)))));
+        Some(dialog_overlay(dialog))
     }
-    fn export_dialog(&self, page: &PageDraft, cx: &Context<Self>) -> AnyElement {
+
+    fn export_dialog(&self, page: &PageDraft, native: &NativeInputs, export: &ExportDraft, cx: &Context<Self>) -> AnyElement {
         let mut scale = div().flex().gap_2();
         for (label, percent) in [("25%", 25u32), ("50%", 50), ("75%", 75), ("100%", 100)] {
-            scale = scale.child(
-                control(label, true).on_click(cx.listener(move |v, _, w, cx| {
-                    if let Some(page) = v.page.as_mut() {
-                        page.percent
-                            .update(cx, |field, cx| field.set_value(percent.to_string(), w, cx));
-                        let size = scaled_export_percent(page.source, f64::from(percent))
-                            .expect("preset percent");
-                        for (field, value) in page.dimensions.iter().zip(size) {
-                            field.update(cx, |input, cx| input.set_value(value.to_string(), w, cx));
-                        }
-                        page.export_axis = 2;
-                        page.error = None;
-                        cx.notify();
-                    }
-                })),
-            );
+            scale = scale.child(control(label, true).on_click(cx.listener(move |v, _, w, cx| {
+                if let Some(export) = v.page.as_ref().and_then(|page| page.export.as_ref()) {
+                    let value = percent.to_string();
+                    export.percent.update(cx, |field, cx| field.set_value(value.clone(), w, cx));
+                    v.export_percent_changed(&value, w, cx);
+                }
+            })));
         }
         let size = page.scaled_size(cx);
-        let output = size
-            .as_ref()
-            .map(|size| format!("결과 {} × {} px", size[0], size[1]))
-            .unwrap_or_default();
+        let output = size.as_ref().map(|size| format!("결과 {} × {} px", size[0], size[1])).unwrap_or_default();
         let enabled = size.is_ok() && page.error.is_none();
-        let dialog = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded_md()
-            .bg(rgb(0x393939))
+        let dialog = div().flex().flex_col().gap_3().p_4().rounded_md().bg(rgb(0x393939))
             .child("PNG 크기 지정")
-            .child(format!("원본 {} × {} px", page.source[0], page.source[1]))
+            .child(format!("원본 {} × {} px", export.source[0], export.source[1]))
             .child(scale)
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child("비율 (%)")
-                    .child(div().w(px(105.)).child(Input::new(&page.percent))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child("가로")
-                    .child(div().w(px(105.)).child(Input::new(&page.dimensions[0])))
-                    .child("세로")
-                    .child(div().w(px(105.)).child(Input::new(&page.dimensions[1]))),
-            )
+            .child(div().flex().gap_2().items_center().child("비율 (%)")
+                .child(div().w(px(105.)).child(Input::new(&export.percent))))
+            .child(div().flex().gap_2().items_center().child("가로")
+                .child(div().w(px(105.)).child(Input::new(&native.dimensions[0])))
+                .child("세로").child(div().w(px(105.)).child(Input::new(&native.dimensions[1]))))
             .child(output)
             .children(page.error.clone().or_else(|| size.err()))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(control("취소", true).on_click(cx.listener(|v, _, w, cx| {
-                        v.page = None;
-                        w.focus(&v.focus, cx);
-                        cx.notify();
-                    })))
-                    .child(control("PNG 내보내기", enabled).when(enabled, |b| {
-                        b.on_click(cx.listener(|v, _, w, cx| v.commit_page(false, w, cx)))
-                    })),
-            );
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .justify_center()
-            .items_center()
-            .bg(rgba(0x000000a8))
-            .child(dialog)
-            .into_any_element()
+            .child(div().flex().justify_end().gap_2()
+                .child(control("취소", true).on_click(cx.listener(|v, _, w, cx| v.close_page(w, cx))))
+                .child(control("PNG 내보내기", enabled).on_click(cx.listener(|v, _, w, cx| v.commit_page(false, w, cx)))));
+        dialog_overlay(dialog)
     }
+}
+
+fn dialog_overlay(dialog: impl IntoElement) -> AnyElement {
+    div().absolute().inset_0().occlude().flex().justify_center().items_center()
+        .bg(rgba(0x000000a8)).child(dialog).into_any_element()
 }

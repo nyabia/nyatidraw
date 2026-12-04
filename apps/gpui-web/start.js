@@ -1,7 +1,40 @@
 const status = document.getElementById("startup-status");
 try {
-  const { default: initialize, browser_action, canvas_key, run } = await import("./pkg/editor.js");
+  const { default: initialize, browser_action, canvas_dialog_action, canvas_key, run } = await import("./pkg/editor.js");
   await initialize();
+  const canvasDialog = document.getElementById("canvas-dimensions-dialog");
+  const sizeAction = (action, value = "") => canvas_dialog_action(action, value);
+  canvasDialog.addEventListener("input", event => {
+    if (!event.isComposing && event.target instanceof HTMLInputElement) {
+      sizeAction(event.target.name, event.target.value);
+    }
+  });
+  canvasDialog.addEventListener("compositionend", event => {
+    if (event.target instanceof HTMLInputElement) sizeAction(event.target.name, event.target.value);
+  });
+  canvasDialog.addEventListener("click", event => {
+    const button = event.target.closest("button[data-size-action]");
+    if (button && !button.matches(":disabled")) sizeAction(button.dataset.sizeAction, button.dataset.sizeValue);
+  });
+  // Embedded hosts sandbox form submission, so both keyboard and button
+  // activation use the explicit dialog command.
+  canvasDialog.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing || event.repeat ||
+        !(event.target instanceof HTMLInputElement)) return;
+    event.preventDefault();
+    if (!canvasDialog.querySelector("[data-size-apply]").disabled) sizeAction("apply");
+  });
+  canvasDialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    sizeAction("cancel");
+  });
+  document.addEventListener("keydown", event => {
+    if (event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey) ||
+        (event.code !== "KeyS" && event.key.toLowerCase() !== "s")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!canvasDialog.open && !event.repeat) browser_action("save");
+  }, { capture: true });
   document.addEventListener("keydown", event => {
     if (event.target.id !== "drawing-canvas" || event.isComposing || event.code === "Space") return;
     const modifiers = Number(event.ctrlKey) | Number(event.shiftKey) << 1 |
@@ -15,12 +48,11 @@ try {
   document.body.addEventListener("click", event => {
     const button = event.target.closest("button[data-action]");
     if (!button || button.disabled) return;
-    const [width, height] = (button.dataset.size || "0x0").split("x").map(Number);
-    browser_action(button.dataset.action, width, height);
+    browser_action(button.dataset.action);
   });
   document.getElementById("project-dialog").addEventListener("cancel", event => {
     event.preventDefault();
-    browser_action("close", 0, 0);
+    browser_action("close");
   });
   run();
 } catch (error) {

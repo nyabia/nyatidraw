@@ -32,6 +32,19 @@ extern "C" {
     pub fn integration_error(message: &str);
     #[wasm_bindgen(js_name = integrationSend)]
     pub fn integration_send(kind: &str, bytes: &Uint8Array, width: u32, height: u32) -> Promise;
+    #[wasm_bindgen(js_name = integrationUsesWebp)]
+    pub fn integration_uses_webp() -> bool;
+    #[wasm_bindgen(js_name = integrationCompleteWebp)]
+    pub fn integration_complete_webp(pixels: &Uint8Array, width: u32, height: u32) -> Promise;
+    #[wasm_bindgen(js_name = integrationUsesAnimation)]
+    pub fn integration_uses_animation() -> bool;
+    #[wasm_bindgen(js_name = integrationCompleteAnimation)]
+    pub fn integration_complete_animation(
+        packet: &Uint8Array,
+        width: u32,
+        height: u32,
+        looping: bool,
+    ) -> Promise;
     #[wasm_bindgen(js_name = recoveryRequested)]
     pub fn recovery_requested() -> bool;
     #[wasm_bindgen(js_name = claimWorkspace)]
@@ -65,6 +78,8 @@ extern "C" {
 
     #[wasm_bindgen(js_name = setCanvasTool)]
     pub fn set_canvas_tool(tool: &str);
+    #[wasm_bindgen(js_name = setBrushCursorDiameter)]
+    pub fn set_brush_cursor_diameter(diameter: f64);
     #[wasm_bindgen(catch, js_name = loadPreference)]
     pub fn load_preference(key: &str) -> Result<Option<String>, JsValue>;
     #[wasm_bindgen(catch, js_name = storePreference)]

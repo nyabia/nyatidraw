@@ -179,6 +179,7 @@ struct LiveInkInner {
     layer_thumbnails: Mutex<LayerThumbnailSnapshot>,
     frame_thumbnails: Mutex<nyatidraw_editor_ui::preview::FrameThumbnailCache>,
     picker: Mutex<Option<PickerSnapshot>>,
+    brush_hover: Mutex<Option<[i32; 2]>>,
     picker_epoch: AtomicU64,
     project_epoch: AtomicU64,
     canvas_client_css_origin: Mutex<Option<[f64; 2]>>,
@@ -434,6 +435,7 @@ impl LiveInkBridge {
                     nyatidraw_editor_ui::preview::FrameThumbnailCache::default(),
                 ),
                 picker: Mutex::new(None),
+                brush_hover: Mutex::new(None),
                 picker_epoch: AtomicU64::new(0),
                 project_epoch: AtomicU64::new(0),
                 canvas_client_css_origin: Mutex::new(None),
@@ -849,6 +851,44 @@ impl LiveInkBridge {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (protocol.projection.clone(), protocol.latest_event.clone())
+    }
+
+    pub(crate) fn set_brush_hover(&self, point: Option<[i32; 2]>) {
+        let mut hover = self
+            .inner
+            .brush_hover
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *hover != point {
+            *hover = point;
+            drop(hover);
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn brush_hover(&self) -> Option<([i32; 2], f64)> {
+        use nyatidraw_api::DrawingTool;
+        let point = (*self
+            .inner
+            .brush_hover
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+        let protocol = self
+            .inner
+            .protocol
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = &protocol.projection;
+        (matches!(p.workspace, WorkspaceProjection::Ready)
+            && !p.animation.playing
+            && !p.edit.busy
+            && p.edit.transform.is_none()
+            && p.edit.color_adjustment.is_none()
+            && matches!(
+                p.drawing_tool,
+                DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush | DrawingTool::Eraser
+            ))
+        .then_some((point, f64::from(p.brush_size_tenths) / 10.0))
     }
 
     #[cfg(any(test, feature = "gpui"))]

@@ -6,7 +6,7 @@ use std::{
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, AsyncApp, Bounds, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, px, size,
 };
 use nyatidraw_api::{
@@ -459,6 +459,9 @@ impl EditorHost for WindowsHost {
         native.solid_rgb = appearance.solid_rgb;
         self.ink.set_workspace_appearance(native);
     }
+    fn canvas_edge_limit(&self) -> Option<u32> {
+        Some(wgpu::Limits::default().max_texture_dimension_2d)
+    }
     fn snapshot(&self) -> UiProjection {
         self.ink.protocol_snapshot().0
     }
@@ -626,6 +629,21 @@ impl EditorHost for WindowsHost {
         self.canvas.set_dock_drag(active);
     }
 
+    #[allow(clippy::cast_possible_truncation)]
+    fn protected_touch_bounds(&self, window: &Window, bounds: &[Bounds<Pixels>]) {
+        let scale = f64::from(window.scale_factor());
+        let physical = bounds
+            .iter()
+            .map(|bounds| {
+                let end = bounds.bottom_right();
+                // Integer client points are >= the leading edge and < the trailing edge.
+                [bounds.origin.x, bounds.origin.y, end.x, end.y]
+                    .map(|edge| (f64::from(f32::from(edge)) * scale).ceil() as i32)
+            })
+            .collect();
+        self.canvas.set_protected_touch_bounds(physical);
+    }
+
     fn navigator_quad(&self) -> Option<[[i32; 2]; 4]> {
         self.ink
             .navigator_snapshot()
@@ -653,7 +671,7 @@ impl EditorHost for WindowsHost {
 
     fn file_action(&self, action: FileAction) -> Result<(), String> {
         match action {
-            FileAction::New => self.canvas.new_drawing(),
+            FileAction::New(canvas) => self.canvas.new_drawing(canvas),
             FileAction::Save => send(&self.ink, EditorCommand::Project(ProjectCommand::Save)),
             FileAction::CopyPng => send(&self.ink, EditorCommand::Project(ProjectCommand::CopyPng)),
             other => self.select_file(other),

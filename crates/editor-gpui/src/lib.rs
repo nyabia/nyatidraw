@@ -6,6 +6,8 @@ mod controls;
 mod dock;
 mod panels;
 mod preferences;
+mod touch_regions;
+pub use canvas_dialog::{CanvasDialog, CanvasDialogAction};
 use controls::{action_control, control};
 
 use gpui_kit::{
@@ -18,7 +20,7 @@ use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileAction {
-    New,
+    New(CanvasSpec),
     Open,
     Save,
     SaveAs,
@@ -91,8 +93,21 @@ pub trait EditorHost {
     fn save_palette_pins(&self, _pins: [Option<[u8; 4]>; 10]) -> Result<(), String> {
         Err("팔레트 고정을 지원하지 않습니다.".into())
     }
+    fn new_canvas_spec(&self) -> CanvasSpec {
+        CanvasSpec::DEFAULT
+    }
+    fn canvas_edge_limit(&self) -> Option<u32> {
+        None
+    }
+    fn uses_browser_canvas_dialog(&self) -> bool {
+        false
+    }
+    fn present_canvas_dialog(&self, _dialog: Option<CanvasDialog<'_>>) {}
     fn document_canvas_visible(&self, _visible: bool) {}
     fn document_canvas_dock_drag(&self, _active: bool) {}
+    /// Replaces the protected touch regions for the just-painted editor workspace.
+    /// Bounds are clipped, window-local logical pixels with exclusive right/bottom edges.
+    fn protected_touch_bounds(&self, _window: &Window, _bounds: &[Bounds<Pixels>]) {}
     fn canvas(&self, window: &mut Window, cx: &mut App) -> AnyElement;
     fn navigator_preview(&self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
         None
@@ -119,6 +134,7 @@ pub struct EditorView {
     compact_workspace: bool,
     compact_page: compact_workspace::Page,
     canvas_drawn: bool,
+    touch_regions: Rc<std::cell::RefCell<touch_regions::TouchRegions>>,
     dismissed: Option<String>,
     menu: bool,
     settings: Option<preferences::BackgroundPicker>,
@@ -144,6 +160,7 @@ impl EditorView {
             compact_workspace: false,
             compact_page: compact_workspace::Page::Canvas,
             canvas_drawn: false,
+            touch_regions: Default::default(),
             epoch: host.project_epoch(),
             dismissed: None,
             host,
@@ -200,6 +217,22 @@ impl EditorView {
         }
         self.notice = self.host.file_action(action).err();
         cx.notify();
+    }
+
+    fn file_button_action(
+        &mut self,
+        action: FileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let FileAction::New(canvas) = action {
+            if self.host.can_file(action) {
+                self.menu = false;
+                self.open_new_page(canvas, window, cx);
+            }
+        } else {
+            self.file(action, cx);
+        }
     }
 
     fn command_button(
@@ -339,7 +372,7 @@ impl EditorView {
             );
         let files: &[(&str, FileAction)] = if self.menu {
             &[
-                ("새 그림", FileAction::New),
+                ("새 그림", FileAction::New(self.host.new_canvas_spec())),
                 ("열기", FileAction::Open),
                 ("다른 이름으로 저장", FileAction::SaveAs),
                 ("PNG 내보내기", FileAction::ExportPng),
@@ -348,7 +381,7 @@ impl EditorView {
             ]
         } else {
             &[
-                ("새 그림", FileAction::New),
+                ("새 그림", FileAction::New(self.host.new_canvas_spec())),
                 ("열기", FileAction::Open),
                 ("저장", FileAction::Save),
             ]
@@ -361,7 +394,7 @@ impl EditorView {
                 action_control(label, enabled)
             };
             bar = bar.child(button.when(enabled, |b| {
-                b.on_click(cx.listener(move |v, _, _, cx| v.file(action, cx)))
+                b.on_click(cx.listener(move |v, _, w, cx| v.file_button_action(action, w, cx)))
             }));
         }
         if self.menu {
@@ -369,10 +402,7 @@ impl EditorView {
                 .child(
                     control("PNG 크기 지정", true).on_click(cx.listener(|v, _, w, cx| {
                         v.menu = false;
-                        v.open_page(w, cx);
-                        if let Some(draft) = v.page.as_mut() {
-                            draft.export = true;
-                        }
+                        v.open_export_page(w, cx);
                     })),
                 )
                 .child(
@@ -540,17 +570,13 @@ impl EditorView {
             return;
         }
         if self.page.is_some() {
-            if key == "enter" && !e.is_held {
-                self.commit_page(false, window, cx);
-                cx.stop_propagation();
-                return;
+            match key {
+                "enter" if !e.is_held => self.commit_page(false, window, cx),
+                "escape" => self.close_page(window, cx),
+                "tab" => self.focus_page_field(e.keystroke.modifiers.shift, window, cx),
+                _ => return,
             }
-            if key == "escape" && !self.page.as_ref().is_some_and(|page| page.is_pending()) {
-                self.page = None;
-                window.focus(&self.focus, cx);
-                cx.notify();
-                cx.stop_propagation();
-            }
+            cx.stop_propagation();
             return;
         }
         if self.compact_workspace
@@ -607,7 +633,7 @@ impl EditorView {
                 return;
             }
             (true, "n") => {
-                self.file(FileAction::New, cx);
+                self.file_button_action(FileAction::New(self.host.new_canvas_spec()), window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -745,8 +771,12 @@ impl Render for EditorView {
             self.canvas_drawn && self.page.is_none() && self.settings.is_none(),
         );
         self.host.document_canvas_dock_drag(cx.has_active_drag());
-        if self.page.is_some() {
-            root = root.child(self.page_dialog(window, cx));
+        if self.host.uses_browser_canvas_dialog() {
+            self.host
+                .present_canvas_dialog(self.browser_canvas_dialog());
+        }
+        if let Some(dialog) = self.page_dialog(cx) {
+            root = root.child(dialog);
         }
         if let Some(picker) = &self.settings {
             root = root.child(self.preferences(picker, cx));
@@ -758,7 +788,7 @@ impl Render for EditorView {
                 .clone()
                 .filter(|error| Some(error) != self.dismissed.as_ref())
         }) {
-            root = root.child(
+            root = root.child(self.exclude_notice_touch(
                 div()
                     .absolute()
                     .right_2()
@@ -771,8 +801,8 @@ impl Render for EditorView {
                         v.dismissed = v.host.snapshot().edit.error;
                         cx.notify();
                     }))),
-            );
+            ));
         }
-        root
+        self.track_touch_geometry(root)
     }
 }

@@ -4,8 +4,9 @@ use std::{
     sync::Arc,
 };
 
-use nyatidraw_api::{EditorCommand, Revision, UiProjection};
+use nyatidraw_api::{CanvasSpec, EditorCommand, Revision, UiProjection};
 use nyatidraw_editor_ui::UiBackend;
+pub use nyatidraw_web_core::MAX_CANVAS_EDGE;
 
 use crate::{
     adapter::WebUiBackend,
@@ -139,11 +140,12 @@ impl BrowserEditor {
         *self.adapter.editor.modal.peek()
     }
 
-    pub fn new_document(&self, width: u32, height: u32) {
-        self.adapter.editor.new_document(width, height);
-    }
-    pub fn show_new(&self) {
-        self.adapter.editor.show_modal(EditorModal::NewDocument);
+    /// Creates a blank drawing after the GPUI size dialog has confirmed replacement.
+    ///
+    /// # Errors
+    /// The current drawing remains open if the new page cannot be created.
+    pub fn create_document(&self, canvas: CanvasSpec) -> Result<(), String> {
+        self.adapter.editor.create_document(canvas)
     }
     pub fn open(&self) {
         self.adapter.editor.open();

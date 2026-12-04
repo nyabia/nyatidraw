@@ -14,7 +14,6 @@ use crate::{browser, gpu::WebRenderer};
 
 mod animation;
 mod artwork_move;
-mod coarse_mouse;
 mod frame_previews;
 mod recovery_status;
 pub use recovery_status::RecoveryStatus;
@@ -142,11 +141,16 @@ struct PendingTransform {
     generation: u64,
 }
 
+#[derive(Clone, Copy)]
+struct TouchViewStart {
+    document_anchor: Point,
+    viewport: ViewportTransform,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct Runtime {
     pub pressure_preset: PressurePreset,
     pressure_mapper: LivePressureMapper,
-    coarse_mouse: Option<coarse_mouse::CoarseMouse>,
     pub document: WebProject,
     tool_preferences: crate::tool_preferences::AppToolPreferences,
     pub renderer: WebRenderer,
@@ -172,6 +176,7 @@ pub struct Runtime {
     pub gpu_failed: bool,
     pan_start: Option<(Point, Point)>,
     rotation_start: Option<(nyatidraw_input::ViewportRotationDrag, ViewportTransform)>,
+    touch_view_start: Option<TouchViewStart>,
     save_generation: u64,
     save_running: bool,
     save_pending: bool,
@@ -252,8 +257,10 @@ impl Editor {
             .as_mut()
             .and_then(|runtime| runtime.pending_document.take());
         self.close_modal();
-        if let Some(document) = document {
-            self.replace(document);
+        if let Some(document) = document
+            && let Err(error) = self.replace(document)
+        {
+            self.warn(error);
         }
     }
 
@@ -322,9 +329,9 @@ impl Editor {
         runtime.resize();
         runtime.fit();
         *self.runtime.peek().borrow_mut() = Some(runtime);
-        let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, u32)>::new(
-            move |phase: String, x, y, pressure, time, device| {
-                self.input(&phase, x, y, pressure, time, device);
+        let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, bool)>::new(
+            move |phase: String, x, y, pressure, time, is_pen| {
+                self.input(&phase, x, y, pressure, time, is_pen);
             },
         );
         browser::bind_canvas(&canvas, callback.as_ref().unchecked_ref());
@@ -474,7 +481,7 @@ impl Editor {
     }
 
     pub(crate) fn cancel_gesture(self) {
-        self.input("cancel", 0.0, 0.0, 0.0, 0.0, 0);
+        self.input("cancel", 0.0, 0.0, 0.0, 0.0, false);
     }
 
     #[allow(
@@ -482,7 +489,7 @@ impl Editor {
         clippy::cast_sign_loss,
         clippy::too_many_lines
     )]
-    fn input(mut self, phase: &str, x: f64, y: f64, pressure: f64, time_ms: f64, device: u32) {
+    fn input(mut self, phase: &str, x: f64, y: f64, pressure: f64, time_ms: f64, is_pen: bool) {
         if *self.integration_busy.peek() || *self.integration_closed.peek() {
             return;
         }
@@ -532,8 +539,8 @@ impl Editor {
                     runtime.cancel_artwork_move()?;
                     runtime.pan_start = None;
                     runtime.rotation_start = None;
+                    runtime.touch_view_start = None;
                     runtime.pressure_mapper.clear();
-                    runtime.coarse_mouse = None;
                     runtime.clear_transform_drag();
                     runtime.gesture = None;
                     runtime.renderer.set_gesture_preview(&[], false);
@@ -545,6 +552,25 @@ impl Editor {
                         runtime.fit();
                     }
                     refresh = true;
+                    return Ok(());
+                }
+                "touchViewBegin" => {
+                    let viewport = runtime.viewport;
+                    runtime.touch_view_start = viewport.logical_to_document(point).map(|anchor| {
+                        TouchViewStart {
+                            document_anchor: anchor,
+                            viewport,
+                        }
+                    });
+                    return Ok(());
+                }
+                "touchViewMove" => {
+                    // The two numeric gesture arguments are scale and angle since contact began.
+                    refresh = runtime.update_touch_view(point, pressure, time_ms);
+                    return Ok(());
+                }
+                "touchViewEnd" => {
+                    runtime.touch_view_start = None;
                     return Ok(());
                 }
                 "panBegin" => {
@@ -612,6 +638,7 @@ impl Editor {
                     return Ok(());
                 }
                 "cancel" | "overflow" => {
+                    runtime.touch_view_start = None;
                     if runtime.artwork_move.is_some() {
                         runtime.cancel_artwork_move()?;
                         refresh = true;
@@ -619,7 +646,6 @@ impl Editor {
                     }
                     runtime.rotation_start = None;
                     runtime.pressure_mapper.clear();
-                    runtime.coarse_mouse = None;
                     runtime.clear_transform_drag();
                     runtime.pan_start = None;
                     let had_transform = runtime.document.transform_projection().is_some();
@@ -843,43 +869,6 @@ impl Editor {
             if runtime.document.transform_projection().is_some() && phase == "begin" {
                 return Err("현재 변형을 확정하거나 취소하세요.".into());
             }
-            match phase {
-                "begin" => {
-                    runtime.coarse_mouse = if device == 2 {
-                        coarse_mouse::CoarseMouse::begin(
-                            [x, y],
-                            time_ms,
-                            runtime.viewport.revision,
-                            runtime.document.brush_settings().smoothing,
-                            runtime.viewport.zoom,
-                        )
-                    } else {
-                        None
-                    };
-                }
-                "move" if runtime.coarse_mouse.is_some() => {
-                    let [adjusted_x, adjusted_y] = coarse_mouse::CoarseMouse::move_sample(
-                        &mut runtime.coarse_mouse,
-                        [x, y],
-                        time_ms,
-                        runtime.viewport.revision,
-                        device == 2,
-                    );
-                    if [adjusted_x, adjusted_y] != [x, y] {
-                        let adjusted = runtime
-                            .viewport
-                            .logical_to_document(Point {
-                                x: adjusted_x,
-                                y: adjusted_y,
-                            })
-                            .ok_or("입력 좌표 오류")?;
-                        sample.x = adjusted.x;
-                        sample.y = adjusted.y;
-                    }
-                }
-                "end" => runtime.coarse_mouse = None,
-                _ => {}
-            }
             sample.pressure = runtime.pressure_mapper.process(
                 match phase {
                     "begin" => PointerPhase::Begin,
@@ -887,7 +876,7 @@ impl Editor {
                     _ => PointerPhase::Move,
                 },
                 sample.pressure,
-                device == 1,
+                is_pen,
                 runtime.pressure_preset,
             );
             let update = match phase {
@@ -905,7 +894,6 @@ impl Editor {
                     runtime.pressure_mapper.clear();
                     save = true;
                     refresh = true;
-                    runtime.coarse_mouse = None;
                     if let Err(gpu_error) = runtime.renderer.sync_document(&runtime.document) {
                         runtime.gpu_failed = true;
                         return Err(gpu_error);
@@ -992,6 +980,16 @@ impl Editor {
                     runtime.gpu_failed = true;
                     runtime.document.cancel_stroke();
                 }
+                let brush_cursor = if !runtime.gpu_failed
+                    && runtime.animation_playback.is_none()
+                    && runtime.document.transform_projection().is_none()
+                    && runtime.document.color_adjustment_projection().is_none()
+                {
+                    f64::from(runtime.document.brush_settings().size_px) * runtime.viewport.zoom
+                } else {
+                    0.0
+                };
+                browser::set_brush_cursor_diameter(brush_cursor);
                 (
                     result,
                     changed,
@@ -1196,28 +1194,21 @@ impl Editor {
     }
 
     pub fn download_project(self) {
-        self.report("작업 파일 다운로드 준비 중…");
-        if browser::is_hosted() {
-            let result = {
-                let cell = self.runtime.peek().clone();
-                let mut borrow = cell.borrow_mut();
-                let Some(runtime) = borrow.as_mut() else {
-                    return;
-                };
-                runtime.document.encode_ntdr()
-            };
-            match result {
-                Ok(bytes) => self.download_project_bytes(&bytes),
-                Err(error) => self.warn(error),
-            }
+        let hosted = browser::is_hosted();
+        let Some((draft, use_worker)) = self.read(|runtime| {
+            (
+                runtime.gesture.is_some() || runtime.has_edit_draft(),
+                !hosted && runtime.recovery_enabled && !runtime.worker_failed,
+            )
+        }) else {
+            return;
+        };
+        if draft {
+            self.warn("진행 중인 편집을 확정하거나 취소한 뒤 저장해주세요.");
             return;
         }
-        if let Some(runtime) = self.runtime.peek().borrow_mut().as_mut()
-            && let Err(error) = runtime.tool_preferences.save(&runtime.document)
-        {
-            self.warn(error);
-        }
-        if !self.read(|runtime| runtime.worker_failed).unwrap_or(true) {
+        self.report("작업 파일 다운로드 준비 중…");
+        if use_worker {
             if let Some(runtime) = self.runtime.peek().borrow_mut().as_mut() {
                 runtime.download_pending = true;
             }
@@ -1230,6 +1221,9 @@ impl Editor {
             let Some(runtime) = borrow.as_mut() else {
                 return;
             };
+            if !hosted && let Err(error) = runtime.tool_preferences.save(&runtime.document) {
+                self.warn(error);
+            }
             runtime.document.encode_ntdr()
         };
         match result {
@@ -1412,11 +1406,44 @@ impl Editor {
                 return Err("진행 중인 획 또는 변형을 완료한 뒤 다시 시도해주세요.".to_owned());
             }
             let canvas = runtime.document.canvas();
-            encode_png(&runtime.document).map(|bytes| (bytes, canvas.width_px, canvas.height_px))
+            let (width, height) = (canvas.width_px, canvas.height_px);
+            if browser::integration_uses_webp() {
+                if browser::integration_uses_animation()
+                    && runtime
+                        .document
+                        .animation_timeline()
+                        .is_some_and(|t| t.frames().len() > 1)
+                {
+                    let request =
+                        runtime
+                            .document
+                            .prepare_recovery(runtime.project_epoch, 1, None)?;
+                    return Ok(browser::integration_complete_animation(
+                        &Uint8Array::from(request.bytes.as_slice()),
+                        width,
+                        height,
+                        runtime.animation_loop,
+                    ));
+                }
+                let pixels = runtime.document.export_rgba8().map_err(|e| e.to_string())?;
+                Ok(browser::integration_complete_webp(
+                    &Uint8Array::from(pixels.as_slice()),
+                    width,
+                    height,
+                ))
+            } else {
+                let png = encode_png(&runtime.document)?;
+                Ok(browser::integration_send(
+                    "complete",
+                    &Uint8Array::from(png.as_slice()),
+                    width,
+                    height,
+                ))
+            }
         }) else {
             return;
         };
-        let (bytes, width, height) = match result {
+        let pending = match result {
             Ok(value) => value,
             Err(error) => {
                 self.warn(error);
@@ -1425,22 +1452,16 @@ impl Editor {
         };
         self.integration_busy.set(true);
         browser::set_modal_open(true);
-        self.report("호스트에 PNG 전달 중…");
+        self.report("호스트에 그림 전달 중…");
         spawn_local(async move {
-            let result = JsFuture::from(browser::integration_send(
-                "complete",
-                &Uint8Array::from(bytes.as_slice()),
-                width,
-                height,
-            ))
-            .await;
+            let result = JsFuture::from(pending).await;
             browser::set_modal_open(false);
             self.integration_busy.set(false);
             match result {
                 Ok(_) => {
                     browser::set_unsaved(false);
                     self.integration_closed.set(true);
-                    self.report("완료 · 호스트에 PNG를 전달했습니다");
+                    self.report("완료 · 호스트에 그림을 전달했습니다");
                 }
                 Err(error) => self.warn(format!(
                     "호스트 전달 실패 · 다시 완료를 누르거나 PNG를 내려받아주세요: {}",
@@ -1482,6 +1503,7 @@ impl Editor {
         });
     }
 
+    #[cfg(feature = "web")]
     pub fn new_document(self, width: u32, height: u32) {
         match WebProject::new(CanvasSpec {
             width_px: width,
@@ -1491,6 +1513,11 @@ impl Editor {
             Ok(document) => self.stage_replacement(document),
             Err(error) => self.warn(error),
         }
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn create_document(self, canvas: CanvasSpec) -> Result<(), String> {
+        self.replace(WebProject::new(canvas)?)
     }
 
     pub fn open(self) {
@@ -1587,27 +1614,21 @@ impl Editor {
         self.show_modal(EditorModal::ReplaceDocument);
     }
 
-    fn replace(self, mut document: WebProject) {
+    fn replace(self, mut document: WebProject) -> Result<(), String> {
         let import_notice = document.import_notice();
         let cell = self.runtime.peek().clone();
         let result = {
             let mut borrow = cell.borrow_mut();
             let Some(runtime) = borrow.as_mut() else {
-                return;
+                return Err("그림을 여는 중입니다.".into());
             };
             if runtime.document.is_drawing() {
-                return;
+                return Err("먼저 현재 획을 마쳐주세요.".into());
             }
-            if let Err(error) = runtime.tool_preferences.restore_fallback(&mut document) {
-                return self.warn(error);
-            }
-            if let Err(error) = runtime
+            runtime.tool_preferences.restore_fallback(&mut document)?;
+            runtime
                 .renderer
-                .validate_document(document.canvas(), document.display_layers())
-            {
-                self.warn(error);
-                return;
-            }
+                .validate_document(document.canvas(), document.display_layers())?;
             match runtime.renderer.sync_document(&document) {
                 Ok(()) => {
                     runtime.selected_tool = supported_restored_tool(&document)
@@ -1633,7 +1654,7 @@ impl Editor {
                 Err(error) => {
                     if let Err(restore_error) = runtime.renderer.sync_document(&runtime.document) {
                         runtime.gpu_failed = true;
-                        return self.warn(format!(
+                        return Err(format!(
                             "새 그림을 표시하지 못했습니다: {error}. 현재 그림 데이터는 유지되지만 화면 복구도 실패했습니다: {restore_error}. 작업 저장 후 새로고침해주세요."
                         ));
                     }
@@ -1641,18 +1662,15 @@ impl Editor {
                 }
             }
         };
-        match result {
-            Ok(()) => {
-                self.refresh();
-                self.redraw();
-                self.persist_recovery(false);
-                self.report("새 그림으로 전환했습니다.");
-                if let Some(notice) = import_notice {
-                    self.warn(notice);
-                }
-            }
-            Err(error) => self.warn(error),
+        result?;
+        self.refresh();
+        self.redraw();
+        self.persist_recovery(false);
+        self.report("새 그림으로 전환했습니다.");
+        if let Some(notice) = import_notice {
+            self.warn(notice);
         }
+        Ok(())
     }
 }
 
@@ -1667,7 +1685,6 @@ impl Runtime {
         Self {
             pressure_preset: app_pressure_preset(),
             pressure_mapper: LivePressureMapper::default(),
-            coarse_mouse: None,
             document,
             tool_preferences,
             renderer,
@@ -1702,6 +1719,7 @@ impl Runtime {
             gpu_failed: false,
             pan_start: None,
             rotation_start: None,
+            touch_view_start: None,
             save_generation: 0,
             save_running: false,
             save_pending: false,
@@ -1796,17 +1814,17 @@ impl Runtime {
             self.renderer.end_affine_preview();
         }
         let had_overlay = self.document.has_animation_display();
-        if (update.structure_changed
+        let rebuild_overlay = update.structure_changed
             || update.committed
-            || (had_overlay
-                && (self.document.is_drawing() || self.document.transform_projection().is_some())))
-            && let Err(error) = self.rebuild_onion(self.animation_onion)
+            || (had_overlay && self.document.transform_projection().is_some());
+        if rebuild_overlay && let Err(error) = self.rebuild_onion(self.animation_onion)
         {
             self.animation_onion = false;
             self.document.set_animation_display(None);
             web_sys::console::warn_1(&wasm_bindgen::JsValue::from_str(&error));
         }
-        let overlay_changed = had_overlay || self.document.has_animation_display();
+        let overlay_changed =
+            rebuild_overlay && (had_overlay || self.document.has_animation_display());
         if (update.committed && update.changed) || update.structure_changed {
             self.preview_dirty = true;
             self.frame_previews.cache.invalidate();
@@ -1853,6 +1871,24 @@ impl Runtime {
         self.viewport.revision += 1;
     }
 
+    fn update_touch_view(&mut self, midpoint: Point, scale: f64, angle: f64) -> bool {
+        let Some(start) = self.touch_view_start else {
+            return false;
+        };
+        let candidate = ViewportTransform {
+            zoom: (start.viewport.zoom * scale).clamp(0.05, 16.0),
+            rotation_radians: start.viewport.rotation_radians + angle,
+            ..start.viewport
+        };
+        let Some(mut view) = candidate.with_document_at(start.document_anchor, midpoint) else {
+            return false;
+        };
+        self.fit_to_canvas = false;
+        view.revision = self.viewport.revision + 1;
+        self.viewport = view;
+        true
+    }
+
     pub fn zoom_at(&mut self, focus: Point, factor: f64) {
         self.fit_to_canvas = false;
         if let Some(view) = self.viewport.with_view_at(
@@ -1874,9 +1910,11 @@ fn supported_restored_tool(document: &WebProject) -> Option<DrawingTool> {
 pub const fn canvas_input_mode(tool: DrawingTool) -> &'static str {
     match tool {
         DrawingTool::Move => "pan",
-        DrawingTool::MoveArtwork => "edit",
         DrawingTool::Eyedropper => "pick",
-        _ => "stroke",
+        DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush | DrawingTool::Eraser => {
+            "stroke"
+        }
+        _ => "edit",
     }
 }
 

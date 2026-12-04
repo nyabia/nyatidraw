@@ -8,10 +8,11 @@ tree in storage, where absent layer IDs mean deletion.
 
 Timeline changes use the shared editor reducer and commit the timeline, layers,
 page, pixels, and history together. Undo/Redo loads the timeline associated with
-the destination cursor before accepting it. Frame selection is session state and
-does not add history or mark artwork dirty. Reopen chooses the first exposure
-containing the persisted active layer, falling back to the first frame. Exact
-exposure position is not independently persisted for linked cels.
+the destination cursor before accepting it. Frame selection does not add
+history or mark artwork dirty. Reopen restores the selected editing frame,
+including a specific exposure of a linked cel. Older projects without a valid
+stored frame open the first exposure containing the saved active layer, or the
+first frame if none matches.
 
 Picker, reference fill, navigator, thumbnails, page copy, ordinary PNG, and
 reduced PNG export use the editing frame. Group transforms and provisional
@@ -23,9 +24,12 @@ document-wide rebase has its own acceptance evidence.
 Playback uses monotonic elapsed time and a separate display frame. A single
 bounded wake channel and clock thread request redraw at 16 ms intervals. Stop
 restores the editing frame. Drawing admission remains paused throughout
-playback; editing and export commands require Stop first. All frame scene
-budgets are checked before playback starts. This is scheduling behavior, not a
-claim of exact display refresh or first-visible-pixel latency.
+playback. Save remains available and its companion PNG uses the editing frame,
+not the playback preview. Save As copies the editable project and renders the
+same editing frame in the new companion PNG. Other editing and export commands
+require Stop first. All frame scene budgets are checked before playback starts.
+This is scheduling behavior, not a claim of exact display refresh or
+first-visible-pixel latency.
 
 Onion display is built on the writer thread using the shared two-neighbor tinted
 proxy implementation. Its aggregate scratch/overlay budget is 128 MiB, followed

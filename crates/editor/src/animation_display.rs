@@ -48,6 +48,8 @@ pub fn build_frame_display(
             (index + 1 < timeline.frames().len()).then_some(index + 1),
         ];
         validate_onion_budget(canvas, max_overlay_bytes)?;
+        let mut active_paper = white_paper_layer(&active_tree, tiles, canvas).is_some();
+        let mut onion_nodes = Vec::new();
         let first_id = crate::layer_edit::next_layer_node_id(tree)?;
         let active_cel = timeline.frames()[index].cel;
         for (direction, neighbor) in neighbors.into_iter().enumerate() {
@@ -66,13 +68,28 @@ pub fn build_frame_display(
             let neighbor_tree = timeline
                 .resolve_frame_tree(tree, neighbor.id)
                 .map_err(|error| format!("frame: {error:?}"))?;
+            let shared_backdrop = matching_backdrops(&active_tree, &neighbor_tree, tiles, canvas);
+            active_paper |= shared_backdrop;
+            let omit_backdrop =
+                shared_backdrop || white_paper_layer(&neighbor_tree, tiles, canvas).is_some();
+            let neighbor_tree = if omit_backdrop {
+                without_bottom_layer(&neighbor_tree).unwrap_or(neighbor_tree)
+            } else {
+                neighbor_tree
+            };
             let surface =
                 nyatidraw_paint_cpu::flatten_layer_tree_rgba8(tiles, &neighbor_tree, canvas)
                     .map_err(|error| format!("어니언 합성: {error:?}"))?;
             let tinted = onion_tiles(&surface, layer, direction == 0)?;
             objects.extend(tinted.iter().map(|(key, tile)| (key, tile.clone())));
-            root.children
-                .insert(0, LayerTreeNode::Raster(onion_layer(layer, direction == 0)));
+            onion_nodes.push(LayerTreeNode::Raster(onion_layer(layer, direction == 0)));
+        }
+        if active_paper {
+            if let Some(LayerTreeNode::Group(cel)) = root.children.first_mut() {
+                cel.children.splice(1..1, onion_nodes);
+            }
+        } else {
+            root.children.extend(onion_nodes);
         }
     }
     Ok(FrameDisplay {
@@ -86,6 +103,121 @@ pub fn build_frame_display(
         )
         .map_err(|error| format!("frame tiles: {error:?}"))?,
     })
+}
+
+fn bottom_backdrop_candidate(tree: &LayerTree) -> Option<&LayerNode> {
+    let LayerTreeNode::Group(cel) = tree.root().children.first()? else {
+        return None;
+    };
+    let LayerTreeNode::Raster(layer) = cel.children.first()? else {
+        return None;
+    };
+    if cel.children.len() < 2 {
+        return None;
+    }
+    if !layer.visible
+        || layer.opacity_u16 != u16::MAX
+        || layer.mask.is_some()
+        || layer.blend_mode != LayerBlendMode::Normal
+        || layer.color_effect.is_some()
+        || layer.clip_to_below
+        || cel.children.get(1).is_some_and(|node| match node {
+            LayerTreeNode::Raster(layer) => layer.clip_to_below,
+            LayerTreeNode::Group(group) => group.clip_to_below,
+        })
+    {
+        return None;
+    }
+    Some(layer)
+}
+
+fn white_paper_layer(
+    tree: &LayerTree,
+    tiles: &TileSnapshot,
+    canvas: CanvasSpec,
+) -> Option<LayerId> {
+    let layer = bottom_backdrop_candidate(tree)?;
+    if layer.name != "White" {
+        return None;
+    }
+    for y in 0..canvas.height_px.div_ceil(TILE_EDGE) {
+        for x in 0..canvas.width_px.div_ceil(TILE_EDGE) {
+            let key = TileKey {
+                layer: layer.id,
+                mip: 0,
+                x: i32::try_from(x).ok()?,
+                y: i32::try_from(y).ok()?,
+            };
+            let pixels = tiles.get(key)?.pixels();
+            for row in 0..TILE_EDGE.min(canvas.height_px - y * TILE_EDGE) {
+                let start = (row * TILE_EDGE * 4) as usize;
+                let end = start + (TILE_EDGE.min(canvas.width_px - x * TILE_EDGE) * 4) as usize;
+                if pixels[start..end].iter().any(|value| *value != 255) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(layer.id)
+}
+
+fn matching_backdrops(
+    active: &LayerTree,
+    neighbor: &LayerTree,
+    tiles: &TileSnapshot,
+    canvas: CanvasSpec,
+) -> bool {
+    let Some(a) = bottom_backdrop_candidate(active) else {
+        return false;
+    };
+    let Some(b) = bottom_backdrop_candidate(neighbor) else {
+        return false;
+    };
+    if a.name != b.name {
+        return false;
+    }
+    for y in 0..canvas.height_px.div_ceil(TILE_EDGE) {
+        for x in 0..canvas.width_px.div_ceil(TILE_EDGE) {
+            let Ok(x_coord) = i32::try_from(x) else {
+                return false;
+            };
+            let Ok(y_coord) = i32::try_from(y) else {
+                return false;
+            };
+            let key = TileKey {
+                layer: a.id,
+                mip: 0,
+                x: x_coord,
+                y: y_coord,
+            };
+            let Some(first) = tiles.get(key) else {
+                return false;
+            };
+            let Some(second) = tiles.get(TileKey { layer: b.id, ..key }) else {
+                return false;
+            };
+            for row in 0..TILE_EDGE.min(canvas.height_px - y * TILE_EDGE) {
+                let start = (row * TILE_EDGE * 4) as usize;
+                let end = start + (TILE_EDGE.min(canvas.width_px - x * TILE_EDGE) * 4) as usize;
+                let pixels = &first.pixels()[start..end];
+                if pixels != &second.pixels()[start..end]
+                    || pixels.chunks_exact(4).any(|pixel| pixel[3] != 255)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn without_bottom_layer(tree: &LayerTree) -> Option<LayerTree> {
+    let mut root = tree.root().clone();
+    let LayerTreeNode::Group(cel) = root.children.first_mut()? else {
+        return None;
+    };
+    cel.children.remove(0);
+    LayerTree::new(root).ok()
 }
 
 fn validate_onion_budget(canvas: CanvasSpec, limit: u64) -> Result<(), String> {
@@ -175,6 +307,134 @@ mod tests {
     use super::*;
     use nyatidraw_api::{AnimationCommand, GroupId};
     use nyatidraw_document::GroupNode;
+
+    #[test]
+    fn onion_keeps_white_paper_and_current_ink_above_distinct_neighbors() {
+        use nyatidraw_api::{CelId, FrameId};
+        use nyatidraw_document::{AnimationCel, AnimationFrame, AnimationTimeline};
+
+        let canvas = CanvasSpec {
+            width_px: 16,
+            height_px: 16,
+            pixels_per_inch: 96,
+        };
+        let mut root = GroupNode {
+            id: GroupId(0),
+            name: "Root".into(),
+            visible: true,
+            opacity_u16: u16::MAX,
+            clip_to_below: false,
+            blend_mode: LayerBlendMode::Normal,
+            children: Vec::new(),
+        };
+        let mut objects = Vec::new();
+        let mut frames = Vec::new();
+        let mut cels = Vec::new();
+        for i in 0..3_u128 {
+            let paper = LayerId(1 + i * 2);
+            let ink = LayerId(2 + i * 2);
+            let group = GroupId(10 + i);
+            root.children.push(LayerTreeNode::Group(GroupNode {
+                id: group,
+                name: "Cel".into(),
+                visible: true,
+                opacity_u16: u16::MAX,
+                clip_to_below: false,
+                blend_mode: LayerBlendMode::Normal,
+                children: vec![
+                    LayerTreeNode::Raster(crate::layer_edit::empty_raster(paper, "White".into())),
+                    LayerTreeNode::Raster(crate::layer_edit::empty_raster(ink, "Ink".into())),
+                ],
+            }));
+            let key = |layer| TileKey {
+                layer,
+                mip: 0,
+                x: 0,
+                y: 0,
+            };
+            objects.push((key(paper), vec![255; TILE_BYTE_LEN]));
+            let mut pixels = vec![0; TILE_BYTE_LEN];
+            let offset = (i as usize + 1) * 4;
+            pixels[offset..offset + 4].copy_from_slice(&[0, 0, 0, 255]);
+            objects.push((key(ink), pixels));
+            frames.push(AnimationFrame {
+                id: FrameId(20 + i),
+                cel: CelId(30 + i),
+                duration_ms: 100,
+            });
+            cels.push(AnimationCel {
+                id: CelId(30 + i),
+                root_group: group,
+            });
+        }
+        let tree = LayerTree::new(root).unwrap();
+        let timeline = AnimationTimeline::new(frames, cels, &tree).unwrap();
+        let tiles = TileSnapshot::from_tiles(objects).unwrap();
+        let display = build_frame_display(
+            &tree,
+            &tiles,
+            Some(&timeline),
+            Some(FrameId(21)),
+            canvas,
+            true,
+            1_048_576,
+        )
+        .unwrap();
+        let image =
+            nyatidraw_paint_cpu::flatten_layer_tree_rgba8(&display.tiles, &display.tree, canvas)
+                .unwrap();
+        let pixel = |x: usize| &image.pixels[x * 4..x * 4 + 4];
+        assert_eq!(pixel(0), &[255, 255, 255, 255]);
+        assert!(pixel(1)[0] > pixel(1)[1]);
+        assert_eq!(pixel(2), &[0, 0, 0, 255]);
+        assert!(pixel(3)[2] > pixel(3)[0]);
+        let clean = build_frame_display(
+            &tree,
+            &tiles,
+            Some(&timeline),
+            Some(FrameId(21)),
+            canvas,
+            false,
+            0,
+        )
+        .unwrap();
+        let exported =
+            nyatidraw_paint_cpu::flatten_layer_tree_rgba8(&tiles, &clean.tree, canvas).unwrap();
+        assert_eq!(&exported.pixels[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&exported.pixels[12..16], &[255, 255, 255, 255]);
+
+        let backdrop = [32, 96, 32, 255];
+        let colored_tiles = tiles
+            .with_replacements((0..3_u128).map(|i| {
+                (
+                    TileKey {
+                        layer: LayerId(1 + i * 2),
+                        mip: 0,
+                        x: 0,
+                        y: 0,
+                    },
+                    backdrop.repeat(TILE_BYTE_LEN / 4),
+                )
+            }))
+            .unwrap();
+        let colored = build_frame_display(
+            &tree,
+            &colored_tiles,
+            Some(&timeline),
+            Some(FrameId(21)),
+            canvas,
+            true,
+            1_048_576,
+        )
+        .unwrap();
+        let image =
+            nyatidraw_paint_cpu::flatten_layer_tree_rgba8(&colored.tiles, &colored.tree, canvas)
+                .unwrap();
+        assert_eq!(&image.pixels[..4], &backdrop);
+        assert!(image.pixels[4] > backdrop[0]);
+        assert_eq!(&image.pixels[8..12], &[0, 0, 0, 255]);
+        assert!(image.pixels[14] > backdrop[2]);
+    }
 
     #[test]
     fn onion_display_never_changes_stored_pixels_or_allocates_inactive_layer_scenes() {

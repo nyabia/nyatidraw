@@ -7,20 +7,20 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui_kit::{
-    AnyElement, App, AppContext, Application, ApplicationHandle, Entity, Image, ImageFormat,
-    ImageSource, IntoElement, Styled, Window, WindowOptions, canvas, img,
+    AnyElement, App, AppContext, Application, ApplicationHandle, Bounds, Entity, Image,
+    ImageFormat, ImageSource, IntoElement, Pixels, Styled, Window, WindowOptions, canvas, img,
     web::{CanvasFontFallback, WebBackendPreference, WebPlatform},
 };
-use nyatidraw_api::{EditorCommand, FrameId, Revision, UiProjection};
-use nyatidraw_editor_gpui::{EditorHost, EditorView, FileAction};
+use nyatidraw_api::{CanvasSpec, EditorCommand, FrameId, Revision, UiProjection};
+use nyatidraw_editor_gpui::{CanvasDialog, CanvasDialogAction, EditorHost, EditorView, FileAction};
 use nyatidraw_editor_ui::{
     preview::{FrameThumbnailSnapshot, LayerThumbnailSnapshot},
     workspace_appearance::WorkspaceAppearance,
 };
 use nyatidraw_input::{CanvasInputMode, PressurePreset};
 use nyatidraw_web::host::{
-    BrowserEditor, EditorModal, can_start_standalone, download_recovery_file, host_toolbar_active,
-    install_host_toolbar,
+    BrowserEditor, EditorModal, MAX_CANVAS_EDGE, can_start_standalone, download_recovery_file,
+    host_toolbar_active, install_host_toolbar,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -30,7 +30,29 @@ extern "C" {
     fn position_canvas(x: f32, y: f32, width: f32, height: f32);
     fn show_canvas(visible: bool);
     fn canvas_dock_drag(active: bool);
+    fn publish_protected_touch_bounds(width: f32, height: f32, edges: &[f32]);
     fn panel_visible(key: &str) -> bool;
+    fn add_canvas_preset(index: usize, name: &str, label: &str, more: bool);
+    fn close_canvas_dialog();
+    #[allow(clippy::too_many_arguments)]
+    fn update_canvas_dialog(
+        creating: bool,
+        width: &str,
+        height: &str,
+        source: &str,
+        selected_preset: &str,
+        help: &str,
+        error: &str,
+        invalid_dimensions: bool,
+        more: bool,
+        busy: bool,
+        can_apply: bool,
+        can_crop: bool,
+        can_undo: bool,
+        can_double: bool,
+        can_triple: bool,
+        can_quintuple: bool,
+    );
     fn display_status(
         status: &str,
         notice: Option<String>,
@@ -182,13 +204,62 @@ impl EditorHost for WebHost {
     fn document_canvas_dock_drag(&self, active: bool) {
         canvas_dock_drag(active);
     }
+    fn protected_touch_bounds(&self, window: &Window, bounds: &[Bounds<Pixels>]) {
+        let size = window.viewport_size();
+        let edges: Vec<_> = bounds
+            .iter()
+            .flat_map(|bounds| {
+                let end = bounds.bottom_right();
+                [bounds.origin.x, bounds.origin.y, end.x, end.y].map(f32::from)
+            })
+            .collect();
+        publish_protected_touch_bounds(size.width.into(), size.height.into(), &edges);
+    }
+    fn new_canvas_spec(&self) -> CanvasSpec {
+        CanvasSpec {
+            width_px: 1280,
+            height_px: 720,
+            ..CanvasSpec::DEFAULT
+        }
+    }
+    fn canvas_edge_limit(&self) -> Option<u32> {
+        Some(MAX_CANVAS_EDGE)
+    }
+    fn uses_browser_canvas_dialog(&self) -> bool {
+        true
+    }
+    fn present_canvas_dialog(&self, dialog: Option<CanvasDialog<'_>>) {
+        if let Some(dialog) = dialog {
+            let [can_double, can_triple, can_quintuple] = dialog.can_scale;
+            update_canvas_dialog(
+                dialog.creating,
+                dialog.dimensions[0],
+                dialog.dimensions[1],
+                &dialog.source,
+                dialog.selected_preset.unwrap_or_default(),
+                dialog.help,
+                dialog.error.unwrap_or_default(),
+                dialog.invalid_dimensions,
+                dialog.more,
+                dialog.busy,
+                dialog.can_apply,
+                dialog.can_crop,
+                dialog.can_undo,
+                can_double,
+                can_triple,
+                can_quintuple,
+            );
+        } else {
+            close_canvas_dialog();
+        }
+    }
 
     fn file_action(&self, action: FileAction) -> Result<(), String> {
         if !self.editor.ready() || self.editor.busy() || self.editor.modal().is_some() {
             return Err("작업을 준비하거나 확인을 기다리는 중입니다.".to_owned());
         }
         match action {
-            FileAction::New => self.editor.show_new(),
+            FileAction::New(canvas) => self.editor.create_document(canvas)?,
             FileAction::Open => self.editor.open(),
             FileAction::Save | FileAction::SaveAs => self.editor.save(),
             FileAction::ExportPng => self.editor.export_png(),
@@ -216,8 +287,7 @@ fn schedule_refresh() {
             };
             let editor = &host.editor;
             let modal = match editor.modal() {
-                None => "",
-                Some(EditorModal::NewDocument) => "new",
+                None | Some(EditorModal::NewDocument) => "",
                 Some(EditorModal::ReplaceDocument) => "replace",
                 Some(EditorModal::CancelIntegration) => "cancel",
                 Some(EditorModal::Help) => "help",
@@ -305,6 +375,45 @@ pub fn canvas_key(key: String, modifiers: u8, repeat: bool) -> bool {
     })
 }
 
+#[wasm_bindgen]
+pub fn canvas_dialog_action(action: &str, value: String) {
+    let action = match action {
+        "width" => CanvasDialogAction::Width(value),
+        "height" => CanvasDialogAction::Height(value),
+        "preset" => match value.parse() {
+            Ok(index) => CanvasDialogAction::Preset(index),
+            Err(_) => return,
+        },
+        "more" => CanvasDialogAction::More,
+        "swap" => CanvasDialogAction::Swap,
+        "scale" => match value.parse() {
+            Ok(factor) => CanvasDialogAction::Scale(factor),
+            Err(_) => return,
+        },
+        "undo" => CanvasDialogAction::Undo,
+        "apply" => CanvasDialogAction::Apply,
+        "crop" => CanvasDialogAction::Crop,
+        "cancel" => CanvasDialogAction::Cancel,
+        _ => return,
+    };
+    EDITOR.with_borrow(|state| {
+        let Some(WebSession { view, window, .. }) = state else {
+            return;
+        };
+        APPLICATION.with_borrow(|app| {
+            if let Some(app) = app {
+                app.update(|cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        view.update(cx, |editor, cx| {
+                            editor.canvas_dialog_action(action, window, cx)
+                        });
+                    });
+                });
+            }
+        });
+    });
+}
+
 fn host_toolbar_action(command: &str) {
     EDITOR.with_borrow(|state| {
         let Some(WebSession { host, .. }) = state else {
@@ -326,7 +435,7 @@ fn host_toolbar_action(command: &str) {
 }
 
 #[wasm_bindgen]
-pub fn browser_action(action: &str, width: u32, height: u32) {
+pub fn browser_action(action: &str) {
     EDITOR.with_borrow(|state| {
         let Some(WebSession { host, .. }) = state else {
             if action == "recovery" && can_start_standalone() {
@@ -345,7 +454,7 @@ pub fn browser_action(action: &str, width: u32, height: u32) {
         match (action, editor.modal()) {
             ("dismiss-notice", _) => editor.dismiss_notice(),
             ("recovery", None) if editor.recovery_available() => editor.download_recovery(),
-            ("save", None) if editor.hosted() && editor.ready() => editor.save(),
+            ("save", None) if editor.ready() => editor.save(),
             ("png", None) if editor.hosted() && editor.ready() => editor.export_png(),
             ("copy", None) if editor.hosted() && editor.ready() => editor.copy_png(),
             ("host-copy", None) if host_toolbar_active() && editor.ready() => {
@@ -358,7 +467,6 @@ pub fn browser_action(action: &str, width: u32, height: u32) {
             }
             ("dismiss-host-action", _) => dismiss_host_action(),
             ("close", Some(_)) => editor.close_modal(),
-            ("create", Some(EditorModal::NewDocument)) => editor.new_document(width, height),
             ("replace", Some(EditorModal::ReplaceDocument)) => editor.accept_replacement(),
             ("cancel", Some(EditorModal::CancelIntegration)) => editor.cancel(),
             ("request-cancel", None) if editor.hosted() && editor.ready() => editor.show_cancel(),
@@ -383,6 +491,15 @@ pub fn run() -> Result<(), JsValue> {
     let app = Application::with_platform(platform);
     let handle = app.run_embedded(|cx| {
         gpui_kit::init(cx);
+        for (index, (preset, more)) in CanvasDialog::presets().enumerate() {
+            let [width, height] = preset.size;
+            add_canvas_preset(
+                index,
+                preset.name,
+                &format!("{} · {width} × {height}", preset.name),
+                more,
+            );
+        }
         if let Err(error) = cx.text_system().add_fonts(vec![Cow::Borrowed(
             include_bytes!("../assets/IBMPlexSans-Regular.ttf").as_slice(),
         )]) {

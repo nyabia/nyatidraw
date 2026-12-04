@@ -1,4 +1,4 @@
-import init, { RecoveryEngine, export_reduced_png, export_sprite_sheet } from "./ntdr.js";
+import init, { RecoveryEngine, export_animated_webp, export_reduced_png, export_sprite_sheet, export_webp } from "./ntdr.js";
 import { storeWorkspace } from "./storage.js";
 
 const ready = init().then(() => new RecoveryEngine());
@@ -13,8 +13,15 @@ self.onmessage = async ({ data }) => {
   let engine;
   try {
     engine = await ready;
-    if (data.kind === "export-png") {
-      const bytes = export_reduced_png(data.pixels, data.width, data.height, data.outputWidth, data.outputHeight);
+    if (data.kind === "export-animated-webp") {
+      const bytes = export_animated_webp(packet, data.looping);
+      self.postMessage({ id, bytes }, [bytes.buffer]);
+      return;
+    }
+    if (data.kind === "export-png" || data.kind === "export-webp") {
+      const bytes = data.kind === "export-webp"
+        ? export_webp(data.pixels, data.width, data.height)
+        : export_reduced_png(data.pixels, data.width, data.height, data.outputWidth, data.outputHeight);
       self.postMessage({ id, bytes }, [bytes.buffer]);
       return;
     }

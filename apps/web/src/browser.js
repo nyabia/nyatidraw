@@ -55,7 +55,9 @@ function validateRecoveryKey(data) {
 const uiKeys = ["toolbar", "tools", "brush", "colors", "layers", "history", "navigator"];
 function validateIntegrationConfig(config) {
   if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("초기 설정이 없습니다.");
-  if (Object.keys(config).some(key => !["canvas", "tool", "size", "color", "opacity", "ui", "hostToolbar"].includes(key))) throw new Error("알 수 없는 초기 설정입니다.");
+  if (Object.keys(config).some(key => !["canvas", "tool", "size", "color", "opacity", "ui", "hostToolbar", "exportFormat", "animation"].includes(key))) throw new Error("알 수 없는 초기 설정입니다.");
+  if (Object.hasOwn(config, "exportFormat") && !["png", "webp"].includes(config.exportFormat)) throw new Error("지원하지 않는 그림 반환 형식입니다.");
+  if (Object.hasOwn(config, "animation") && (typeof config.animation !== "boolean" || (config.animation && config.exportFormat !== "webp"))) throw new Error("움직이는 그림은 WebP 반환에서만 지원합니다.");
   const { canvas, tool = "pen", size = 10, color = "#000000", opacity = 1, ui = {} } = config;
   if (Object.hasOwn(config, "hostToolbar") &&
       (typeof config.hostToolbar !== "boolean" || (config.hostToolbar && !(embeddedMode === "embed" && hostToolbarHandler)))) {
@@ -108,6 +110,8 @@ export function beginIntegration() {
         const key = validateRecoveryKey(data);
         const config = validateIntegrationConfig(data.config);
         integration.hostToolbar = data.config.hostToolbar === true;
+        integration.webp = data.config.exportFormat === "webp";
+        integration.animation = data.config.animation === true;
         if (key !== undefined) integration.recoverySlot = hostedRecoverySlot(origin, key);
         window.addEventListener("message", onIntegrationMessage);
         resolve(config);
@@ -120,6 +124,8 @@ export function beginIntegration() {
     sendIntegration("ready", {
       supportsRecovery: true,
       supportsCanvasBackground: true,
+      supportsWebP: true,
+      supportsAnimatedWebP: true,
       ...(embeddedMode === "embed" && hostToolbarHandler ? { supportsHostToolbar: true } : {}),
     });
   });
@@ -144,7 +150,25 @@ export function integrationInitialized() {
 export function integrationError(message) {
   if (integration) sendIntegration("error", { message: String(message).slice(0, 500) });
 }
-export function integrationSend(type, bytes, width, height) {
+export function integrationUsesWebp() { return integration?.webp === true; }
+export function integrationUsesAnimation() { return integration?.animation === true; }
+export function integrationCompleteWebp(pixels, width, height) {
+  return sendWorkerWebp({ kind: "export-webp", pixels, width, height }, pixels, width, height);
+}
+export function integrationCompleteAnimation(packet, width, height, looping) {
+  return sendWorkerWebp({ kind: "export-animated-webp", packet, looping }, packet, width, height);
+}
+async function sendWorkerWebp(payload, source, width, height) {
+  let bytes;
+  try {
+    ({ bytes } = await runImageExport(payload, [source.buffer]));
+  } catch (error) {
+    integrationError(`WebP 인코딩 실패: ${error.message ?? error}`);
+    throw error;
+  }
+  return integrationSend("complete", bytes, width, height, "image/webp");
+}
+export function integrationSend(type, bytes, width, height, mime = "image/png") {
   return new Promise((resolve, reject) => {
     if (!integration || integration.pending || !["complete", "cancel"].includes(type)) {
       reject(new Error("호스트 연결이 준비되지 않았습니다.")); return;
@@ -167,7 +191,7 @@ export function integrationSend(type, bytes, width, height) {
     }
     integration.pending = { requestId, finish };
     try {
-      if (type === "complete") sendIntegration(type, { requestId, mime: "image/png", width, height, bytes: bytes.buffer }, [bytes.buffer]);
+      if (type === "complete") sendIntegration(type, { requestId, mime, filename: `drawing.${mime === "image/webp" ? "webp" : "png"}`, width, height, bytes: bytes.buffer }, [bytes.buffer]);
       else sendIntegration(type, { requestId });
     } catch (error) { finish(error); }
   });
@@ -428,9 +452,15 @@ export function pickFile(pngOnly = false) {
 }
 let modalOpen = false;
 let cancelCanvasGesture;
+let updateBrushCursor;
+let brushCursorDiameter = 0;
 let previousFocus;
 let canvasTool = "stroke";
 let canvasInputMode = "auto";
+let protectedTouchBounds = [];
+window.addEventListener("nyati-palm-regions", (event) => {
+  protectedTouchBounds = event.detail;
+});
 export function setCanvasInputMode(mode) {
   if (!["auto", "pen", "finger"].includes(mode) || mode === canvasInputMode) return;
   cancelCanvasGesture?.();
@@ -438,6 +468,12 @@ export function setCanvasInputMode(mode) {
 }
 export function setCanvasTool(tool) {
   canvasTool = tool;
+  updateBrushCursor?.();
+}
+export function setBrushCursorDiameter(diameter) {
+  if (diameter === brushCursorDiameter) return;
+  brushCursorDiameter = diameter;
+  updateBrushCursor?.();
 }
 export function loadPreference(key) {
   if (hosted || framed) return null;
@@ -453,6 +489,7 @@ export function storePreference(key, value) {
 export function setModalOpen(open) {
   if (open && !modalOpen) previousFocus = document.activeElement;
   modalOpen = open;
+  updateBrushCursor?.();
   if (open) {
     cancelCanvasGesture?.();
   } else {
@@ -504,16 +541,135 @@ export function mountCanvas() {
   canvas.id = "drawing-canvas";
   canvas.tabIndex = 0;
   canvas.setAttribute("aria-label", "그리기 캔버스");
+  const svg = "http://www.w3.org/2000/svg";
+  const ring = document.createElementNS(svg, "svg");
+  ring.id = "brush-hover";
+  ring.setAttribute("aria-hidden", "true");
+  ring.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;visibility:hidden";
+  const group = document.createElementNS(svg, "g");
+  for (const [color, width] of [["#161616", 3], ["white", 1]]) {
+    const circle = document.createElementNS(svg, "circle");
+    circle.setAttribute("fill", "none");
+    circle.setAttribute("stroke", color);
+    circle.setAttribute("stroke-width", width);
+    group.appendChild(circle);
+  }
+  ring.appendChild(group);
   const attach = () => {
     const slot = document.getElementById("drawing-canvas-slot");
     if (slot && canvas.parentElement !== slot) {
-      cancelCanvasGesture?.();
-      slot.appendChild(canvas);
+      canvas.dispatchEvent(new Event("nyati-hide-canvas"));
+      slot.append(canvas, ring);
     }
   };
   attach();
   new MutationObserver(attach).observe(document.body, { childList: true, subtree: true });
 }
+
+function installPalmRejection(rejectTouchStart) {
+  const blockedPointers = new Map();
+  const blockedClicks = new Map();
+  const blockedTouches = new Map();
+  const blockedLegacyClicks = new Map();
+  const compatibilityHistories = [blockedClicks, blockedLegacyClicks];
+  const compatibilitySources = [blockedPointers, blockedTouches, ...compatibilityHistories];
+  const samePoint = (a, b) =>
+    Math.abs(a.clientX - b.clientX) < 1 && Math.abs(a.clientY - b.clientY) < 1;
+  const forgetCompatibilityClick = (point) => {
+    for (const history of compatibilityHistories) {
+      for (const [id, blocked] of history) {
+        if (blocked && samePoint(point, blocked)) history.set(id, null);
+      }
+    }
+  };
+  const rememberClick = (history, id, point) => {
+    history.set(id, point);
+    // A rejected contact usually produces no click, so bound the history.
+    if (history.size > 32) history.delete(history.keys().next().value);
+  };
+  const matchesBlockedClick = (event) => {
+    for (const contacts of compatibilitySources) {
+      for (const point of contacts.values()) {
+        if (point && samePoint(event, point)) return true;
+      }
+    }
+    return false;
+  };
+  const capture = { capture: true, passive: false };
+  const swallow = (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  window.addEventListener("pointerdown", (event) => {
+    if (event.pointerType !== "touch") return;
+    blockedPointers.delete(event.pointerId);
+    blockedClicks.delete(event.pointerId);
+    if (!rejectTouchStart(event.target, event.clientX, event.clientY)) {
+      forgetCompatibilityClick(event);
+      return;
+    }
+    blockedPointers.set(event.pointerId, event);
+    swallow(event);
+  }, capture);
+  for (const phase of ["pointermove", "pointerup", "pointercancel"]) {
+    window.addEventListener(phase, (event) => {
+      if (event.pointerType !== "touch" || !blockedPointers.has(event.pointerId)) return;
+      if (phase === "pointermove") {
+        blockedPointers.set(event.pointerId, event);
+      } else {
+        blockedPointers.delete(event.pointerId);
+        if (phase === "pointerup") rememberClick(blockedClicks, event.pointerId, event);
+      }
+      swallow(event);
+    }, capture);
+  }
+  // WebKit may synthesize untyped mouse events unless the touch itself is canceled.
+  for (const phase of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+    window.addEventListener(phase, (event) => {
+      let blocked = 0;
+      for (let i = 0; i < event.changedTouches.length; i++) {
+        const touch = event.changedTouches[i];
+        const id = touch.identifier;
+        if (phase === "touchstart") {
+          blockedTouches.delete(id);
+          blockedLegacyClicks.delete(id);
+          if (!rejectTouchStart(touch.target, touch.clientX, touch.clientY)) {
+            forgetCompatibilityClick(touch);
+            continue;
+          }
+        } else if (!blockedTouches.has(id)) {
+          continue;
+        }
+        blocked++;
+        if (phase === "touchend" || phase === "touchcancel") {
+          blockedTouches.delete(id);
+          if (phase === "touchend") rememberClick(blockedLegacyClicks, id, touch);
+        } else {
+          blockedTouches.set(id, touch);
+        }
+      }
+      // TouchEvent cancellation applies to the whole batch; PointerEvents are
+      // independent, so mixed batches still deliver the allowed contacts.
+      if (blocked && blocked === event.changedTouches.length) swallow(event);
+    }, capture);
+  }
+  for (const phase of ["mousedown", "mouseup", "click", "auxclick", "contextmenu"]) {
+    window.addEventListener(phase, (event) => {
+      const touchPointer = event.pointerType === "touch";
+      if ((touchPointer && (blockedPointers.has(event.pointerId) || blockedClicks.has(event.pointerId))) ||
+          (!touchPointer && event.sourceCapabilities?.firesTouchEvents && matchesBlockedClick(event))) {
+        swallow(event);
+      }
+    }, capture);
+  }
+}
+
+const touchEditSlop = 5;
+const minTouchViewSpan = 16;
+const touchZoomGate = 0.06;
+const touchTwistGate = Math.PI / 15;
+const touchTwistTravel = 8;
+const fullTurn = 2 * Math.PI;
 
 export function bindCanvas(canvas, callback) {
   if (timingEnabled) {
@@ -530,11 +686,49 @@ export function bindCanvas(canvas, callback) {
   let active = null;
   let activePointerType = null;
   let lastPenActivity = -Infinity;
-  let penContact = false;
+  let penContact = null;
+  let penPosition = null;
+  let penReportedHover = false;
   const penTouchGuardMs = 700;
   let mode = null;
   let strokeMoveSource = null;
+  const canvasTouches = new Map();
+  let pendingTouch = null;
+  let touchView = null;
   let space = false;
+  let alt = false;
+  const ring = document.getElementById("brush-hover");
+  const ringCenter = ring.firstElementChild;
+  let drawnDiameter = 0;
+  let cursorFrame = 0;
+  const drawBrushCursor = () => {
+    cursorFrame = 0;
+    if (!penPosition || modalOpen || canvasTool !== "stroke" || !brushCursorDiameter || space || alt ||
+        (mode !== null && mode !== "stroke") ||
+        document.elementFromPoint(penPosition.clientX, penPosition.clientY) !== canvas) {
+      ring.style.visibility = "hidden";
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const diameter = Math.max(2, brushCursorDiameter);
+    if (diameter !== drawnDiameter) {
+      for (const circle of ringCenter.children) circle.setAttribute("r", diameter / 2);
+      drawnDiameter = diameter;
+    }
+    ringCenter.setAttribute("transform", `translate(${penPosition.clientX - rect.left} ${penPosition.clientY - rect.top})`);
+    ring.style.visibility = "visible";
+  };
+  updateBrushCursor = () => {
+    if (!cursorFrame && (penPosition || ring.style.visibility === "visible")) {
+      cursorFrame = requestAnimationFrame(drawBrushCursor);
+    }
+  };
+  const leavePen = () => {
+    penPosition = null;
+    penReportedHover = false;
+    if (penContact === null) lastPenActivity = -Infinity;
+    updateBrushCursor();
+  };
   let pickerEvent = null;
   let pickerFrame = 0;
   let pickerTime = 0;
@@ -555,22 +749,20 @@ export function bindCanvas(canvas, callback) {
     pickerEvent = null;
     send("pickMove", event);
   };
-  const local = (event) => {
-    const rect = canvas.getBoundingClientRect();
-    return [event.clientX - rect.left, event.clientY - rect.top];
-  };
-  const send = (phase, event) => {
-    const [x, y] = local(event);
+  const local = (event, rect = canvas.getBoundingClientRect()) => [
+    event.clientX - rect.left,
+    event.clientY - rect.top,
+  ];
+  const send = (phase, event, rect) => {
+    const [x, y] = local(event, rect);
     const pen = event.pointerType === "pen";
-    const coarseMouse = event.pointerType === "mouse" &&
-      Number.isInteger(event.clientX) && Number.isInteger(event.clientY);
     callback(
       phase,
       x,
       y,
       pen ? event.pressure : 1,
       event.timeStamp,
-      pen ? 1 : coarseMouse ? 2 : 0,
+      pen,
     );
   };
   const releaseActivePointer = (
@@ -584,61 +776,156 @@ export function bindCanvas(canvas, callback) {
     mode = null;
     strokeMoveSource = null;
     try {
-      callback(phase, 0, 0, 0, timeStamp, 0);
+      callback(phase, 0, 0, 0, timeStamp, false);
     } finally {
       if (canvas.hasPointerCapture(captured)) canvas.releasePointerCapture(captured);
     }
   };
+  const releaseCapture = (id) => {
+    if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+  };
+  const sampleTouchView = () => {
+    const view = touchView;
+    view.frame = 0;
+    const a = canvasTouches.get(view.first);
+    const b = canvasTouches.get(view.second);
+    const rect = canvas.getBoundingClientRect();
+    const x = (a.clientX + b.clientX) / 2 - rect.left;
+    const y = (a.clientY + b.clientY) / 2 - rect.top;
+    const dx = b.clientX - a.clientX;
+    const dy = b.clientY - a.clientY;
+    const span = Math.hypot(dx, dy);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(span)) return;
+
+    if (!view.startSpan) {
+      if (span < minTouchViewSpan) return;
+      view.startSpan = span;
+      view.previous = [dx, dy];
+      callback("touchViewBegin", x, y, 1, 0, false);
+      return;
+    }
+
+    const zoom = span / view.startSpan;
+    if (view.decision === "pending" && Math.abs(zoom - 1) >= touchZoomGate) {
+      view.decision = "zoom";
+    }
+    if (span >= minTouchViewSpan) {
+      if (view.previous && view.decision !== "zoom") {
+        const [px, py] = view.previous;
+        const dot = px * dx + py * dy;
+        const cross = px * dy - py * dx;
+        // A chord crossing the minimum-span circle is a finger crossover, not a twist.
+        const crossed = dot < 0 && Math.abs(cross) < minTouchViewSpan * Math.hypot(dx - px, dy - py);
+        if (!crossed) view.twist += Math.atan2(cross, dot);
+      }
+      view.previous = [dx, dy];
+      view.scale = Math.max(1 / 128, Math.min(128, zoom));
+      if (view.decision === "pending") {
+        const deadzone = Math.max(touchTwistGate, touchTwistTravel / view.startSpan);
+        if (Math.abs(view.twist) >= deadzone) {
+          view.decision = "rotate";
+          view.deadzone = Math.sign(view.twist) * deadzone;
+        }
+      }
+    } else {
+      view.previous = null;
+    }
+    let angle = 0;
+    if (view.decision === "rotate") {
+      // Bound the accumulator without changing the resulting orientation.
+      if (Math.abs(view.twist) > 4 * fullTurn) view.twist %= fullTurn;
+      angle = view.twist - view.deadzone;
+    }
+    callback("touchViewMove", x, y, view.scale, angle, false);
+  };
+  const endTouchInput = (finish = false) => {
+    pendingTouch = null;
+    const view = touchView;
+    if (!view) return;
+    if (view.frame) {
+      cancelAnimationFrame(view.frame);
+      if (finish) sampleTouchView();
+      if (touchView !== view) return;
+    }
+    touchView = null;
+    if (view.startSpan) callback("touchViewEnd", 0, 0, 0, 0, false);
+  };
+
   const sendStrokeMoves = (event) => {
     if (modalOpen || event.pointerId !== active || mode !== "stroke") return;
     // Raw updates precede their duplicate pointermove; first delivery also permits fallback.
     strokeMoveSource ??= event.type;
     if (strokeMoveSource !== event.type) return;
-    const samples = event.getCoalescedEvents?.() || [];
+    const samples = event.getCoalescedEvents?.();
+    if (!samples?.length) {
+      send("move", event);
+      return;
+    }
     if (samples.length > 256) {
       releaseActivePointer("overflow", event.timeStamp);
       return;
     }
-    for (const sample of samples.length ? samples : [event]) {
+    // The parent can have less precision than its samples; don't append it.
+    // All samples in the event use the same fractional CSS-pixel origin.
+    const rect = canvas.getBoundingClientRect();
+    for (const sample of samples) {
       if (event.pointerId !== active || mode !== "stroke") break;
-      send("move", sample);
+      send("move", sample, rect);
     }
   };
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   const observePen = (event) => {
     if (event.pointerType !== "pen") return;
-    lastPenActivity = performance.now();
-    if (canvasInputMode === "auto" && activePointerType === "touch") releaseActivePointer();
-    if (event.type === "pointerdown") {
-      penContact = true;
+    const { pointerId, type, target, clientX, clientY } = event;
+    if (type === "pointercancel" || type === "lostpointercapture") {
+      if (penContact === pointerId) penContact = null;
+      else if (type === "lostpointercapture") return;
+      if (penPosition?.pointerId === pointerId) leavePen();
+      if (penContact === null && !penPosition) lastPenActivity = -Infinity;
+      return;
+    }
+    if (type === "pointerout") {
+      if (target === canvas) leavePen();
+      return;
+    }
+    const overCanvas = target === canvas &&
+      (active !== pointerId || document.elementFromPoint(clientX, clientY) === canvas);
+    if (type === "pointerup" && penContact === pointerId) penContact = null;
+    if (overCanvas) {
+      if (type === "pointerdown") penContact = pointerId;
+      if (type === "pointermove" && event.buttons === 0) penReportedHover = true;
+      // Without hover or a boundary event after lift, keep only the Auto canvas cooldown.
+      penPosition = type === "pointerup" && !penReportedHover ? null : event;
+      alt = event.altKey;
+      lastPenActivity = performance.now();
+      endTouchInput();
       if (activePointerType === "touch") releaseActivePointer();
-    } else if (["pointerup", "pointercancel"].includes(event.type)) {
-      penContact = false;
+      updateBrushCursor();
+    } else if (penPosition?.pointerId === pointerId || type === "pointerup") {
+      leavePen();
     }
   };
-  for (const phase of ["pointerdown", "pointermove", "pointerup", "pointercancel"])
-    document.addEventListener(phase, observePen, true);
+  for (const phase of ["pointerover", "pointerout", "pointerdown", "pointermove",
+                       "pointerup", "pointercancel", "lostpointercapture"]) {
+    window.addEventListener(phase, observePen, true);
+  }
+  installPalmRejection((target, x, y) => {
+    const penNear = penPosition !== null || penContact !== null;
+    if (target === canvas) {
+      return penNear || (canvasInputMode === "auto" &&
+        performance.now() - lastPenActivity < penTouchGuardMs);
+    }
+    // The GPUI canvas owns the panel rectangles, not overlapping HTML shell controls.
+    return penNear && target instanceof HTMLCanvasElement &&
+      protectedTouchBounds.some(([left, top, right, bottom]) =>
+        x >= left && x < right && y >= top && y < bottom);
+  });
   // Chromium may report raw updates in parent coordinates inside an iframe.
   // Coalesced pointermove samples stay in the same space as down and up.
   if (!framed && window.isSecureContext && "onpointerrawupdate" in window) {
-    document.addEventListener("pointerrawupdate", observePen, true);
     canvas.addEventListener("pointerrawupdate", sendStrokeMoves);
   }
-  canvas.addEventListener("pointerdown", (event) => {
-    if (event.pointerType === "touch" &&
-        (penContact || canvasInputMode === "pen" ||
-         (canvasInputMode === "auto" && performance.now() - lastPenActivity < penTouchGuardMs))) {
-      event.preventDefault();
-      return;
-    }
-    if (
-      modalOpen ||
-      active !== null ||
-      !event.isPrimary ||
-      ![0, 1].includes(event.button)
-    )
-      return;
-    event.preventDefault();
+  const beginPointer = (event) => {
     document.activeElement?.blur();
     canvas.focus({ preventScroll: true });
     active = event.pointerId;
@@ -650,11 +937,54 @@ export function bindCanvas(canvas, callback) {
         : event.button === 1 || space || canvasTool === "pan"
         ? "pan"
         : event.altKey || canvasTool === "pick" ? "pick" : "stroke";
-    canvas.setPointerCapture(active);
+    updateBrushCursor();
+    if (activePointerType !== "touch") canvas.setPointerCapture(active);
     send(mode === "rotate" ? "rotateBegin" : mode === "pan" ? "panBegin" : mode === "pick" ? "pickBegin" : "begin", event);
+  };
+  canvas.addEventListener("pointerdown", (event) => {
+    if (modalOpen || ![0, 1].includes(event.button)) return;
+    if (event.pointerType !== "touch") {
+      if (active !== null || !event.isPrimary) return;
+      event.preventDefault();
+      endTouchInput();
+      beginPointer(event);
+      return;
+    }
+
+    event.preventDefault();
+    const id = event.pointerId;
+    canvasTouches.set(id, event);
+    // Keep even trailing contacts captured until their own up/cancel, including
+    // if they leave the iframe after the pair or a provisional edit ends.
+    canvas.setPointerCapture(id);
+    if (active !== null || touchView) return;
+    if (pendingTouch) {
+      touchView = {
+        first: pendingTouch.pointerId, second: id, frame: 0, startSpan: 0,
+        scale: 1, twist: 0, deadzone: 0, decision: "pending", previous: null,
+      };
+      pendingTouch = null;
+      sampleTouchView();
+    } else if (canvasTouches.size === 1) {
+      // A tap or movement commits single-finger input; a second finger before
+      // then goes straight to navigation without any edit to undo.
+      pendingTouch = event;
+    }
   });
   canvas.addEventListener("pointermove", (event) => {
-    if (event.pointerType === "pen") lastPenActivity = performance.now();
+    if (event.pointerType === "touch" && canvasTouches.has(event.pointerId)) {
+      canvasTouches.set(event.pointerId, event);
+      if (touchView && (event.pointerId === touchView.first || event.pointerId === touchView.second)) {
+        if (!touchView.frame) touchView.frame = requestAnimationFrame(sampleTouchView);
+        return;
+      }
+      if (pendingTouch?.pointerId === event.pointerId && canvasInputMode !== "pen" &&
+          Math.hypot(event.clientX - pendingTouch.clientX, event.clientY - pendingTouch.clientY) >= touchEditSlop) {
+        const down = pendingTouch;
+        pendingTouch = null;
+        beginPointer(down);
+      }
+    }
     if (modalOpen || event.pointerId !== active) return;
     event.preventDefault();
     if (mode === "rotate") {
@@ -672,45 +1002,74 @@ export function bindCanvas(canvas, callback) {
     }
     sendStrokeMoves(event);
   });
-  canvas.addEventListener("pointerup", (event) => {
-    if (event.pointerType === "pen") lastPenActivity = performance.now();
-    if (modalOpen || event.pointerId !== active) return;
+  const finishPointer = (event) => {
     clearPicker();
     send(mode === "rotate" ? "rotateEnd" : mode === "pan" ? "panEnd" : mode === "pick" ? "pickEnd" : "end", event);
     active = null;
     activePointerType = null;
     mode = null;
     strokeMoveSource = null;
-    if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+    updateBrushCursor();
+    releaseCapture(event.pointerId);
+  };
+  canvas.addEventListener("pointerup", (event) => {
+    if (!modalOpen && event.pointerId === active) finishPointer(event);
   });
+  for (const phase of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    window.addEventListener(phase, (event) => {
+      const id = event.pointerId;
+      if (!canvasTouches.has(id) || event.pointerType !== "touch") return;
+      if (touchView && (id === touchView.first || id === touchView.second)) {
+        endTouchInput(phase === "pointerup");
+      } else if (pendingTouch?.pointerId === id) {
+        if (phase === "pointerup" && !modalOpen && canvasInputMode !== "pen") {
+          const down = pendingTouch;
+          pendingTouch = null;
+          beginPointer(down);
+          if (active === id) finishPointer(event);
+        } else {
+          endTouchInput();
+        }
+      }
+      canvasTouches.delete(id);
+    }, true);
+  }
   const cancel = () => {
     space = false;
-    if (active === null) return;
-    releaseActivePointer();
+    endTouchInput();
+    if (active !== null) releaseActivePointer();
+    updateBrushCursor();
   };
   cancelCanvasGesture = cancel;
   const cancelActivePointer = (event) => {
     if (event.pointerId !== active) return;
     cancel();
   };
-  canvas.addEventListener("nyati-hide-canvas", cancel);
+  canvas.addEventListener("nyati-hide-canvas", () => {
+    leavePen();
+    cancel();
+  });
   canvas.addEventListener("pointercancel", cancelActivePointer);
   canvas.addEventListener("lostpointercapture", cancelActivePointer);
-  window.addEventListener("blur", () => {
+  const loseInput = () => {
+    alt = false;
+    penContact = null;
+    leavePen();
     cancel();
-    penContact = false;
-    space = false;
-  });
+    for (const id of canvasTouches.keys()) releaseCapture(id);
+    canvasTouches.clear();
+  };
+  window.addEventListener("blur", loseInput);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) cancel();
+    if (document.hidden) loseInput();
   });
   canvas.addEventListener(
     "wheel",
     (event) => {
       event.preventDefault();
-      if (modalOpen || active !== null) return;
+      if (modalOpen || active !== null || touchView) return;
       const [x, y] = local(event);
-      callback("zoom", x, y, Math.max(-120, Math.min(120, event.deltaY)), 0, 0);
+      callback("zoom", x, y, Math.max(-120, Math.min(120, event.deltaY)), 0, false);
     },
     { passive: false },
   );
@@ -720,7 +1079,7 @@ export function bindCanvas(canvas, callback) {
       if (key === "escape") {
         event.preventDefault();
         event.stopPropagation();
-        callback("dismissModal", 0, 0, 0, 0, 0);
+        callback("dismissModal", 0, 0, 0, 0, false);
       } else if (key === "tab") {
         containDialogFocus(event);
       } else if (
@@ -738,10 +1097,15 @@ export function bindCanvas(canvas, callback) {
       return;
     if (event.code === "Space") {
       space = true;
+      updateBrushCursor();
       event.preventDefault();
       return;
     }
     const key = event.key.toLowerCase();
+    if (key === "alt") {
+      alt = true;
+      updateBrushCursor();
+    }
     if (key === "escape") {
       cancel();
       return;
@@ -749,7 +1113,12 @@ export function bindCanvas(canvas, callback) {
   });
   window.addEventListener("keyup", (event) => {
     if (event.code === "Space") space = false;
+    if (event.key === "Alt") alt = false;
+    updateBrushCursor();
   });
-  const resize = new ResizeObserver(() => callback("resize", 0, 0, 0, 0, 0));
+  const resize = new ResizeObserver(() => {
+    callback("resize", 0, 0, 0, 0, false);
+    updateBrushCursor();
+  });
   resize.observe(canvas);
 }

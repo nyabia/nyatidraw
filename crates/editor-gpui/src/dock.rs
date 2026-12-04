@@ -306,7 +306,8 @@ impl EditorView {
                 };
                 let mut tabs = div().flex().flex_wrap().bg(rgb(0x424242));
                 for p in panels.iter().copied().filter(|p| self.visible(*p)) {
-                    tabs = tabs.child(
+                    tabs = tabs.child(self.protect_panel_touch(
+                        p,
                         handle(p, title(p), cx)
                             .when(p == selected, |d| {
                                 d.border_b_2().border_color(rgb(0x73b7d5))
@@ -319,7 +320,7 @@ impl EditorView {
                                     )
                                 }))
                             }),
-                    );
+                    ));
                 }
                 self.dock_panel(selected, Some(tabs), window, cx)
             }
@@ -344,8 +345,11 @@ impl EditorView {
             panels::panel(kind, self, window, cx)
         };
         let top = header.or_else(|| {
-            (kind != PanelKind::Canvas)
-                .then(|| div().bg(rgb(0x494949)).child(handle(kind, title(kind), cx)))
+            (kind != PanelKind::Canvas).then(|| {
+                div()
+                    .bg(rgb(0x494949))
+                    .child(self.protect_panel_touch(kind, handle(kind, title(kind), cx)))
+            })
         });
         let hint = self
             .dock_hint
