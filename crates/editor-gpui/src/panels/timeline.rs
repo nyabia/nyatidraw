@@ -156,11 +156,8 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
         let frame_id = frame.id;
         let focus = focus.clone();
         let select = EditorCommand::Animation(AnimationCommand::Select(frame_id));
-        let mut frame_button = Button::new(("timeline-frame", n))
+        let mut frame_button = compact_ghost_button(("timeline-frame", n))
             .label(format!("{} · {} ms", first + n + 1, frame.duration_ms))
-            .small()
-            .compact()
-            .ghost()
             .selected(frame_id == id)
             .disabled(!enabled || !ui.view.host.supports_command(&select))
             .flex_shrink_0()
@@ -207,9 +204,7 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let page_controls = (pages > 1).then(|| {
         row()
             .child(
-                Button::new("previous-frame-page")
-                    .small()
-                    .compact()
+                compact_button("previous-frame-page")
                     .label("이전 목록")
                     .disabled(page == 0)
                     .on_click(ui.cx.listener(move |v, _, _, cx| {
@@ -219,9 +214,7 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
             )
             .child(format!("{} / {}", page + 1, pages))
             .child(
-                Button::new("next-frame-page")
-                    .small()
-                    .compact()
+                compact_button("next-frame-page")
                     .label("다음 목록")
                     .disabled(page + 1 >= pages)
                     .on_click(ui.cx.listener(move |v, _, _, cx| {

@@ -1,4 +1,5 @@
 use super::EditorView;
+use crate::theme;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     assets::IconName,
@@ -78,31 +79,62 @@ impl RotationField {
 }
 
 gpui_kit::assets::icon_assets!(
-    ToolbarIcons,
+    EditorIcons,
     [
-        Menu,
+        ArrowLeftRight,
+        Blend,
+        ChevronDown,
+        ChevronRight,
+        Ellipsis,
+        Eraser,
+        Eye,
+        EyeOff,
         FilePlus,
+        FlipHorizontal2,
+        Folder,
         FolderOpen,
-        Save,
-        Undo2,
-        Redo2,
-        SquareX,
-        Square,
-        Scaling,
         Frame,
-        X,
+        GripVertical,
+        Hand,
+        Lasso,
         Maximize,
+        Menu,
         Minus,
+        Move,
+        PaintBucket,
+        Paintbrush,
+        PenTool,
+        Pencil,
+        Pin,
+        Pipette,
         Plus,
-        FlipHorizontal2
+        Redo2,
+        Save,
+        Scaling,
+        Square,
+        SquareDashed,
+        SquareX,
+        Undo2,
+        Wand,
+        X,
     ]
 );
 
+pub(super) fn editor_icon(name: IconName) -> Option<Svg> {
+    let bytes = EditorIcons.load(name.path().as_ref()).ok().flatten()?;
+    Some(svg().data(&bytes).text_color(rgb(theme::FOREGROUND)))
+}
+
+pub(super) fn compact_button(id: impl Into<ElementId>) -> Button {
+    Button::new(id).small().compact()
+}
+
+pub(super) fn compact_ghost_button(id: impl Into<ElementId>) -> Button {
+    compact_button(id).ghost()
+}
+
 pub(super) fn control(label: &'static str, enabled: bool) -> Button {
-    Button::new(label)
-        .small()
-        .compact()
-        .ghost()
+    compact_ghost_button(label)
         .disabled(!enabled)
         .label(label)
 }
@@ -127,25 +159,22 @@ pub(super) fn action_control(label: &'static str, enabled: bool) -> Button {
         "좌우 반전" => (FlipHorizontal2, ""),
         _ => return control(label, enabled),
     };
-    let tooltip = if shortcut.is_empty() {
-        label.to_owned()
+    let tooltip: SharedString = if shortcut.is_empty() {
+        label.into()
     } else {
-        format!("{label} ({shortcut})")
+        format!("{label} ({shortcut})").into()
     };
-    let button = Button::new(label)
-        .small()
-        .compact()
-        .ghost()
+    let button = compact_ghost_button(label)
         .disabled(!enabled)
         .accessibility_label(label)
         .tooltip(tooltip);
-    match ToolbarIcons.load(icon.path().as_ref()) {
-        Ok(Some(bytes)) => button.child(
+    match editor_icon(icon) {
+        Some(icon) => button.child(
             div()
                 .flex()
                 .items_end()
                 .gap(px(2.))
-                .child(svg().data(&bytes).size_4().text_color(rgb(0xf1f1f1)))
+                .child(icon.size_4())
                 .when(!shortcut.is_empty(), |d| {
                     d.child(div().text_size(px(11.)).child(shortcut))
                 }),

@@ -3,9 +3,11 @@ mod canvas_workspace;
 mod color_wheel;
 mod compact_workspace;
 mod controls;
+mod dialog;
 mod dock;
 mod panels;
 mod preferences;
+mod theme;
 mod touch_regions;
 pub use canvas_dialog::{CanvasDialog, CanvasDialogAction};
 use controls::{action_control, control};
@@ -351,7 +353,7 @@ impl EditorView {
             .flex_shrink_0()
             .whitespace_nowrap()
             .gap_1()
-            .bg(rgb(0x505050))
+            .bg(rgb(theme::TOOLBAR))
             .on_drop(cx.listener(|view, drag: &dock::PanelDrag, _, cx| {
                 if drag.0.is_toolbar() {
                     view.send(
@@ -521,7 +523,7 @@ impl EditorView {
             .items_center()
             .min_w_0()
             .flex_shrink_0()
-            .bg(rgb(0x505050))
+            .bg(rgb(theme::TOOLBAR))
             .child(
                 div()
                     .id("actions-scroll")
@@ -570,6 +572,9 @@ impl EditorView {
             return;
         }
         if self.page.is_some() {
+            if self.native_resize_dialog_open() && key != "escape" {
+                return;
+            }
             match key {
                 "enter" if !e.is_held => self.commit_page(false, window, cx),
                 "escape" => self.close_page(window, cx),
@@ -735,8 +740,8 @@ impl Render for EditorView {
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(0x232323))
-            .text_color(rgb(0xf1f1f1))
+            .bg(rgb(theme::WORKSPACE))
+            .text_color(rgb(theme::FOREGROUND))
             .text_size(px(12.));
         if self.compact_workspace {
             let safe_area = window.insets().safe_area;
@@ -775,7 +780,7 @@ impl Render for EditorView {
             self.host
                 .present_canvas_dialog(self.browser_canvas_dialog());
         }
-        if let Some(dialog) = self.page_dialog(cx) {
+        if let Some(dialog) = self.page_dialog(window, cx) {
             root = root.child(dialog);
         }
         if let Some(picker) = &self.settings {
@@ -794,7 +799,7 @@ impl Render for EditorView {
                     .right_2()
                     .bottom_2()
                     .p_2()
-                    .bg(rgb(0x502d2d))
+                    .bg(rgb(theme::NOTICE_SURFACE))
                     .child(message)
                     .child(control("닫기", true).on_click(cx.listener(|v, _, _, cx| {
                         v.notice = None;

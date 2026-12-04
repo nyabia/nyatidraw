@@ -1,24 +1,4 @@
 use super::*;
-use gpui_kit::assets::IconName;
-
-gpui_kit::assets::icon_assets!(
-    ToolIcons,
-    [
-        Pencil,
-        PenTool,
-        Paintbrush,
-        Eraser,
-        Pipette,
-        PaintBucket,
-        Blend,
-        SquareDashed,
-        Lasso,
-        Wand,
-        Scaling,
-        Move,
-        Hand
-    ]
-);
 
 const TOOLS: [(DrawingTool, &str); 13] = [
     (DrawingTool::MoveArtwork, "그림 이동"),
@@ -39,6 +19,10 @@ const TOOLS: [(DrawingTool, &str); 13] = [
 pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {
     let compact = ui.view.compact_workspace;
     let first = if compact { 6 } else { 0 };
+    let enabled = !p.edit.busy
+        && !p.animation.playing
+        && p.edit.transform.as_ref().is_none_or(|draft| draft.can_commit)
+        && p.edit.color_adjustment.is_none();
     column()
         .items_center()
         .when(compact, |d| d.flex_row().flex_wrap())
@@ -85,7 +69,6 @@ pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {
                         DrawingTool::Move => (IconName::Hand, "화면 이동 (G) · 보기 이동"),
                     };
                     let command = EditorCommand::Tool(ToolCommand::Select(tool));
-                    let revision = p.revision;
                     let key = match tool {
                         DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush => "B",
                         DrawingTool::Eraser => "E",
@@ -93,10 +76,8 @@ pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {
                         DrawingTool::Eyedropper => "C",
                         _ => "G",
                     };
-                    let button = Button::new(label)
-                        .compact()
-                        .small()
-                        .ghost()
+                    let button = ui
+                        .command_button(label, command, enabled)
                         .selected(p.drawing_tool == tool)
                         .toggled(p.drawing_tool == tool)
                         .tooltip(help)
@@ -104,26 +85,12 @@ pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {
                         .h(px(if compact { 44. } else { 36. }))
                         .px_0()
                         .py_0()
-                        .accessibility_label(label)
-                        .disabled(
-                            p.edit.busy
-                                || p.animation.playing
-                                || p.edit
-                                    .transform
-                                    .as_ref()
-                                    .is_some_and(|draft| !draft.can_commit)
-                                || p.edit.color_adjustment.is_some()
-                                || !ui.view.host.supports_command(&command),
-                        )
-                        .on_click(ui.cx.listener(move |view, _, window, cx| {
-                            window.focus(&view.focus, cx);
-                            view.send_at(revision, command.clone(), cx);
-                        }));
+                        .accessibility_label(label);
                     if compact {
                         return button.label(label);
                     }
-                    match ToolIcons.load(icon.path().as_ref()) {
-                        Ok(Some(bytes)) => button.child(
+                    match editor_icon(icon) {
+                        Some(icon) => button.child(
                             div()
                                 .relative()
                                 .flex()
@@ -131,14 +98,14 @@ pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {
                                 .items_center()
                                 .w(px(32.))
                                 .h(px(30.))
-                                .child(svg().data(&bytes).size(px(21.)).text_color(rgb(0xf1f1f1)))
+                                .child(icon.size(px(21.)))
                                 .child(
                                     div()
                                         .absolute()
                                         .bottom_0()
                                         .right_0()
                                         .bg(rgb(0x454545))
-                                        .text_color(rgb(0xf1f1f1))
+                                        .text_color(rgb(theme::FOREGROUND))
                                         .text_size(px(10.))
                                         .line_height(px(12.))
                                         .px(px(2.))
@@ -158,7 +125,6 @@ pub(super) fn sizes(ui: &PanelUi, p: &UiProjection) -> Div {
         let diameter = (2. + value.sqrt() * 1.7).clamp(3., 20.);
         let text = value.to_string();
         let command = EditorCommand::Tool(ToolCommand::SetSizeTenths(size));
-        let revision = p.revision;
         let dot = div()
             .size(px(diameter))
             .flex_shrink_0()
@@ -181,14 +147,11 @@ pub(super) fn sizes(ui: &PanelUi, p: &UiProjection) -> Div {
             )
             .child(
                 div()
-                    .text_color(rgb(0xf1f1f1))
+                    .text_color(rgb(theme::FOREGROUND))
                     .text_size(px(11.))
                     .child(text.clone()),
             );
-        Button::new(format!("size-{recent}-{size}"))
-            .small()
-            .compact()
-            .ghost()
+        ui.command_button(format!("size-{recent}-{size}"), command, true)
             .selected(size == p.brush_size_tenths)
             .flex_1()
             .min_w_0()
@@ -208,11 +171,6 @@ pub(super) fn sizes(ui: &PanelUi, p: &UiProjection) -> Div {
             })
             .accessibility_label(format!("{text} px"))
             .tooltip(format!("브러시 크기 {text} px"))
-            .disabled(!ui.view.host.supports_command(&command))
-            .on_click(ui.cx.listener(move |view, _, window, cx| {
-                window.focus(&view.focus, cx);
-                view.send_at(revision, command.clone(), cx);
-            }))
             .child(body)
     };
     let mut recent = row().flex_nowrap().gap(px(2.)).child(ui.heading("최근"));
@@ -291,7 +249,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 .py_1()
                 .px_2()
                 .bg(rgb(0x696969))
-                .text_color(rgb(0xf1f1f1))
+                .text_color(rgb(theme::FOREGROUND))
                 .child(name),
         );
     }
@@ -320,11 +278,8 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
             row()
                 .id(("brush-preset", usize::from(index)))
                 .child(
-                    Button::new(name.as_str().to_owned())
+                    compact_ghost_button(name.as_str().to_owned())
                         .label(name.as_str().to_owned())
-                        .small()
-                        .compact()
-                        .ghost()
                         .selected(active_name == Some(name))
                         .disabled(busy(p) || !ui.view.host.supports_command(&command))
                         .on_click(ui.cx.listener(move |v, _, window, cx| {
@@ -337,10 +292,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 )
                 .when(managing_list, |d| {
                     d.child(
-                        Button::new("manage-preset")
-                            .compact()
-                            .small()
-                            .ghost()
+                        compact_ghost_button("manage-preset")
                             .selected(managing)
                             .disabled(!p.brush_presets_writable || busy(p))
                             .label("관리")
@@ -403,9 +355,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                             }
                         )))
                         .child(
-                            Button::new("confirm-preset")
-                                .small()
-                                .compact()
+                            compact_button("confirm-preset")
                                 .label("확인")
                                 .disabled(
                                     !enabled
@@ -441,9 +391,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                                 })),
                         )
                         .child(
-                            Button::new("cancel-preset")
-                                .small()
-                                .compact()
+                            compact_button("cancel-preset")
                                 .label("취소")
                                 .on_click(ui.cx.listener(|v, _, _, cx| {
                                     v.panels.confirm_preset = None;
@@ -455,10 +403,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 panel = panel.child(row().children(
                     [("현재 설정으로 덮어쓰기", false), ("프리셋 삭제", true)].map(
                         |(label, deleting)| {
-                            Button::new(label)
-                                .small()
-                                .compact()
-                                .ghost()
+                            compact_ghost_button(label)
                                 .label(label)
                                 .disabled(!enabled)
                                 .on_click(ui.cx.listener(move |v, _, _, cx| {
@@ -481,10 +426,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 BrushPresetName::new("preset").unwrap(),
             )));
     panel = panel.child(
-        Button::new("toggle-preset-management")
-            .compact()
-            .small()
-            .ghost()
+        compact_ghost_button("toggle-preset-management")
             .label("프리셋 관리")
             .selected(managing_list)
             .on_click(ui.cx.listener(|v, _, _, cx| {
@@ -664,10 +606,7 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
         ));
     let open = ui.view.panels.brush_options_open;
     panel = panel.child(
-        Button::new("brush-extra-options")
-            .small()
-            .compact()
-            .ghost()
+        compact_ghost_button("brush-extra-options")
             .accessibility_label("추가 옵션")
             .child(
                 row()
@@ -1129,10 +1068,7 @@ fn correction(ui: &mut PanelUi, p: &UiProjection, a: &ColorAdjustmentProjection)
     panel = panel.child(
         row()
             .child(
-                Button::new("reset-color-adjustment")
-                    .small()
-                    .compact()
-                    .ghost()
+                compact_ghost_button("reset-color-adjustment")
                     .label("초기화")
                     .disabled(!p.edit.can_cancel)
                     .on_click(ui.cx.listener(move |v, _, window, cx| {

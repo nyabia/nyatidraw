@@ -25,7 +25,7 @@ impl Render for PanelDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .px_2()
-            .bg(rgb(0x325568))
+            .bg(rgb(crate::theme::ACTIVE_PANEL))
             .text_color(white())
             .child(title(self.0))
     }
@@ -41,7 +41,7 @@ pub(crate) fn handle(
         .id(("panel-handle", kind as usize))
         .px_1()
         .cursor_move()
-        .bg(rgb(0x494949))
+        .bg(rgb(crate::theme::PANEL_HEADER))
         .on_drag(PanelDrag(kind), move |drag, _, _, cx| {
             let _ = view.update(cx, |v, cx| {
                 v.host.document_canvas_dock_drag(true);
@@ -56,11 +56,13 @@ pub(crate) fn handle(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .children((0..4).map(|_| div().w(px(3.)).h(px(2.)).bg(rgb(0xb4b4b4))))
+                .children((0..4).map(|_| {
+                    div().w(px(3.)).h(px(2.)).bg(rgb(crate::theme::DRAG_GRIP))
+                }))
         })
 }
 
-fn title(panel: PanelKind) -> &'static str {
+pub(super) fn title(panel: PanelKind) -> &'static str {
     match panel {
         PanelKind::Canvas => "캔버스",
         PanelKind::Tools => "도구",
@@ -149,7 +151,9 @@ impl EditorView {
             let opened = self.compact_panels == group;
             controls = controls.child(
                 action_control(label, true)
-                    .when(opened, |button| button.bg(rgb(0x325568)))
+                    .when(opened, |button| {
+                        button.bg(rgb(crate::theme::ACTIVE_PANEL))
+                    })
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.compact_panels = if opened {
                             CompactPanels::Collapsed
@@ -214,7 +218,7 @@ impl EditorView {
                     .focusable()
                     .tab_index(0)
                     .flex_shrink_0()
-                    .bg(rgb(0x242424))
+                    .bg(rgb(crate::theme::PANEL_DIVIDER))
                     .cursor(if horizontal {
                         CursorStyle::ResizeLeftRight
                     } else {
@@ -222,8 +226,8 @@ impl EditorView {
                     })
                     .when(horizontal, |d| d.w(px(DIVIDER_WIDTH)).h_full())
                     .when(!horizontal, |d| d.h(px(DIVIDER_WIDTH)).w_full())
-                    .hover(|s| s.bg(rgb(0x6dc4ec)))
-                    .focus_visible(|s| s.bg(rgb(0x6dc4ec)))
+                    .hover(|s| s.bg(rgb(crate::theme::DOCK_TARGET)))
+                    .focus_visible(|s| s.bg(rgb(crate::theme::DOCK_TARGET)))
                     .on_key_down(cx.listener(move |view, e: &KeyDownEvent, _, cx| {
                         let change = match (horizontal, e.keystroke.key.as_str()) {
                             (true, "left") | (false, "up") => -1.,
@@ -304,13 +308,14 @@ impl EditorView {
                 else {
                     return div().into_any_element();
                 };
-                let mut tabs = div().flex().flex_wrap().bg(rgb(0x424242));
+                let mut tabs = div().flex().flex_wrap().bg(rgb(crate::theme::TAB_STRIP));
                 for p in panels.iter().copied().filter(|p| self.visible(*p)) {
                     tabs = tabs.child(self.protect_panel_touch(
                         p,
                         handle(p, title(p), cx)
                             .when(p == selected, |d| {
-                                d.border_b_2().border_color(rgb(0x73b7d5))
+                                d.border_b_2()
+                                    .border_color(rgb(crate::theme::ACTIVE_TAB_LINE))
                             })
                             .when(p != selected, |tab| {
                                 tab.on_click(cx.listener(move |view, _, _, cx| {
@@ -347,7 +352,7 @@ impl EditorView {
         let top = header.or_else(|| {
             (kind != PanelKind::Canvas).then(|| {
                 div()
-                    .bg(rgb(0x494949))
+                    .bg(rgb(crate::theme::PANEL_HEADER))
                     .child(self.protect_panel_touch(kind, handle(kind, title(kind), cx)))
             })
         });
@@ -364,10 +369,10 @@ impl EditorView {
             .flex_col()
             .size_full()
             .border_1()
-            .border_color(rgb(0x242424))
+            .border_color(rgb(crate::theme::PANEL_DIVIDER))
             // The separate canvas surface cannot display GPUI above itself.
             .when(kind == PanelKind::Canvas, |d| d.p(px(3.)))
-            .bg(rgb(0x555555))
+            .bg(rgb(crate::theme::PANEL))
             .overflow_hidden()
             .on_drag_move(
                 cx.listener(move |view, e: &DragMoveEvent<PanelDrag>, _, cx| {
@@ -464,7 +469,7 @@ fn resize_ratio(offset: f32, room: f32) -> u16 {
 }
 
 fn drop_marker(position: DockPosition, canvas: bool) -> Div {
-    let marker = div().absolute().bg(rgb(0x6dc4ec));
+    let marker = div().absolute().bg(rgb(crate::theme::DOCK_TARGET));
     match position {
         DockPosition::Left => marker.left_0().top_0().bottom_0().w(px(3.)),
         DockPosition::Right => marker.right_0().top_0().bottom_0().w(px(3.)),
@@ -474,7 +479,7 @@ fn drop_marker(position: DockPosition, canvas: bool) -> Div {
             .absolute()
             .inset_0()
             .border(px(3.))
-            .border_color(rgb(0x6dc4ec)),
+            .border_color(rgb(crate::theme::DOCK_TARGET)),
         DockPosition::Tab => marker.top(px(18.)).left_0().right_0().h(px(3.)),
     }
 }

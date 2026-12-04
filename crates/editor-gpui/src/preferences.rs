@@ -1,4 +1,6 @@
 use super::*;
+use crate::dialog::control;
+use crate::theme::PREFERENCE_SELECTED;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use nyatidraw_input::{CanvasInputMode, PressurePreset};
@@ -35,6 +37,12 @@ impl BackgroundPicker {
     }
 }
 
+fn preference_choice(label: &'static str, selected: bool) -> Button {
+    control(label, true)
+        .toggled(selected)
+        .when(selected, |button| button.bg(rgb(PREFERENCE_SELECTED)))
+}
+
 impl EditorView {
     pub(super) fn preferences(&self, picker: &BackgroundPicker, cx: &Context<Self>) -> AnyElement {
         let mut modes = div().flex().gap_2().items_center().child("그리기 입력");
@@ -44,8 +52,7 @@ impl EditorView {
             ("손가락", CanvasInputMode::Finger),
         ] {
             modes = modes.child(
-                control(label, true)
-                    .when(self.host.input_mode() == mode, |d| d.bg(rgb(0x576a74)))
+                preference_choice(label, self.host.input_mode() == mode)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.notice = v.host.set_input_mode(mode).err();
                         cx.notify();
@@ -59,10 +66,7 @@ impl EditorView {
             ("더 부드럽게", PressurePreset::Softer),
         ] {
             pressure = pressure.child(
-                control(label, true)
-                    .when(self.host.pressure_preset() == preset, |d| {
-                        d.bg(rgb(0x576a74))
-                    })
+                preference_choice(label, self.host.pressure_preset() == preset)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.notice = v.host.set_pressure_preset(preset).err();
                         cx.notify();
@@ -83,8 +87,7 @@ impl EditorView {
                 appearance.checkerboard
             };
             background = background.child(
-                control(label, true)
-                    .when(selected, |d| d.bg(rgb(0x576a74)))
+                preference_choice(label, selected)
                     .on_click(cx.listener(move |v, _, window, cx| {
                         let mut next = v.host.appearance();
                         next.checkerboard = color.is_none();
@@ -105,22 +108,9 @@ impl EditorView {
                     })),
             );
         }
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .justify_center()
-            .items_center()
-            .bg(rgba(0x000000a8))
+        dialog::overlay()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .rounded_md()
-                    .bg(rgb(0x393939))
+                dialog::surface("preferences-dialog", "설정").gap_3().p_4()
                     .child("설정")
                     .child(modes)
                     .child(pressure)
