@@ -1,12 +1,14 @@
 use super::*;
 use crate::dialog::control;
 use crate::theme::PREFERENCE_SELECTED;
+use gpui_kit::component::FocusTrapElement;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use nyatidraw_input::{CanvasInputMode, PressurePreset};
 
 pub(super) struct BackgroundPicker {
     picker: Entity<ColorPickerState>,
+    focus: FocusHandle,
     _choice: Subscription,
 }
 
@@ -30,8 +32,11 @@ impl BackgroundPicker {
                 cx.notify();
             }
         });
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         Self {
             picker,
+            focus,
             _choice: choice,
         }
     }
@@ -52,11 +57,12 @@ impl EditorView {
             ("손가락", CanvasInputMode::Finger),
         ] {
             modes = modes.child(
-                preference_choice(label, self.host.input_mode() == mode)
-                    .on_click(cx.listener(move |v, _, _, cx| {
+                preference_choice(label, self.host.input_mode() == mode).on_click(cx.listener(
+                    move |v, _, _, cx| {
                         v.notice = v.host.set_input_mode(mode).err();
                         cx.notify();
-                    })),
+                    },
+                )),
             );
         }
         let mut pressure = div().flex().gap_2().items_center().child("필압 반응");
@@ -66,11 +72,12 @@ impl EditorView {
             ("더 부드럽게", PressurePreset::Softer),
         ] {
             pressure = pressure.child(
-                preference_choice(label, self.host.pressure_preset() == preset)
-                    .on_click(cx.listener(move |v, _, _, cx| {
+                preference_choice(label, self.host.pressure_preset() == preset).on_click(
+                    cx.listener(move |v, _, _, cx| {
                         v.notice = v.host.set_pressure_preset(preset).err();
                         cx.notify();
-                    })),
+                    }),
+                ),
             );
         }
         let appearance = self.host.appearance();
@@ -86,31 +93,32 @@ impl EditorView {
             } else {
                 appearance.checkerboard
             };
-            background = background.child(
-                preference_choice(label, selected)
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        let mut next = v.host.appearance();
-                        next.checkerboard = color.is_none();
-                        if let Some([r, g, b]) = color {
-                            next.solid_rgb = [r, g, b];
-                            if let Some(picker) = &v.settings {
-                                picker.picker.update(cx, |state, cx| {
-                                    state.set_value(
-                                        rgba(u32::from_be_bytes([r, g, b, 255])),
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            }
+            background = background.child(preference_choice(label, selected).on_click(
+                cx.listener(move |v, _, window, cx| {
+                    let mut next = v.host.appearance();
+                    next.checkerboard = color.is_none();
+                    if let Some([r, g, b]) = color {
+                        next.solid_rgb = [r, g, b];
+                        if let Some(picker) = &v.settings {
+                            picker.picker.update(cx, |state, cx| {
+                                state.set_value(
+                                    rgba(u32::from_be_bytes([r, g, b, 255])),
+                                    window,
+                                    cx,
+                                )
+                            });
                         }
-                        v.host.set_appearance(next);
-                        cx.notify();
-                    })),
-            );
+                    }
+                    v.host.set_appearance(next);
+                    cx.notify();
+                }),
+            ));
         }
         dialog::overlay()
             .child(
-                dialog::surface("preferences-dialog", "설정").gap_3().p_4()
+                dialog::surface("preferences-dialog", "설정")
+                    .gap_3()
+                    .p_4()
                     .child("설정")
                     .child(modes)
                     .child(pressure)
@@ -122,7 +130,8 @@ impl EditorView {
                         v.settings = None;
                         w.focus(&v.focus, cx);
                         cx.notify();
-                    }))),
+                    })))
+                    .focus_trap("preferences-focus", &picker.focus),
             )
             .into_any_element()
     }

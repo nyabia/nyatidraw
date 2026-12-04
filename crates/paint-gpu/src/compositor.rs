@@ -979,7 +979,8 @@ impl GpuCompositeScene {
         self.gesture_preview.set(points, closed)
     }
 
-    /// Synchronous acceptance-only readback; never call from input or present.
+    /// Synchronous readback for explicit viewport captures or acceptance checks.
+    /// Never call from input handling or the regular presentation loop.
     ///
     /// # Errors
     /// Returns GPU copy/mapping errors from the display texture readback.

@@ -126,7 +126,14 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
         panel = panel.child(div().text_color(ui.cx.theme().danger).child(error.clone()));
     }
     let Some(frame) = &state.frame else {
-        return panel;
+        return panel.child(
+            div()
+                .flex_1()
+                .min_h(px(40.))
+                .px_2()
+                .text_color(ui.cx.theme().muted_foreground)
+                .child("PNG를 열어 나란히 보거나 색을 채취하세요. 작품에는 추가되지 않습니다."),
+        );
     };
     let image = img(frame.image.clone())
         .object_fit(ObjectFit::Contain)
@@ -232,8 +239,8 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
             })),
     );
     for (label, factor) in [("맞춤", 0.), ("축소", 0.8), ("확대", 1.25)] {
-        controls = controls.child(compact_button(label).label(label).on_click(
-            ui.cx.listener(move |v, _, _, cx| {
+        controls = controls.child(compact_button(label).label(label).on_click(ui.cx.listener(
+            move |v, _, _, cx| {
                 let r = &mut v.panels.reference;
                 if factor == 0. {
                     r.fit();
@@ -242,8 +249,8 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     r.contact = None;
                 }
                 cx.notify();
-            }),
-        ));
+            },
+        )));
     }
     controls = controls.child(format!("{:.0}%", state.zoom * 100.)).child(
         compact_button("remove-reference")

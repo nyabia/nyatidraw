@@ -30,6 +30,7 @@ extern "C" {
     fn position_canvas(x: f32, y: f32, width: f32, height: f32);
     fn show_canvas(visible: bool);
     fn canvas_dock_drag(active: bool);
+    fn clip_for_menu(x: f32, y: f32, width: f32, height: f32);
     fn publish_protected_touch_bounds(width: f32, height: f32, edges: &[f32]);
     fn panel_visible(key: &str) -> bool;
     fn add_canvas_preset(index: usize, name: &str, label: &str, more: bool);
@@ -203,6 +204,17 @@ impl EditorHost for WebHost {
     }
     fn document_canvas_dock_drag(&self, active: bool) {
         canvas_dock_drag(active);
+    }
+    fn menus_over_live_canvas(&self) -> bool {
+        true
+    }
+    fn paint_menu_bounds(&self, bounds: Bounds<Pixels>) {
+        clip_for_menu(
+            bounds.origin.x.into(),
+            bounds.origin.y.into(),
+            bounds.size.width.into(),
+            bounds.size.height.into(),
+        );
     }
     fn protected_touch_bounds(&self, window: &Window, bounds: &[Bounds<Pixels>]) {
         let size = window.viewport_size();

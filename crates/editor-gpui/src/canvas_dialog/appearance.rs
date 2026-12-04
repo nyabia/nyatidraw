@@ -27,7 +27,11 @@ impl ResizeAppearance {
     }
 
     fn solid_color(&self, cx: &App) -> Rgba {
-        self.picker.read(cx).value().expect("initialized background picker").to_rgb()
+        self.picker
+            .read(cx)
+            .value()
+            .expect("initialized background picker")
+            .to_rgb()
     }
 
     pub(super) fn publish(self, host: &dyn EditorHost, cx: &App) {
@@ -52,57 +56,122 @@ impl EditorView {
                 .min_w_0()
                 .p_0()
                 .child(
-                    div().size_full().flex().justify_center().items_center().gap(px(6.))
+                    div()
+                        .size_full()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .gap(px(6.))
                         .text_size(px(12.))
                         .when(checkerboard, |d| d.child(checker_sample(cx)))
                         .child(label),
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    let Some(page) = view.page.as_mut() else { return; };
-                    if page.busy(&view.host.snapshot()) { return; }
+                    let Some(page) = view.page.as_mut() else {
+                        return;
+                    };
+                    if page.busy(&view.host.snapshot()) {
+                        return;
+                    }
                     if let Some(draft) = &mut page.appearance {
                         draft.checkerboard = checkerboard;
                         if checkerboard && draft.picker.read(cx).is_open() {
-                            draft.picker.update(cx, |picker, cx| picker.set_open(false, cx));
+                            draft
+                                .picker
+                                .update(cx, |picker, cx| picker.set_open(false, cx));
                         }
                         cx.notify();
                     }
                 }))
         };
-        let swatch = div().w(px(38.)).h(px(32.)).flex_shrink_0().flex()
-            .items_center().justify_center()
-            .border_1().border_color(rgb(crate::theme::DIALOG_BUTTON_BORDER));
+        let swatch = div()
+            .w(px(38.))
+            .h(px(32.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(rgb(crate::theme::DIALOG_BUTTON_BORDER));
         let swatch = if busy || appearance.checkerboard {
             swatch.opacity(0.38).child(
-                div().w(px(30.)).h(px(22.)).border_1().border_color(cx.theme().border)
+                div()
+                    .w(px(30.))
+                    .h(px(22.))
+                    .border_1()
+                    .border_color(cx.theme().border)
                     .bg(appearance.solid_color(cx)),
             )
         } else {
-            swatch.child(ColorPicker::new(&appearance.picker).with_size(px(26.))
-                .accessibility_label("바깥 배경색").anchor(Anchor::TopRight))
+            swatch.child(
+                ColorPicker::new(&appearance.picker)
+                    .with_size(px(26.))
+                    .accessibility_label("바깥 배경색")
+                    .anchor(Anchor::TopRight),
+            )
         };
-        Some(div().w_full().flex_shrink_0().flex().flex_col().mt(px(2.)).mb(px(12.))
-            .child(div().flex().items_center().gap(px(8.)).text_size(px(12.))
-                .child("바깥 배경").child(div().flex_1().h(px(1.)).bg(cx.theme().border)))
-            .child(div().flex().items_center().gap(px(6.)).mt(px(8.))
-                .child(choice(true, "체크무늬")).child(choice(false, "단색")).child(swatch))
-            .child(div().mt(px(5.)).text_size(px(11.)).text_color(cx.theme().muted_foreground)
-                .child("화면에만 적용 · 그림과 출력은 그대로"))
-            .into_any_element())
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .mt(px(2.))
+                .mb(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(12.))
+                        .child("바깥 배경")
+                        .child(div().flex_1().h(px(1.)).bg(cx.theme().border)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .mt(px(8.))
+                        .child(choice(true, "체크무늬"))
+                        .child(choice(false, "단색"))
+                        .child(swatch),
+                )
+                .child(
+                    div()
+                        .mt(px(5.))
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("화면에만 적용 · 그림과 출력은 그대로"),
+                )
+                .into_any_element(),
+        )
     }
 }
 
 fn checker_sample(cx: &App) -> Div {
-    div().w(px(24.)).h(px(20.)).flex_shrink_0().border_1().border_color(cx.theme().border)
-        .bg(rgb(0xacacac)).child(canvas(|_, _, _| (), |bounds, (), window, _| {
-            for row in 0..3 {
-                for col in ((1 - row % 2)..4).step_by(2) {
-                    let tile = Bounds::new(
-                        bounds.origin + point(px(6. * col as f32), px(6. * row as f32)),
-                        size(px(6.), px(6.)),
-                    );
-                    window.paint_quad(fill(tile.intersect(&bounds), rgb(0xbcbcbc)));
-                }
-            }
-        }).size_full())
+    div()
+        .w(px(24.))
+        .h(px(20.))
+        .flex_shrink_0()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(rgb(0xacacac))
+        .child(
+            canvas(
+                |_, _, _| (),
+                |bounds, (), window, _| {
+                    for row in 0..3 {
+                        for col in ((1 - row % 2)..4).step_by(2) {
+                            let tile = Bounds::new(
+                                bounds.origin + point(px(6. * col as f32), px(6. * row as f32)),
+                                size(px(6.), px(6.)),
+                            );
+                            window.paint_quad(fill(tile.intersect(&bounds), rgb(0xbcbcbc)));
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
 }

@@ -17,6 +17,8 @@ Windows 실행 파일과 웹 진입점이 같은 `nyatidraw_editor_gpui::EditorV
 
 펜 샘플은 양쪽에서 UI 명령 큐를 거치지 않는다. 브러시, 작품, 히스토리, 프로젝트 포맷은 기존 엔진을 사용한다. 웹의 GPUI와 드로잉 렌더러가 같은 wgpu 버전을 사용해야 wasm-bindgen이 WebGPU 타입을 한 번만 내보낼 수 있다. 네이티브 렌더러의 버전은 Windows 경로에 고정한다.
 
+Windows 작업 메뉴와 대화상자가 열린 동안에는 네이티브 캔버스의 입력을 막고, 같은 뷰포트의 렌더 결과를 GPUI 뒤에 표시한다. 이때만 기존 GPU 읽기 경로와 GPUI가 이미 사용하는 `image` 0.25.6의 `Frame`을 사용한다. 평소의 포인터 이벤트나 매 프레임 렌더링에는 읽기·PNG 인코딩을 추가하지 않는다. 웹 작업 메뉴는 별도 그리기 표면에서 메뉴와 겹친 사각형만 잘라 내고 캔버스 입력을 막는다.
+
 ## 빌드
 
 Windows 기본 진입점은 `cargo run --locked -p nyatidraw-desktop`이다. `tools/build-dev.ps1`로 release 실행 파일을 만들 수 있다. 개발 설치 및 Velopack 패키징은 이 실행 파일을 사용한다.

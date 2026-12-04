@@ -23,11 +23,13 @@ const download = hostAction.querySelector("a");
 let downloadExpiry;
 let previousBounds = "";
 let previousModal = "";
+let viewportBox = [0, 0, 0, 0];
 
 export function position_canvas(x, y, width, height) {
   const css = `left:${x}px;top:${y}px;width:${Math.max(0, width)}px;height:${Math.max(0, height)}px`;
   if (previousBounds !== css) {
     slot.style.cssText = css;
+    viewportBox = [x, y, width, height];
     previousBounds = css;
   }
 }
@@ -62,6 +64,16 @@ export function canvas_dock_drag(active) {
     slot.querySelector("canvas")?.dispatchEvent(new Event("nyati-hide-canvas"));
   }
   slot.toggleAttribute("data-dock-drag", active);
+  if (!active && slot.style.clipPath) slot.style.clipPath = "";
+}
+
+export function clip_for_menu(x, y, width, height) {
+  const [sx, sy, w, h] = viewportBox;
+  const l = Math.max(0, x - sx), t = Math.max(0, y - sy);
+  const r = Math.min(w, x + width - sx), b = Math.min(h, y + height - sy);
+  const clip = r <= l || b <= t ? "" :
+    `polygon(evenodd, 0 0,100% 0,100% 100%,0 100%,0 0,${l}px ${t}px,${l}px ${b}px,${r}px ${b}px,${r}px ${t}px,${l}px ${t}px)`;
+  if (slot.style.clipPath !== clip) slot.style.clipPath = clip;
 }
 
 export function panel_visible(key) {

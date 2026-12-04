@@ -21,7 +21,10 @@ pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {
     let first = if compact { 6 } else { 0 };
     let enabled = !p.edit.busy
         && !p.animation.playing
-        && p.edit.transform.as_ref().is_none_or(|draft| draft.can_commit)
+        && p.edit
+            .transform
+            .as_ref()
+            .is_none_or(|draft| draft.can_commit)
         && p.edit.color_adjustment.is_none();
     column()
         .items_center()
@@ -335,6 +338,14 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     Ok(())
                 },
             ));
+            panel = panel.child(
+                compact_button("rename-preset")
+                    .label("이름 변경")
+                    .disabled(!enabled)
+                    .on_click(ui.cx.listener(|v, _, _, cx| {
+                        commit_field(v, "프리셋 이름 변경 · Enter", cx);
+                    })),
+            );
             if let Some((target, deleting)) =
                 ui.view.panels.confirm_preset.filter(|(t, _)| *t == name)
             {
@@ -390,14 +401,12 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                                     cx.notify();
                                 })),
                         )
-                        .child(
-                            compact_button("cancel-preset")
-                                .label("취소")
-                                .on_click(ui.cx.listener(|v, _, _, cx| {
-                                    v.panels.confirm_preset = None;
-                                    cx.notify();
-                                })),
-                        ),
+                        .child(compact_button("cancel-preset").label("취소").on_click(
+                            ui.cx.listener(|v, _, _, cx| {
+                                v.panels.confirm_preset = None;
+                                cx.notify();
+                            }),
+                        )),
                 );
             } else {
                 panel = panel.child(row().children(
@@ -431,24 +440,42 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
             .selected(managing_list)
             .on_click(ui.cx.listener(|v, _, _, cx| {
                 v.panels.preset_management = !v.panels.preset_management;
+                v.panels.confirm_preset = None;
+                v.panels.managed_preset = None;
                 cx.notify();
             })),
     );
     if !managing_list {
         return panel;
     }
-    panel.child(ui.field(
+    let tool = p.drawing_tool;
+    let epoch = ui.view.host.project_epoch();
+    panel = panel.child(ui.field(
         "새 프리셋 이름 · Enter로 저장",
-        String::new(),
+        format!("{epoch}:{tool:?}"),
         String::new(),
         enabled,
-        |v, text, cx| {
+        move |v, text, cx| {
+            if v.host.project_epoch() != epoch || v.host.snapshot().drawing_tool != tool {
+                return Err("도구가 변경되었습니다.");
+            }
             let name =
                 BrushPresetName::new(text).ok_or("프리셋 이름을 확인하세요 (최대 96바이트).")?;
             v.send(EditorCommand::Tool(ToolCommand::SaveBrushPreset(name)), cx);
             Ok(())
         },
-    ))
+    ));
+    if !p.brush_presets_writable {
+        panel = panel.child("읽기 전용 프리셋은 원본을 보존합니다.");
+    }
+    panel.child(
+        compact_button("save-preset")
+            .label("새로 저장")
+            .disabled(!enabled)
+            .on_click(ui.cx.listener(|v, _, _, cx| {
+                commit_field(v, "새 프리셋 이름 · Enter로 저장", cx);
+            })),
+    )
 }
 
 pub(super) fn properties(ui: &mut PanelUi, p: &UiProjection) -> Div {
@@ -460,25 +487,58 @@ pub(super) fn properties(ui: &mut PanelUi, p: &UiProjection) -> Div {
     }
     let mut panel = match p.drawing_tool {
         DrawingTool::Move => column().child("끌어서 화면 이동"),
-        DrawingTool::MoveSelection => column().child(ui.button(
-            "자유 변형 시작",
-            EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Begin)),
-            false,
-            !busy(p),
-        )),
-        DrawingTool::MoveArtwork => column().child(row().children(
-            [("가로 중앙", true, false), ("세로 중앙", false, true)].map(|(name, h, v)| {
-                ui.button(
-                    name,
-                    EditorCommand::Edit(EditCommand::CenterArtwork {
-                        horizontal: h,
-                        vertical: v,
-                    }),
+        DrawingTool::MoveSelection | DrawingTool::MoveArtwork => {
+            let mask = matches!(p.raster_target, Some(RasterEditTarget::Mask { .. }));
+            let target = p
+                .raster_target
+                .map(RasterEditTarget::layer)
+                .or(p.active_layer);
+            let layer = target.and_then(|id| {
+                p.layers
+                    .iter()
+                    .find(|l| l.id == LayerTreeNodeId::Raster(id))
+            });
+            let mut controls = column().child(if p.drawing_tool == DrawingTool::MoveArtwork {
+                "선택한 픽셀 또는 레이어 전체를 끌어 이동합니다. 손을 떼면 확정됩니다."
+            } else {
+                "선택 영역 또는 레이어 전체를 변형합니다."
+            });
+            if mask {
+                controls = controls.child("마스크에서는 이미지 이동과 변형을 사용할 수 없습니다.");
+                if let (Some(id), Some(layer)) = (target, layer) {
+                    controls = controls.child(
+                        layers::target_button(ui, p, layer, RasterEditTarget::Image(id))
+                            .label("이미지 편집으로 돌아가기"),
+                    );
+                }
+            }
+            if p.drawing_tool == DrawingTool::MoveSelection {
+                controls.child(ui.button(
+                    "자유 변형 시작",
+                    EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Begin)),
                     false,
-                    !busy(p),
-                )
-            }),
-        )),
+                    nyatidraw_editor_ui::can_begin_transform(p),
+                ))
+            } else {
+                let enabled =
+                    !busy(p) && !mask && layer.is_some_and(|l| !l.locked && !l.alpha_locked);
+                controls.child(row().children(
+                    [("가로 중앙", true, false), ("세로 중앙", false, true)].map(
+                        |(name, horizontal, vertical)| {
+                            ui.button(
+                                name,
+                                EditorCommand::Edit(EditCommand::CenterArtwork {
+                                    horizontal,
+                                    vertical,
+                                }),
+                                false,
+                                enabled,
+                            )
+                        },
+                    ),
+                ))
+            }
+        }
         DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush | DrawingTool::Eraser => {
             return brush_controls(ui, p);
         }
@@ -503,11 +563,11 @@ pub(super) fn properties(ui: &mut PanelUi, p: &UiProjection) -> Div {
         DrawingTool::Lasso | DrawingTool::RectangleSelection => column(),
     };
     if p.drawing_tool == DrawingTool::Wand {
-        panel = panel.child(ui.slider(
+        panel = panel.child(ui.integer_slider(
             "마법봉 허용 오차",
             p.edit_settings.tolerance.into(),
             0..=255,
-            p.edit_settings.tolerance.to_string(),
+            "",
             true,
             |n| EditorCommand::Tool(ToolCommand::SetEditTolerance(n as u8)),
         ));
@@ -627,6 +687,9 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
     if !open {
         return panel;
     }
+    panel = panel.child(
+        "필압에 따른 획 예시입니다. 큰 크기는 축소되며 손떨림 보정은 실제 획으로 확인하세요.",
+    );
     if p.drawing_tool != DrawingTool::Pencil {
         panel = panel.child(ui.number_slider(
             "경도",
@@ -761,27 +824,27 @@ fn fill_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
     } else {
         panel = panel
             .child(source_choices(ui, p, true))
-            .child(ui.slider(
+            .child(ui.integer_slider(
                 "채우기 허용 오차",
                 edit.fill_tolerance.into(),
                 0..=255,
-                edit.fill_tolerance.to_string(),
+                "",
                 true,
                 |n| EditorCommand::Tool(ToolCommand::SetFillTolerance(n as u8)),
             ))
-            .child(ui.slider(
+            .child(ui.integer_slider(
                 "틈 닫기",
                 edit.fill.gap_close_px.into(),
                 0..=8,
-                format!("{} px", edit.fill.gap_close_px),
+                "px",
                 true,
                 |n| EditorCommand::Tool(ToolCommand::SetFillGapClose(n as u8)),
             ))
-            .child(ui.slider(
+            .child(ui.integer_slider(
                 "선 밑으로 확장",
                 edit.fill.expand_px.into(),
                 0..=64,
-                format!("{} px", edit.fill.expand_px),
+                "px",
                 !alpha_lock,
                 |n| EditorCommand::Tool(ToolCommand::SetFillExpansion(n as u8)),
             ))
@@ -902,6 +965,8 @@ fn selection(ui: &mut PanelUi, p: &UiProjection) -> Div {
         ("붙여넣기", EditCommand::PasteSelection, false),
     ];
     let radius = ui.view.panels.selection_radius.unwrap_or(1);
+    let epoch = ui.view.host.project_epoch();
+    let tool = p.drawing_tool;
     column()
         .child(row().children(buttons.map(|(label, cmd, needs)| {
             ui.button(
@@ -911,36 +976,54 @@ fn selection(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 !busy(p) && (!needs || p.edit.has_selection),
             )
         })))
-        .child(ui.field(
-            "선택 경계 반경 (px) · Enter",
+        .child(ui.heading("선택 경계 반경 (px)"))
+        .child(ui.field_input(
+            "선택 경계 반경 (px)",
             String::new(),
             radius.to_string(),
             true,
+            true,
             |v, t, _| {
                 v.panels.selection_radius = Some(
-                    t.parse::<u8>()
-                        .ok()
-                        .filter(|n| (1..=64).contains(n))
-                        .ok_or("반경은 1~64 px입니다.")?,
+                    t.trim()
+                        .parse::<i32>()
+                        .map_err(|_| "반경은 숫자로 입력하세요.")?
+                        .clamp(1, 64) as u8,
                 );
                 Ok(())
             },
         ))
         .child(
             row().children(
-                [
-                    ("확장", EditCommand::GrowSelection { radius }),
-                    ("축소", EditCommand::ShrinkSelection { radius }),
-                    ("페더", EditCommand::FeatherSelection { radius }),
-                ]
-                .map(|(label, cmd)| {
-                    ui.button(
-                        label,
-                        EditorCommand::Edit(cmd),
-                        false,
-                        p.edit.has_selection && !busy(p),
-                    )
-                }),
+                ["확장", "축소", "페더"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, label)| {
+                        compact_ghost_button(label)
+                            .label(label)
+                            .disabled(!p.edit.has_selection || busy(p))
+                            .on_click(ui.cx.listener(move |v, _, _, cx| {
+                                if v.host.project_epoch() != epoch
+                                    || v.host.snapshot().drawing_tool != tool
+                                {
+                                    return;
+                                }
+                                if !commit_field(v, "선택 경계 반경 (px)", cx) {
+                                    return;
+                                }
+                                let p = v.host.snapshot();
+                                if busy(&p) || !p.edit.has_selection {
+                                    return;
+                                }
+                                let radius = v.panels.selection_radius.unwrap_or(1);
+                                let cmd = match i {
+                                    0 => EditCommand::GrowSelection { radius },
+                                    1 => EditCommand::ShrinkSelection { radius },
+                                    _ => EditCommand::FeatherSelection { radius },
+                                };
+                                v.send_at(p.revision, EditorCommand::Edit(cmd), cx);
+                            }))
+                    }),
             ),
         )
 }
@@ -948,6 +1031,8 @@ fn selection(ui: &mut PanelUi, p: &UiProjection) -> Div {
 fn transform_controls(ui: &mut PanelUi, p: &UiProjection, t: &TransformProjection) -> Div {
     let mut panel = column();
     let value = t.transform;
+    let layer = p.active_layer;
+    let epoch = ui.view.host.project_epoch();
     for (i, (label, n, scale)) in [
         ("가로 이동 (px)", value.offset_milli[0] as f64, 1000.),
         ("세로 이동 (px)", value.offset_milli[1] as f64, 1000.),
@@ -958,19 +1043,27 @@ fn transform_controls(ui: &mut PanelUi, p: &UiProjection, t: &TransformProjectio
     .into_iter()
     .enumerate()
     {
-        panel = panel.child(ui.field(
+        let input = ui.field_input(
             label,
-            format!("{:?}", p.active_layer),
+            format!("{epoch}:{layer:?}"),
             (n / scale).to_string(),
             !p.edit.busy,
+            true,
             move |v, text, cx| {
                 let p = v.host.snapshot();
-                let mut current = p
-                    .edit
-                    .transform
-                    .as_ref()
-                    .ok_or("변형이 종료되었습니다.")?
-                    .transform;
+                if v.host.project_epoch() != epoch || p.active_layer != layer {
+                    return Err("변형 대상이 변경되었습니다.");
+                }
+                let projection = p.edit.transform.as_ref().ok_or("변형이 종료되었습니다.")?;
+                let mut current = match v.panels.pending_preview {
+                    Some(PendingPreview::Transform {
+                        epoch: e,
+                        layer: l,
+                        value,
+                        ..
+                    }) if e == epoch && l == layer => value,
+                    _ => projection.transform,
+                };
                 let x = (text
                     .trim()
                     .parse::<f64>()
@@ -990,61 +1083,103 @@ fn transform_controls(ui: &mut PanelUi, p: &UiProjection, t: &TransformProjectio
                     2 | 3 => current.scale_ppm[i - 2] = x as u32,
                     _ => current.rotation_millidegrees = x as i32,
                 }
-                v.send(
+                v.send_at(
+                    p.revision,
                     EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Preview(
                         current,
                     ))),
                     cx,
                 );
+                if v.notice.is_none() {
+                    v.panels.failed_preview = false;
+                    v.panels.pending_preview = Some(PendingPreview::Transform {
+                        epoch,
+                        layer,
+                        value: current,
+                        commit: false,
+                    });
+                } else {
+                    cancel_pending_preview(v);
+                }
                 Ok(())
             },
-        ));
+        );
+        panel = panel.child(column().gap_0().child(ui.heading(label)).child(input));
     }
+    panel = panel.child(
+        compact_button("transform-preview")
+            .label("미리보기")
+            .disabled(p.edit.busy)
+            .on_click(ui.cx.listener(move |v, _, _, cx| {
+                let p = v.host.snapshot();
+                if v.host.project_epoch() != epoch
+                    || p.active_layer != layer
+                    || p.edit.transform.is_none()
+                {
+                    return;
+                }
+                let labels: Vec<_> = v
+                    .panels
+                    .fields
+                    .iter()
+                    .filter_map(|(label, field)| (field.preview && field.dirty).then_some(*label))
+                    .collect();
+                for label in labels {
+                    if !commit_field(v, label, cx) {
+                        break;
+                    }
+                }
+            })),
+    );
     panel.child(
-        row().children(
-            [
-                (
-                    "좌우 반전",
-                    TransformCommand::Preview(AffineTransform {
-                        flip_x: !value.flip_x,
-                        ..value
-                    }),
-                    value.flip_x,
-                    !p.edit.busy,
-                ),
-                (
-                    "상하 반전",
-                    TransformCommand::Preview(AffineTransform {
-                        flip_y: !value.flip_y,
-                        ..value
-                    }),
-                    value.flip_y,
-                    !p.edit.busy,
-                ),
-                (
-                    "변형 적용",
-                    TransformCommand::Commit {
-                        generation: t.generation,
-                    },
-                    false,
-                    t.can_commit && !p.edit.busy,
-                ),
-                (
-                    "변형 취소",
-                    TransformCommand::Cancel,
-                    false,
-                    p.edit.can_cancel,
-                ),
-            ]
-            .map(|(label, cmd, on, enabled)| {
-                ui.button(
-                    label,
-                    EditorCommand::Edit(EditCommand::FreeTransform(cmd)),
-                    on,
-                    enabled,
-                )
-            }),
-        ),
+        row()
+            .children(
+                [
+                    (
+                        "좌우 반전",
+                        TransformCommand::Preview(AffineTransform {
+                            flip_x: !value.flip_x,
+                            ..value
+                        }),
+                        value.flip_x,
+                        !p.edit.busy,
+                    ),
+                    (
+                        "상하 반전",
+                        TransformCommand::Preview(AffineTransform {
+                            flip_y: !value.flip_y,
+                            ..value
+                        }),
+                        value.flip_y,
+                        !p.edit.busy,
+                    ),
+                ]
+                .map(|(label, cmd, on, enabled)| {
+                    ui.button(
+                        label,
+                        EditorCommand::Edit(EditCommand::FreeTransform(cmd)),
+                        on,
+                        enabled
+                            && !ui.view.panels.has_unapplied_preview()
+                            && ui.view.panels.pending_preview.is_none(),
+                    )
+                }),
+            )
+            .child(
+                compact_button("apply-transform")
+                    .label("변형 적용")
+                    .disabled(!p.edit.can_cancel)
+                    .on_click(
+                        ui.cx
+                            .listener(move |v, _, _, cx| apply_preview(v, epoch, layer, None, cx)),
+                    ),
+            )
+            .child(ui.button(
+                "변형 취소",
+                EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Cancel)),
+                false,
+                p.edit.can_cancel,
+            )),
     )
 }
 
@@ -1057,6 +1192,7 @@ fn correction(ui: &mut PanelUi, p: &UiProjection, a: &ColorAdjustmentProjection)
     }
     let values = pending.map_or(a.adjustment, |(_, values)| values);
     let target = a.target;
+    let epoch = ui.view.host.project_epoch();
     let mut panel = column();
     if let Some(layer) = p
         .layers
@@ -1079,24 +1215,20 @@ fn correction(ui: &mut PanelUi, p: &UiProjection, a: &ColorAdjustmentProjection)
                         let _ = preview_correction(
                             v,
                             target,
+                            epoch,
                             |values| *values = ColorAdjustment::default(),
                             cx,
                         );
                     })),
             )
             .child(
-                ui.button(
-                    "색 조정 적용",
-                    EditorCommand::Edit(EditCommand::ColorAdjustment(
-                        ColorAdjustmentCommand::Commit {
-                            generation: a.generation,
-                        },
-                    )),
-                    false,
-                    a.can_commit && !p.edit.busy && ui.view.panels.pending_correction.is_none(),
-                )
-                .label("적용")
-                .accessibility_label("색 조정 적용"),
+                compact_button("apply-color-adjustment")
+                    .label("적용")
+                    .accessibility_label("색 조정 적용")
+                    .disabled(!p.edit.can_cancel)
+                    .on_click(ui.cx.listener(move |v, _, _, cx| {
+                        apply_preview(v, epoch, None, Some(target), cx)
+                    })),
             )
             .child(
                 ui.button(
@@ -1135,10 +1267,10 @@ fn correction(ui: &mut PanelUi, p: &UiProjection, a: &ColorAdjustmentProjection)
     ] {
         let input = ui.field_input(
             label,
-            format!("{target:?}"),
+            format!("{epoch}:{target:?}"),
             value.to_string(),
             p.edit.can_cancel,
-            false,
+            true,
             move |v, text, cx| {
                 let number = text
                     .trim()
@@ -1146,7 +1278,7 @@ fn correction(ui: &mut PanelUi, p: &UiProjection, a: &ColorAdjustmentProjection)
                     .ok()
                     .filter(|n| (-max..=max).contains(n))
                     .ok_or("색 조정 값의 범위를 확인하세요.")?;
-                preview_correction(v, target, |values| channel.set(values, number), cx)
+                preview_correction(v, target, epoch, |values| channel.set(values, number), cx)
             },
         );
         panel = panel.child(ui.bound_slider(
@@ -1159,8 +1291,13 @@ fn correction(ui: &mut PanelUi, p: &UiProjection, a: &ColorAdjustmentProjection)
                 ColorAdjustmentCommand::BeginLayer(target),
             )),
             move |v, value, _, _, cx| {
-                let _ =
-                    preview_correction(v, target, |values| channel.set(values, value as i16), cx);
+                let _ = preview_correction(
+                    v,
+                    target,
+                    epoch,
+                    |values| channel.set(values, value as i16),
+                    cx,
+                );
             },
         ));
     }
@@ -1191,9 +1328,13 @@ impl CorrectionChannel {
 fn preview_correction(
     view: &mut EditorView,
     target: LayerId,
+    epoch: u64,
     update: impl FnOnce(&mut ColorAdjustment),
     cx: &mut Context<EditorView>,
 ) -> Result<(), &'static str> {
+    if view.host.project_epoch() != epoch {
+        return Err("편집 대상이 변경되었습니다.");
+    }
     let projection = view.host.snapshot();
     let draft = projection
         .edit
@@ -1218,7 +1359,16 @@ fn preview_correction(
         cx,
     );
     if view.notice.is_none() {
+        view.panels.failed_preview = false;
         view.panels.pending_correction = Some((target, values));
+        view.panels.pending_preview = Some(PendingPreview::Correction {
+            epoch,
+            target,
+            value: values,
+            commit: false,
+        });
+    } else {
+        cancel_pending_preview(view);
     }
     Ok(())
 }

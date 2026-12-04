@@ -5992,6 +5992,7 @@ dependencies = [
  "dioxus-desktop",
  "embed-resource",
  "gpui-kit",
+ "image",
  "nyatidraw-api",
  "nyatidraw-brush",
  "nyatidraw-document",

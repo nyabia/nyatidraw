@@ -85,6 +85,7 @@ gpui_kit::assets::icon_assets!(
         Blend,
         ChevronDown,
         ChevronRight,
+        Copy,
         Ellipsis,
         Eraser,
         Eye,
@@ -134,9 +135,7 @@ pub(super) fn compact_ghost_button(id: impl Into<ElementId>) -> Button {
 }
 
 pub(super) fn control(label: &'static str, enabled: bool) -> Button {
-    compact_ghost_button(label)
-        .disabled(!enabled)
-        .label(label)
+    compact_ghost_button(label).disabled(!enabled).label(label)
 }
 
 pub(super) fn action_control(label: &'static str, enabled: bool) -> Button {
@@ -146,6 +145,7 @@ pub(super) fn action_control(label: &'static str, enabled: bool) -> Button {
         "새 그림" => (FilePlus, ""),
         "열기" => (FolderOpen, "Alt O"),
         "저장" => (Save, "S"),
+        "PNG 복사" => (Copy, ""),
         "실행 취소" => (Undo2, "Z"),
         "다시 실행" => (Redo2, "Shift Z"),
         "비우기" => (SquareX, ""),

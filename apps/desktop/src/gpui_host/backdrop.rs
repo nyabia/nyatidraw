@@ -1,0 +1,125 @@
+use std::sync::Arc;
+
+use gpui_kit::{App, Bounds, Pixels, RenderImage, Size, Window, px, size};
+
+use crate::{
+    desktop_canvas::DesktopCanvasHandle, live_ink::LiveInkBridge, render_host::BackdropRequest,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+struct Viewport {
+    size: [u32; 2],
+    scale: f32,
+    epoch: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Backdrop {
+    requested: Option<Viewport>,
+    pending: Option<async_channel::Receiver<Result<image::Frame, String>>>,
+    displayed: Option<(Viewport, Arc<RenderImage>)>,
+}
+
+impl Backdrop {
+    pub(super) fn invalidate(&mut self) {
+        self.pending = None;
+        self.requested = None;
+    }
+
+    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        self.invalidate();
+        if let Some((_, image)) = self.displayed.take() {
+            cx.drop_image(image, Some(window));
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub(super) fn prepaint(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        canvas: &DesktopCanvasHandle,
+        ink: &LiveInkBridge,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<(Size<Pixels>, Arc<RenderImage>)> {
+        let scale = window.scale_factor();
+        let size_px = [bounds.size.width, bounds.size.height]
+            .map(|v| (f64::from(f32::from(v)) * f64::from(scale)).round() as u32);
+        if size_px.contains(&0) {
+            return None;
+        }
+        let viewport = Viewport {
+            size: size_px,
+            scale,
+            epoch: ink.project_epoch(),
+        };
+        if self
+            .displayed
+            .as_ref()
+            .is_some_and(|(old, _)| old.epoch != viewport.epoch)
+        {
+            self.clear(window, cx);
+        }
+        if self.requested != Some(viewport) {
+            let (reply, receiver) = async_channel::bounded(1);
+            self.requested = Some(viewport);
+            self.pending = Some(receiver);
+            canvas.request_backdrop(BackdropRequest {
+                size: size_px,
+                scale: f64::from(scale),
+                epoch: viewport.epoch,
+                reply,
+            });
+        }
+        if let Some(receiver) = &self.pending {
+            match receiver.try_recv() {
+                Ok(Ok(frame)) => {
+                    self.pending = None;
+                    let image = Arc::new(RenderImage::new([frame]));
+                    if let Some((_, previous)) = self.displayed.replace((viewport, image)) {
+                        cx.drop_image(previous, Some(window));
+                    }
+                }
+                Ok(Err(error)) => {
+                    self.pending = None;
+                    ink.publish_activation_notice(error);
+                }
+                Err(async_channel::TryRecvError::Closed) => self.pending = None,
+                Err(async_channel::TryRecvError::Empty) => {}
+            }
+        }
+        self.displayed.as_ref().map(|(view, image)| {
+            let [w, h] = view.size.map(|v| px(v as f32 / view.scale));
+            (size(w, h), image.clone())
+        })
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+pub(super) fn paint(
+    bounds: Bounds<Pixels>,
+    frame: Option<(Size<Pixels>, Arc<RenderImage>)>,
+    window: &mut Window,
+    _: &mut App,
+) {
+    let Some((size, image)) = frame else { return };
+    // SetWindowPos rounds the physical origin and extent independently. Clip
+    // a previous image during a resize instead of stretching it to new bounds.
+    let scale = f64::from(window.scale_factor());
+    let snap = |v: Pixels| px(((f64::from(f32::from(v)) * scale).round() / scale) as f32);
+    let clip = Bounds::new(bounds.origin.map(snap), bounds.size.map(snap));
+    if let Err(error) = window.paint_image(
+        clip,
+        Bounds::new(clip.origin, size),
+        Default::default(),
+        image,
+        0,
+        false,
+    ) {
+        eprintln!("desktop-shell event=canvas-backdrop-paint-failed error={error}");
+    }
+}

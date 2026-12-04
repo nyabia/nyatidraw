@@ -1,3 +1,6 @@
+mod backdrop;
+mod close;
+
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -119,12 +122,15 @@ struct WindowsHost {
     _raw_mouse: Option<nyatidraw_input_platform::WindowsRawMouseRegistration>,
     geometry: Rc<Cell<Option<[f64; 5]>>>,
     visible: Rc<Cell<bool>>,
+    backdrop: Rc<RefCell<backdrop::Backdrop>>,
+    close: RefCell<Option<close::CloseScreen>>,
     dialog: rfd::AsyncFileDialog,
     dialog_open: Rc<Cell<bool>>,
     app: AsyncApp,
     navigator: RefCell<NavigatorImages>,
     palette: PalettePreferences,
     pins: Cell<Pins>,
+    legacy_heights: Cell<Option<nyatidraw_editor_ui::layout_store::PanelHeights>>,
 }
 
 #[derive(Default)]
@@ -243,11 +249,14 @@ impl WindowsHost {
         let notify_ink = ink.clone();
         let (palette, pins) = PalettePreferences::open(Arc::new(move || notify_ink.notify_ui()));
         Ok(Self {
+            legacy_heights: Cell::new(ink.take_legacy_panel_heights()),
             ink,
             canvas,
             _raw_mouse: raw_mouse,
             geometry: Rc::default(),
             visible: Rc::new(Cell::new(true)),
+            backdrop: Rc::default(),
+            close: RefCell::default(),
             dialog: rfd::AsyncFileDialog::new().set_parent(window),
             dialog_open: Rc::default(),
             app: cx.to_async(),
@@ -458,12 +467,16 @@ impl EditorHost for WindowsHost {
         native.checkerboard = appearance.checkerboard;
         native.solid_rgb = appearance.solid_rgb;
         self.ink.set_workspace_appearance(native);
+        self.backdrop.borrow_mut().invalidate();
     }
     fn canvas_edge_limit(&self) -> Option<u32> {
         Some(wgpu::Limits::default().max_texture_dimension_2d)
     }
     fn snapshot(&self) -> UiProjection {
         self.ink.protocol_snapshot().0
+    }
+    fn view_update(&self) -> (UiProjection, Option<nyatidraw_api::CommandRejectReason>) {
+        self.ink.view_update()
     }
     fn project_epoch(&self) -> u64 {
         self.ink.project_epoch()
@@ -487,6 +500,19 @@ impl EditorHost for WindowsHost {
             .map_err(|_| "캔버스가 처리 중입니다. 잠시 후 다시 시도하세요.".to_owned())
     }
 
+    fn picker_label(&self) -> Option<String> {
+        let sample = self.ink.picker_snapshot()?;
+        Some(if let Some(error) = sample.error {
+            format!("스포이트 · {error}")
+        } else if sample.pending {
+            "스포이트 · 색을 읽는 중…".to_owned()
+        } else {
+            match sample.frame?.candidate {
+                Some([r, g, b, _]) => format!("스포이트 · #{r:02X}{g:02X}{b:02X}"),
+                None => "스포이트 · 투명 · 현재 색 유지".to_owned(),
+            }
+        })
+    }
     fn file_status(&self) -> Option<(String, bool)> {
         use crate::live_ink::ExportStatus;
         let (label, retry) = match self.ink.export_status_snapshot() {
@@ -522,6 +548,14 @@ impl EditorHost for WindowsHost {
         self.ink.take_command_receipt(id)
     }
 
+    fn abandon_command_result(&self, id: u128) {
+        self.ink.abandon_command_receipt(id);
+    }
+
+    fn take_legacy_panel_heights(&self) -> Option<nyatidraw_editor_ui::layout_store::PanelHeights> {
+        self.legacy_heights.take()
+    }
+
     fn supports_command(&self, command: &EditorCommand) -> bool {
         use nyatidraw_api::HistoryCommand;
         let EditorCommand::History(command @ (HistoryCommand::Undo | HistoryCommand::Redo)) =
@@ -547,45 +581,17 @@ impl EditorHost for WindowsHost {
         Ok(())
     }
 
+    fn close_screen(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        self.render_close_screen(window, cx)
+    }
+
     fn canvas(&self, _: &mut Window, _: &mut App) -> AnyElement {
         let control = self.canvas.clone();
         let geometry = self.geometry.clone();
         let visible = self.visible.clone();
-        let status = self.ink.close_status();
+        let backdrop = self.backdrop.clone();
+        let ink = self.ink.clone();
         let mut area = div().size_full().flex().flex_col();
-        if status != CloseStatus::Open {
-            if geometry.take().is_some() {
-                control.hide();
-            }
-            return match status {
-                CloseStatus::Failed {
-                    project_saved,
-                    project_path,
-                } => {
-                    let reopen = control.clone();
-                    area.child(if project_saved {
-                        "프로젝트는 저장됐지만 PNG 내보내기에 실패했습니다."
-                    } else {
-                        "일부 변경이 저장되지 않았을 수 있습니다."
-                    })
-                    .child(project_path)
-                    .child(
-                        div()
-                            .id("reopen")
-                            .child("프로젝트 다시 열기")
-                            .on_click(move |_, _, _| reopen.reopen_after_close_failure()),
-                    )
-                    .child(
-                        div()
-                            .id("confirm-close")
-                            .child("오류를 확인하고 종료")
-                            .on_click(move |_, _, _| control.confirm_failed_close()),
-                    )
-                }
-                _ => area.child("저장 후 종료합니다…"),
-            }
-            .into_any_element();
-        }
         if let Some(button) = self.update_control() {
             area = area.child(button);
         }
@@ -598,7 +604,13 @@ impl EditorHost for WindowsHost {
         )
         .child(
             canvas(
-                move |bounds, window, _| {
+                move |bounds, window, cx| {
+                    if !visible.get() {
+                        return backdrop
+                            .borrow_mut()
+                            .prepaint(bounds, &control, &ink, window, cx);
+                    }
+                    backdrop.borrow_mut().clear(window, cx);
                     let rect = [
                         f64::from(f32::from(bounds.origin.x)),
                         f64::from(f32::from(bounds.origin.y)),
@@ -606,11 +618,12 @@ impl EditorHost for WindowsHost {
                         f64::from(f32::from(bounds.size.height)),
                         f64::from(window.scale_factor()),
                     ];
-                    if visible.get() && geometry.replace(Some(rect)) != Some(rect) {
+                    if geometry.replace(Some(rect)) != Some(rect) {
                         control.set_geometry(rect[0], rect[1], rect[2], rect[3], rect[4]);
                     }
+                    None
                 },
-                |_, (), _, _| {},
+                backdrop::paint,
             )
             .w_full()
             .flex_1(),
@@ -621,7 +634,7 @@ impl EditorHost for WindowsHost {
     fn document_canvas_visible(&self, visible: bool) {
         if self.visible.replace(visible) && !visible {
             self.geometry.set(None);
-            self.canvas.hide();
+            self.canvas.hide_for_overlay();
         }
     }
 

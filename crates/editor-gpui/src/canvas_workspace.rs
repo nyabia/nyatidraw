@@ -25,7 +25,7 @@ impl EditorView {
                         EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Commit {
                             generation: transform.generation,
                         })),
-                        enabled && transform.can_commit && !self.panels.has_unapplied_preview(),
+                        enabled && transform.can_commit && !self.panels.preview_not_ready(),
                         cx,
                     ))
                     .child(

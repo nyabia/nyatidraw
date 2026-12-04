@@ -26,6 +26,33 @@ pub(crate) fn settings_path() -> Option<PathBuf> {
         })
 }
 
+#[cfg(any(feature = "legacy-ui", feature = "gpui"))]
+fn read_heights(path: &Path) -> std::io::Result<Option<[u16; 12]>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(33).read_to_end(&mut bytes)?;
+    let combined_brush = bytes.len() == 28 && bytes.starts_with(b"NYHIGH01");
+    if !(combined_brush || (bytes.len() == 32 && bytes.starts_with(b"NYHIGH02"))) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut values = [0; 12];
+    for (slot, pair) in values.iter_mut().zip(bytes[8..].chunks_exact(2)) {
+        let height = u16::from_le_bytes([pair[0], pair[1]]);
+        if height != 0 && !(64..=4096).contains(&height) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        *slot = height;
+    }
+    if combined_brush {
+        values[4] = 0; // The former brush height covered all three sections.
+    }
+    Ok(Some(values))
+}
+
 /// Small workspace-only sizing preferences. Zero means use the content default.
 #[derive(Clone, PartialEq)]
 #[cfg(feature = "legacy-ui")]
@@ -53,32 +80,10 @@ impl PanelHeights {
             result.writable = false;
             return result;
         };
-        let loaded = (|| -> std::io::Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            File::open(path)?.take(33).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        })();
-        match loaded {
-            Ok(bytes)
-                if (bytes.len() == 28 && bytes.starts_with(b"NYHIGH01"))
-                    || (bytes.len() == 32 && bytes.starts_with(b"NYHIGH02")) =>
-            {
-                for (index, pair) in bytes[8..].chunks_exact(2).enumerate() {
-                    let height = u16::from_le_bytes([pair[0], pair[1]]);
-                    if height != 0 && !(64..=4096).contains(&height) {
-                        result.writable = false;
-                        result.values = [0; 12];
-                        break;
-                    }
-                    result.values[index] = height;
-                }
-                if bytes.starts_with(b"NYHIGH01") {
-                    // Old height covered all three sections, not subtools alone.
-                    result.values[4] = 0;
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => result.writable = false,
+        match read_heights(&path) {
+            Ok(Some(values)) => result.values = values,
+            Ok(None) => {}
+            Err(_) => result.writable = false,
         }
         if !result.writable {
             eprintln!("native-layout event=height-load-failed existing-preferences-preserved");
@@ -124,6 +129,8 @@ pub(crate) use nyatidraw_editor_ui::layout_codec::{decode, encode};
 pub(crate) struct LayoutStore {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
+    #[cfg(feature = "gpui")]
+    legacy_heights: Mutex<Option<nyatidraw_editor_ui::layout_store::PanelHeights>>,
 }
 
 struct Shared {
@@ -144,7 +151,27 @@ impl LayoutStore {
     pub(crate) fn open(notify: Arc<dyn Fn() + Send + Sync>) -> (Self, DockTree) {
         // The explicit override keeps scratch acceptance away from user preferences.
         let path = settings_path();
-        let (tree, notice) = match path.as_deref().map(load) {
+        let saved = path.as_deref().map(load);
+        #[cfg(feature = "gpui")]
+        let legacy_heights = if matches!(&saved, Some(Ok(None))) {
+            // The legacy and GPUI trees share a format. Only absence proves there is
+            // no saved ratio layout to supersede these heights.
+            path.as_ref().and_then(|path| {
+                if !std::fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return None;
+                }
+                read_heights(&path.with_extension("heights"))
+                    .ok()
+                    .flatten()
+                    .filter(|values| values.iter().any(|value| *value != 0))
+                    .map(|values| nyatidraw_editor_ui::layout_store::PanelHeights { values })
+            })
+        } else {
+            None
+        };
+        let (tree, notice) = match saved {
             Some(Ok(Some(tree))) => {
                 println!("native-layout event=loaded");
                 (tree, None)
@@ -221,7 +248,15 @@ impl LayoutStore {
                 "화면 배치 저장 작업을 시작하지 못했습니다. 앱을 다시 열어 재시도하세요.".into(),
             );
         }
-        (Self { shared, worker }, tree)
+        (
+            Self {
+                shared,
+                worker,
+                #[cfg(feature = "gpui")]
+                legacy_heights: Mutex::new(legacy_heights),
+            },
+            tree,
+        )
     }
 
     pub(crate) fn submit(&self, tree: &DockTree) {
@@ -249,6 +284,16 @@ impl LayoutStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .notice
             .clone()
+    }
+
+    #[cfg(feature = "gpui")]
+    pub(crate) fn take_legacy_panel_heights(
+        &self,
+    ) -> Option<nyatidraw_editor_ui::layout_store::PanelHeights> {
+        self.legacy_heights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     #[cfg(feature = "legacy-ui")]

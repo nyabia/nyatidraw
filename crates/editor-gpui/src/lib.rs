@@ -9,6 +9,7 @@ mod panels;
 mod preferences;
 mod theme;
 mod touch_regions;
+mod work_menu;
 pub use canvas_dialog::{CanvasDialog, CanvasDialogAction};
 use controls::{action_control, control};
 
@@ -69,6 +70,9 @@ pub trait EditorHost {
         0
     }
     fn snapshot(&self) -> UiProjection;
+    fn view_update(&self) -> (UiProjection, Option<CommandRejectReason>) {
+        (self.snapshot(), None)
+    }
     fn dispatch(&self, based_on: Revision, command: EditorCommand) -> Result<(), String>;
     fn begin_tracked_command(
         &self,
@@ -80,6 +84,7 @@ pub trait EditorHost {
     fn take_command_result(&self, _id: u128) -> Option<Result<(), String>> {
         None
     }
+    fn abandon_command_result(&self, _id: u128) {}
     fn supports_command(&self, _command: &EditorCommand) -> bool {
         true
     }
@@ -88,6 +93,12 @@ pub trait EditorHost {
     }
     fn supports_compact_workspace(&self) -> bool {
         false
+    }
+    fn take_legacy_panel_heights(&self) -> Option<nyatidraw_editor_ui::layout_store::PanelHeights> {
+        None
+    }
+    fn picker_label(&self) -> Option<String> {
+        None
     }
     fn palette_pins(&self) -> [Option<[u8; 4]>; 10] {
         [None; 10]
@@ -107,9 +118,16 @@ pub trait EditorHost {
     fn present_canvas_dialog(&self, _dialog: Option<CanvasDialog<'_>>) {}
     fn document_canvas_visible(&self, _visible: bool) {}
     fn document_canvas_dock_drag(&self, _active: bool) {}
+    fn menus_over_live_canvas(&self) -> bool {
+        false
+    }
+    fn paint_menu_bounds(&self, _bounds: Bounds<Pixels>) {}
     /// Replaces the protected touch regions for the just-painted editor workspace.
     /// Bounds are clipped, window-local logical pixels with exclusive right/bottom edges.
     fn protected_touch_bounds(&self, _window: &Window, _bounds: &[Bounds<Pixels>]) {}
+    fn close_screen(&self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
+        None
+    }
     fn canvas(&self, window: &mut Window, cx: &mut App) -> AnyElement;
     fn navigator_preview(&self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
         None
@@ -138,7 +156,7 @@ pub struct EditorView {
     canvas_drawn: bool,
     touch_regions: Rc<std::cell::RefCell<touch_regions::TouchRegions>>,
     dismissed: Option<String>,
-    menu: bool,
+    menu: Option<work_menu::WorkMenu>,
     settings: Option<preferences::BackgroundPicker>,
     timeline: bool,
     notice: Option<String>,
@@ -169,11 +187,18 @@ impl EditorView {
             panels: Default::default(),
             focus,
             settings: None,
-            menu: false,
+            menu: None,
             timeline: true,
             notice: None,
             page: None,
         }
+    }
+
+    fn blocking_overlay(&self) -> bool {
+        self.page.is_some()
+            || self.settings.is_some()
+            || self.menu.is_some()
+            || self.layer_menu_open()
     }
 
     fn send(&mut self, command: EditorCommand, cx: &mut Context<Self>) {
@@ -181,6 +206,15 @@ impl EditorView {
     }
 
     fn send_at(&mut self, based_on: Revision, command: EditorCommand, cx: &mut Context<Self>) {
+        if matches!(
+            command,
+            EditorCommand::Edit(
+                EditCommand::FreeTransform(TransformCommand::Cancel)
+                    | EditCommand::ColorAdjustment(ColorAdjustmentCommand::Cancel)
+            )
+        ) {
+            panels::cancel_pending_preview(self);
+        }
         let commits_preview = matches!(
             command,
             EditorCommand::Edit(
@@ -199,7 +233,7 @@ impl EditorView {
                     | ToolCommand::ApplyBrushPreset(_)
             )
         );
-        if (commits_preview || switches_tool) && self.panels.has_unapplied_preview() {
+        if (commits_preview || switches_tool) && self.panels.preview_not_ready() {
             self.notice = Some("입력한 값을 먼저 미리보기에서 확인하세요.".into());
             cx.notify();
             return;
@@ -211,7 +245,7 @@ impl EditorView {
     }
 
     fn file(&mut self, action: FileAction, cx: &mut Context<Self>) {
-        self.menu = false;
+        self.menu = None;
         if !self.host.can_file(action) {
             self.notice = Some("현재 이 작업을 실행할 수 없습니다.".into());
             cx.notify();
@@ -229,7 +263,7 @@ impl EditorView {
     ) {
         if let FileAction::New(canvas) = action {
             if self.host.can_file(action) {
-                self.menu = false;
+                self.menu = None;
                 self.open_new_page(canvas, window, cx);
             }
         } else {
@@ -274,13 +308,13 @@ impl EditorView {
                     .child(self.command_button(
                         "비우기",
                         EditorCommand::Edit(EditCommand::ClearActiveLayer),
-                        snap.active_layer.is_some(),
+                        snap.active_layer.is_some() && !snap.edit.busy,
                         cx,
                     ))
                     .child(self.command_button(
                         "흰 배경",
                         EditorCommand::Layer(LayerCommand::AddWhiteBackground),
-                        true,
+                        !snap.edit.busy,
                         cx,
                     ))
                     .child(self.command_button(
@@ -332,12 +366,15 @@ impl EditorView {
                         true,
                         cx,
                     ))
-                    .child(self.command_button(
-                        "좌우 반전",
-                        EditorCommand::Viewport(ViewportCommand::ToggleMirrorHorizontal),
-                        true,
-                        cx,
-                    ));
+                    .child(
+                        self.command_button(
+                            "좌우 반전",
+                            EditorCommand::Viewport(ViewportCommand::ToggleMirrorHorizontal),
+                            true,
+                            cx,
+                        )
+                        .toggled(snap.viewport.mirrored_horizontal),
+                    );
             }
             _ => return panels::panel(kind, self, window, cx),
         }
@@ -366,140 +403,48 @@ impl EditorView {
                 }
             }))
             .child(
-                action_control("메뉴", true).on_click(cx.listener(|view, _, window, cx| {
-                    view.menu = !view.menu;
-                    window.focus(&view.focus, cx);
-                    cx.notify()
-                })),
+                action_control("메뉴", true)
+                    .on_click(cx.listener(|view, _, window, cx| view.open_work_menu(window, cx))),
             );
-        let files: &[(&str, FileAction)] = if self.menu {
-            &[
-                ("새 그림", FileAction::New(self.host.new_canvas_spec())),
-                ("열기", FileAction::Open),
-                ("다른 이름으로 저장", FileAction::SaveAs),
-                ("PNG 내보내기", FileAction::ExportPng),
-                ("PNG 복사", FileAction::CopyPng),
-                ("레이어로 가져오기", FileAction::ImportLayer),
-            ]
-        } else {
-            &[
-                ("새 그림", FileAction::New(self.host.new_canvas_spec())),
-                ("열기", FileAction::Open),
-                ("저장", FileAction::Save),
-            ]
-        };
-        for &(label, action) in files {
+        for (label, action) in [
+            ("새 그림", FileAction::New(self.host.new_canvas_spec())),
+            ("열기", FileAction::Open),
+            ("저장", FileAction::Save),
+            ("PNG 복사", FileAction::CopyPng),
+        ] {
             let enabled = self.host.can_file(action);
-            let button = if self.menu {
-                control(label, enabled)
-            } else {
-                action_control(label, enabled)
-            };
+            let button = action_control(label, enabled);
             bar = bar.child(button.when(enabled, |b| {
                 b.on_click(cx.listener(move |v, _, w, cx| v.file_button_action(action, w, cx)))
             }));
         }
-        if self.menu {
-            bar = bar
-                .child(
-                    control("PNG 크기 지정", true).on_click(cx.listener(|v, _, w, cx| {
-                        v.menu = false;
-                        v.open_export_page(w, cx);
-                    })),
-                )
-                .child(
-                    control(
-                        "스프라이트 시트",
-                        self.host.can_file(FileAction::ExportSpriteSheet),
-                    )
-                    .when(
-                        self.host.can_file(FileAction::ExportSpriteSheet),
-                        |b| {
-                            b.on_click(
-                                cx.listener(|v, _, _, cx| {
-                                    v.file(FileAction::ExportSpriteSheet, cx)
-                                }),
-                            )
-                        },
-                    ),
-                )
-                .child(
-                    control("설정", true).on_click(cx.listener(|v, _, window, cx| {
-                        v.menu = false;
-                        v.settings = Some(preferences::BackgroundPicker::new(
-                            v.host.appearance().solid_rgb,
-                            window,
-                            cx,
-                        ));
-                        cx.notify();
-                    })),
-                );
-            for (idx, path) in self.host.recent_projects().into_iter().take(5).enumerate() {
-                let label = std::path::Path::new(&path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&path)
-                    .to_owned();
-                bar = bar.child(
-                    div()
-                        .id(("recent", idx))
-                        .px_1()
-                        .cursor_pointer()
-                        .child(label)
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.menu = false;
-                            v.notice = v.host.open_recent(&path).err();
-                            cx.notify();
-                        })),
-                );
+        let s = self.projection.clone();
+        bar = bar
+            .child(self.command_button(
+                "실행 취소",
+                EditorCommand::History(HistoryCommand::Undo),
+                s.history.entries.len() > 1 || s.history.has_older_entries,
+                cx,
+            ))
+            .child(self.command_button(
+                "다시 실행",
+                EditorCommand::History(HistoryCommand::Redo),
+                true,
+                cx,
+            ));
+        for &kind in top {
+            if !self.visible(kind) {
+                continue;
             }
-            bar = bar
-                .child(
-                    control("애니메이션", true).on_click(cx.listener(|v, _, _, cx| {
-                        v.menu = false;
-                        v.timeline = true;
-                        if v.host.snapshot().animation.frames.is_empty() {
-                            v.send(EditorCommand::Animation(AnimationCommand::Enable), cx);
-                        }
-                        cx.notify();
-                    })),
-                )
-                .child(self.command_button(
-                    "도킹 초기화",
-                    EditorCommand::Dock(DockCommand::ResetToSafeDefault),
-                    true,
-                    cx,
-                ));
-        } else {
-            let s = self.projection.clone();
-            bar = bar
-                .child(self.command_button(
-                    "실행 취소",
-                    EditorCommand::History(HistoryCommand::Undo),
-                    s.history.entries.len() > 1 || s.history.has_older_entries,
-                    cx,
-                ))
-                .child(self.command_button(
-                    "다시 실행",
-                    EditorCommand::History(HistoryCommand::Redo),
-                    true,
-                    cx,
-                ));
-            for &kind in top {
-                if !self.visible(kind) {
-                    continue;
-                }
-                bar = bar
-                    .child(dock::handle(kind, "⠿", cx))
-                    .child(self.toolbar(kind, true, window, cx));
-            }
-            if !s.animation.frames.is_empty() {
-                bar = bar.child(
-                    control("타임라인", true).on_click(cx.listener(|v, _, _, cx| {
-                        v.toggle_timeline(cx);
-                    })),
-                );
-            }
+            let content = self.toolbar(kind, true, window, cx);
+            bar = bar.child(self.top_toolbar_target(kind, content, cx));
+        }
+        if !s.animation.frames.is_empty() {
+            bar = bar.child(
+                control("타임라인", true).on_click(cx.listener(|v, _, _, cx| {
+                    v.toggle_timeline(cx);
+                })),
+            );
         }
         if let Some((status, retry)) = self.host.file_status() {
             let mut caption = self.projection.document_title.to_string();
@@ -519,6 +464,7 @@ impl EditorView {
             }
         }
         div()
+            .relative()
             .flex()
             .items_center()
             .min_w_0()
@@ -536,23 +482,31 @@ impl EditorView {
             .when(self.compact_dock, |d| {
                 d.child(self.compact_dock_controls(cx))
             })
-    }
-
-    fn toggle_timeline(&mut self, cx: &mut Context<Self>) {
-        self.timeline = !self.timeline;
-        if !self.timeline && self.host.snapshot().animation.playing {
-            self.send(EditorCommand::Animation(AnimationCommand::Stop), cx);
-        }
-        cx.notify();
+            .when_some(self.host.picker_label(), |bar, label| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .right_1()
+                        .top_1()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(theme::DIALOG_SURFACE))
+                        .text_color(rgb(theme::FOREGROUND))
+                        .text_sm()
+                        .child(label),
+                )
+            })
     }
 
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
-        if self.menu {
+        if self.handle_layer_key(e, window, cx) {
+            return;
+        }
+        if self.menu.is_some() {
             if key == "escape" {
-                self.menu = false;
-                window.focus(&self.focus, cx);
-                cx.notify();
+                self.close_work_menu(window, cx);
                 cx.stop_propagation();
             }
             return;
@@ -595,6 +549,7 @@ impl EditorView {
             return;
         }
         if !(self.focus.is_focused(window)
+            || self.layer_row_has_focus(window)
             || self.wheel.has_keyboard_focus(window)
             || self.panels.frames_have_focus(window))
             || e.keystroke.modifiers.platform
@@ -611,7 +566,7 @@ impl EditorView {
         let ctrl = e.keystroke.modifiers.control;
         let shift = e.keystroke.modifiers.shift;
         let command = match (ctrl, key) {
-            (false, "enter") if !e.is_held => {
+            (false, "enter") if !e.is_held && !self.panels.preview_not_ready() => {
                 let Some(transform) = self.host.snapshot().edit.transform.filter(|t| t.can_commit)
                 else {
                     return;
@@ -692,6 +647,10 @@ impl Focusable for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(screen) = self.host.close_screen(window, cx) {
+            self.host.document_canvas_visible(false);
+            return div().size_full().child(screen).into_any_element();
+        }
         if !cx.has_active_drag() {
             self.resizing = None;
             self.dock_hint = None;
@@ -703,7 +662,7 @@ impl Render for EditorView {
             self.wheel.cancel();
             self.rotation = None;
             self.page = None;
-            self.menu = false;
+            self.menu = None;
             self.settings = None;
             self.notice = None;
             self.dismissed = None;
@@ -712,7 +671,14 @@ impl Render for EditorView {
         }
         self.poll_dock_resize();
         self.poll_page_result(window, cx);
-        self.projection = Rc::new(self.host.snapshot());
+        let (projection, rejected) = self.host.view_update();
+        self.projection = Rc::new(projection);
+        if let Some(reason) = rejected {
+            panels::cancel_pending_preview(self);
+            self.notice = Some(nyatidraw_editor_ui::reject_label(reason).to_owned());
+        }
+        self.poll_timeline_close();
+        panels::reconcile_preview(self, cx);
         let state = self.projection.clone();
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
@@ -772,10 +738,14 @@ impl Render for EditorView {
         if !self.compact_workspace && self.timeline && !state.animation.frames.is_empty() {
             root = root.child(panels::animation(self, window, cx));
         }
-        self.host.document_canvas_visible(
-            self.canvas_drawn && self.page.is_none() && self.settings.is_none(),
-        );
-        self.host.document_canvas_dock_drag(cx.has_active_drag());
+        let menu_open = self.menu.is_some() || self.layer_menu_open();
+        let show_canvas = self.canvas_drawn
+            && self.page.is_none()
+            && self.settings.is_none()
+            && (!menu_open || self.host.menus_over_live_canvas());
+        self.host.document_canvas_visible(show_canvas);
+        self.host
+            .document_canvas_dock_drag(cx.has_active_drag() || menu_open);
         if self.host.uses_browser_canvas_dialog() {
             self.host
                 .present_canvas_dialog(self.browser_canvas_dialog());
@@ -786,28 +756,48 @@ impl Render for EditorView {
         if let Some(picker) = &self.settings {
             root = root.child(self.preferences(picker, cx));
         }
-        if let Some(message) = self.notice.clone().or_else(|| {
-            state
-                .edit
-                .error
-                .clone()
-                .filter(|error| Some(error) != self.dismissed.as_ref())
-        }) {
-            root = root.child(self.exclude_notice_touch(
-                div()
-                    .absolute()
-                    .right_2()
-                    .bottom_2()
-                    .p_2()
-                    .bg(rgb(theme::NOTICE_SURFACE))
-                    .child(message)
-                    .child(control("닫기", true).on_click(cx.listener(|v, _, _, cx| {
-                        v.notice = None;
-                        v.dismissed = v.host.snapshot().edit.error;
-                        cx.notify();
-                    }))),
-            ));
+        if let Some(message) = self
+            .notice
+            .as_ref()
+            .or(self.panels.input_error.as_ref())
+            .or_else(|| {
+                state
+                    .edit
+                    .error
+                    .as_ref()
+                    .filter(|error| Some(*error) != self.dismissed.as_ref())
+            })
+        {
+            root = root.child(
+                self.exclude_notice_touch(
+                    div()
+                        .absolute()
+                        .right_2()
+                        .bottom_2()
+                        .p_2()
+                        .bg(rgb(theme::NOTICE_SURFACE))
+                        .child(
+                            div()
+                                .id("editor-notice")
+                                .role(Role::Status)
+                                .aria_label(message.clone())
+                                .child(message.clone()),
+                        )
+                        .child(control("닫기", true).on_click(cx.listener(|v, _, _, cx| {
+                            v.notice = None;
+                            v.panels.input_error = None;
+                            v.dismissed = v.host.snapshot().edit.error;
+                            cx.notify();
+                        }))),
+                ),
+            );
         }
-        self.track_touch_geometry(root)
+        if let Some(menu) = self.work_menu(window, cx) {
+            root = root.child(menu);
+        }
+        if let Some(menu) = self.render_layer_menu(window, cx) {
+            root = root.child(menu);
+        }
+        self.track_touch_geometry(root).into_any_element()
     }
 }

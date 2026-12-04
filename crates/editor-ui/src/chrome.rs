@@ -20,7 +20,7 @@ mod transform_panel;
 
 use dioxus::prelude::*;
 use nyatidraw_api::{
-    CommandRejectReason, DockAxis, DockCommand, DockNode, DrawingTool, EditorCommand, EditorEvent,
+    DockAxis, DockCommand, DockNode, DrawingTool, EditorCommand, EditorEvent,
     GroupId, HistoryCommand, HistoryOperationLabel, LayerColorEffect, LayerCommand, LayerId,
     LayerProjection, LayerProjectionKind, LayerTreeNodeId, PanelKind, ProjectCommand, ToolCommand,
     UiProjection, ViewportCommand, WorkspaceProjection,
@@ -2458,17 +2458,3 @@ fn export_status_label(status: ExportStatus) -> String {
     }
 }
 
-fn reject_label(reason: CommandRejectReason) -> &'static str {
-    match reason {
-        CommandRejectReason::StaleProjection { .. } => "화면 상태가 바뀌었습니다. 다시 시도하세요",
-        CommandRejectReason::UnknownLayer => "레이어를 찾을 수 없습니다",
-        CommandRejectReason::LayerLocked => "잠긴 레이어가 있습니다. 먼저 잠금을 해제하세요",
-        CommandRejectReason::InvalidLayerMove => "그 위치로 레이어를 옮길 수 없습니다",
-        CommandRejectReason::InvalidLayout => "패널 배치를 적용할 수 없습니다",
-        CommandRejectReason::InvalidViewport => "보기 위치를 적용할 수 없습니다",
-        CommandRejectReason::CommandQueueBusy => "저장 작업 중입니다. 잠시 후 다시 시도하세요",
-        CommandRejectReason::WorkspaceFailed => "작업공간 오류로 명령을 적용하지 못했습니다",
-        CommandRejectReason::UnsupportedCommand => "현재 상태에서는 사용할 수 없는 명령입니다",
-        CommandRejectReason::RevisionExhausted => "상태 번호 한도에 도달했습니다",
-    }
-}

@@ -197,15 +197,14 @@ impl EditorView {
             ("스프라이트 시트", FileAction::ExportSpriteSheet),
         ] {
             let enabled = self.host.can_file(action);
-            files =
-                files.child(control(label, enabled).min_h(px(44.)).px_2().when(
-                    enabled,
-                    |button| {
-                        button.on_click(cx.listener(move |view, _, window, cx| {
-                            view.file_button_action(action, window, cx)
-                        }))
-                    },
-                ));
+            files = files.child(control(label, enabled).min_h(px(44.)).px_2().when(
+                enabled,
+                |button| {
+                    button.on_click(cx.listener(move |view, _, window, cx| {
+                        view.file_button_action(action, window, cx)
+                    }))
+                },
+            ));
         }
         menu = menu
             .child(self.toolbar(PanelKind::Viewport, false, window, cx))
