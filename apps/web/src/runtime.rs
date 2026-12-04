@@ -331,7 +331,15 @@ impl Editor {
         *self.runtime.peek().borrow_mut() = Some(runtime);
         let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, bool, Option<bool>)>::new(
             move |phase: String, x, y, pressure, time, is_pen, mouse_grid: Option<bool>| {
-                self.input(&phase, x, y, pressure, time, is_pen, mouse_grid.unwrap_or(false));
+                self.input(
+                    &phase,
+                    x,
+                    y,
+                    pressure,
+                    time,
+                    is_pen,
+                    mouse_grid.unwrap_or(false),
+                );
             },
         );
         browser::bind_canvas(&canvas, callback.as_ref().unchecked_ref());
@@ -566,12 +574,13 @@ impl Editor {
                 }
                 "touchViewBegin" => {
                     let viewport = runtime.viewport;
-                    runtime.touch_view_start = viewport.logical_to_document(point).map(|anchor| {
-                        TouchViewStart {
-                            document_anchor: anchor,
-                            viewport,
-                        }
-                    });
+                    runtime.touch_view_start =
+                        viewport
+                            .logical_to_document(point)
+                            .map(|anchor| TouchViewStart {
+                                document_anchor: anchor,
+                                viewport,
+                            });
                     return Ok(());
                 }
                 "touchViewMove" => {
@@ -895,7 +904,9 @@ impl Editor {
                     .retain_mouse_grid_view(mouse_grid.then_some(runtime.viewport));
             }
             let update = match phase {
-                "begin" if mouse_grid => runtime.document.begin_mouse_stroke(sample, runtime.viewport),
+                "begin" if mouse_grid => runtime
+                    .document
+                    .begin_mouse_stroke(sample, runtime.viewport),
                 "begin" => runtime
                     .document
                     .begin_stroke_at_scale(sample, runtime.viewport.zoom),
@@ -1833,8 +1844,7 @@ impl Runtime {
         let rebuild_overlay = update.structure_changed
             || update.committed
             || (had_overlay && self.document.transform_projection().is_some());
-        if rebuild_overlay && let Err(error) = self.rebuild_onion(self.animation_onion)
-        {
+        if rebuild_overlay && let Err(error) = self.rebuild_onion(self.animation_onion) {
             self.animation_onion = false;
             self.document.set_animation_display(None);
             web_sys::console::warn_1(&wasm_bindgen::JsValue::from_str(&error));

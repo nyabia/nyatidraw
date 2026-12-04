@@ -93,7 +93,10 @@ fn visible_corner(points: &[[f64; 2]], pivot: usize) -> bool {
     let outgoing = sub(points[points.len() - 1], points[pivot]);
     let cross = (incoming[0] * outgoing[1] - incoming[1] * outgoing[0]).abs();
     dot(incoming, outgoing) <= cross
-        && cross > incoming[0].hypot(incoming[1]).max(outgoing[0].hypot(outgoing[1]))
+        && cross
+            > incoming[0]
+                .hypot(incoming[1])
+                .max(outgoing[0].hypot(outgoing[1]))
 }
 
 struct Crossing {
@@ -215,8 +218,12 @@ fn extremum_depth(
 ) -> f64 {
     let width = exit[0] - entry[0];
     let spans = [
-        before.filter(|p| (entry[1] - p[1]) * sign > CELL_RADIUS).map(|p| entry[0] - p[0]),
-        after.filter(|p| (exit[1] - p[1]) * sign > CELL_RADIUS).map(|p| p[0] - exit[0]),
+        before
+            .filter(|p| (entry[1] - p[1]) * sign > CELL_RADIUS)
+            .map(|p| entry[0] - p[0]),
+        after
+            .filter(|p| (exit[1] - p[1]) * sign > CELL_RADIUS)
+            .map(|p| p[0] - exit[0]),
     ];
     // Estimate the unseen tip of a parabola from the neighboring thresholds,
     // tempered toward the cell center so wide shelves cannot overshoot a cell.
@@ -295,7 +302,9 @@ mod tests {
         assert_eq!(fitted.first(), raw.first());
         assert_eq!(fitted.last(), raw.last());
         assert!(raw.iter().zip(fitted).all(|(&a, &b)| {
-            sub(a, b).into_iter().all(|d| d.abs() <= CELL_RADIUS + 1e-10)
+            sub(a, b)
+                .into_iter()
+                .all(|d| d.abs() <= CELL_RADIUS + 1e-10)
         }));
     }
 
@@ -329,12 +338,19 @@ mod tests {
             })
             .collect();
         let rms_squared = |points: &[[f64; 2]]| {
-            points.iter().map(|&[x, y]| (y - curve(x)).powi(2)).sum::<f64>()
+            points
+                .iter()
+                .map(|&[x, y]| (y - curve(x)).powi(2))
+                .sum::<f64>()
         };
         let mut points = raw.clone();
         assert!(reconstruct(&mut points));
         within_cells(&raw, &points);
-        assert!(points.windows(2).all(|w| w[1][0] >= w[0][0] && w[1][1] >= w[0][1]));
+        assert!(
+            points
+                .windows(2)
+                .all(|w| w[1][0] >= w[0][0] && w[1][1] >= w[0][1])
+        );
         assert!(rms_squared(&points) < 0.7 * rms_squared(&raw));
     }
 
