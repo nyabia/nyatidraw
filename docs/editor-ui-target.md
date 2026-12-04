@@ -12,6 +12,7 @@
 하는지를 정의한다. 실제 프로그램의 `apps/desktop/src/main.rs`와
 `crates/editor-ui/assets/styles.css`가 양쪽 호스트 배치의 기준이며, `docs/mockups`는 결정 과정을
 남긴 참고 자료일 뿐 최종 권위가 아니다.
+네이티브 GPUI 개발판으로 배치와 조작을 옮길 때 색은 [편집기 컬러 테마](editor-color-theme.md)를 따른다.
 
 ## 제품 장면
 

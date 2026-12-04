@@ -1,16 +1,6 @@
 use super::*;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 
-gpui_kit::assets::icon_assets!(LayerIcons, [Eye, EyeOff, Folder]);
-
-fn layer_icon(name: IconName) -> Svg {
-    let data = LayerIcons.load(name.path().as_ref()).ok().flatten();
-    svg()
-        .when_some(data, |svg, bytes| svg.data(&bytes))
-        .size(px(16.))
-        .text_color(rgb(0xf1f1f1))
-}
-
 // The row has its own hit target. Child controls, including disabled controls,
 // consume presses before the row starts tracking a click.
 fn row_control(id: &'static str, control: impl IntoElement) -> Stateful<Div> {
@@ -78,10 +68,7 @@ pub(super) fn target_button(
         ),
     };
     let active = p.raster_target == Some(target);
-    Button::new(label)
-        .small()
-        .compact()
-        .ghost()
+    compact_ghost_button(label)
         .accessibility_label(format!("{} {label}", layer.name))
         .tooltip(label)
         .toggled(active)
@@ -306,10 +293,7 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
         };
         let active_raster = matches!(id, LayerTreeNodeId::Raster(r) if p.active_layer == Some(r));
         let selected_group = matches!(id, LayerTreeNodeId::Group(_)) && selected == Some(id);
-        let select = Button::new("layer-name")
-            .small()
-            .compact()
-            .ghost()
+        let select = compact_ghost_button("layer-name")
             .min_w_0()
             .max_w_full()
             .p_0()
@@ -364,10 +348,7 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
             node: id,
             visible: !layer.visible,
         });
-        let eye = Button::new("visibility")
-            .small()
-            .compact()
-            .ghost()
+        let eye = compact_ghost_button("visibility")
             .p_0()
             .w(px(21.))
             .h(px(26.))
@@ -379,11 +360,14 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
             .accessibility_label(format!("{} 가시성", layer.name))
             .toggled(layer.visible)
             .disabled(!enabled || !ui.view.host.supports_command(&visibility))
-            .child(layer_icon(if layer.visible {
-                IconName::Eye
-            } else {
-                IconName::EyeOff
-            }))
+            .child(
+                icon(if layer.visible {
+                    IconName::Eye
+                } else {
+                    IconName::EyeOff
+                })
+                .size(px(16.)),
+            )
             .on_click(ui.cx.listener(move |v, _, window, cx| {
                 cx.stop_propagation();
                 window.focus(&v.focus, cx);
@@ -396,10 +380,7 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 if collapsed {
                     hidden_below = Some(layer.depth);
                 }
-                let expander = Button::new("collapse-group")
-                    .compact()
-                    .small()
-                    .ghost()
+                let expander = compact_ghost_button("collapse-group")
                     .p_0()
                     .w(px(16.))
                     .h(px(24.))
@@ -422,7 +403,7 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     }));
                 line = line
                     .child(row_control("expand-control", expander))
-                    .child(layer_icon(IconName::Folder));
+                    .child(icon(IconName::Folder).size(px(16.)));
             }
             LayerTreeNodeId::Raster(layer_id) => {
                 let frame = thumbnails.frame(layer_id);
@@ -486,10 +467,7 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 ),
         );
         let show = ui.view.panels.layer_options == Some(id);
-        let menu = Button::new("layer-options")
-            .small()
-            .compact()
-            .ghost()
+        let menu = compact_ghost_button("layer-options")
             .p_0()
             .w(px(20.))
             .h(px(26.))
@@ -615,9 +593,7 @@ fn style_controls(ui: &mut PanelUi, p: &UiProjection, l: &LayerProjection) -> Di
     let view = ui.cx.weak_entity();
     let revision = p.revision;
     let enabled = !busy(p);
-    let blend = Button::new("blend-mode")
-        .small()
-        .compact()
+    let blend = compact_button("blend-mode")
         .child(
             row()
                 .flex_nowrap()

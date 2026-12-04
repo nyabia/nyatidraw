@@ -17,7 +17,7 @@ impl EditorView {
                 .items_center()
                 .gap_1()
                 .px_2()
-                .bg(rgb(0x424242));
+                .bg(rgb(crate::theme::SELECTION_BAR));
             let bar = if let Some(transform) = &p.edit.transform {
                 bar.child("변형 미리보기")
                     .child(self.command_button(

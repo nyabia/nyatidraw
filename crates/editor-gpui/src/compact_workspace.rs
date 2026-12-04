@@ -21,12 +21,12 @@ impl EditorView {
             .gap(px(2.))
             .flex_shrink_0()
             .p_1()
-            .bg(rgb(0x303337));
-        for (kind, label) in [
-            (PanelKind::Tools, "도구"),
-            (PanelKind::ToolProperties, "브러시"),
-            (PanelKind::Color, "색상"),
-            (PanelKind::Layers, "레이어"),
+            .bg(rgb(crate::theme::COMPACT_TOOLBAR));
+        for kind in [
+            PanelKind::Tools,
+            PanelKind::ToolProperties,
+            PanelKind::Color,
+            PanelKind::Layers,
         ] {
             if !self.enabled_panel(kind) {
                 continue;
@@ -38,6 +38,11 @@ impl EditorView {
                         self.compact_page,
                         Page::Panel(PanelKind::Brush | PanelKind::BrushSizes)
                     ));
+            let label = if kind == PanelKind::ToolProperties {
+                "브러시"
+            } else {
+                dock::title(kind)
+            };
             let mut button = self.compact_tab(label, page, active, cx);
             if kind == PanelKind::Color {
                 button = button.child(
@@ -45,7 +50,7 @@ impl EditorView {
                         .size_3()
                         .rounded_full()
                         .border_1()
-                        .border_color(rgb(0xcccccc))
+                        .border_color(rgb(crate::theme::COMPACT_COLOR_BORDER))
                         .bg(rgba(u32::from_be_bytes(self.projection.brush_color))),
                 );
             }
@@ -105,7 +110,7 @@ impl EditorView {
             .min_h(px(44.))
             .min_w(px(44.))
             .px_1()
-            .when(active, |button| button.bg(rgb(0x325568)))
+            .when(active, |button| button.bg(rgb(crate::theme::ACTIVE_PANEL)))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.compact_page = if active { Page::Canvas } else { page };
                 window.focus(&view.focus, cx);
@@ -125,7 +130,7 @@ impl EditorView {
             .items_center()
             .gap_1()
             .px_1()
-            .bg(rgb(0x42474d))
+            .bg(rgb(crate::theme::COMPACT_HEADER))
             .child(back);
         if matches!(
             page,
@@ -157,7 +162,7 @@ impl EditorView {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(rgb(0x4b4d51))
+            .bg(rgb(crate::theme::COMPACT_SHEET))
             .child(header)
             .child(
                 div()
@@ -171,12 +176,9 @@ impl EditorView {
 
     fn compact_more(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut panels = div().flex().flex_wrap().gap_1();
-        for (kind, label) in [
-            (PanelKind::History, "히스토리"),
-            (PanelKind::Navigator, "내비게이터"),
-        ] {
+        for kind in [PanelKind::History, PanelKind::Navigator] {
             if self.enabled_panel(kind) {
-                let tab = self.compact_tab(label, Page::Panel(kind), false, cx);
+                let tab = self.compact_tab(dock::title(kind), Page::Panel(kind), false, cx);
                 panels = panels.child(self.protect_panel_touch(kind, tab));
             }
         }

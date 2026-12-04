@@ -9,6 +9,7 @@
 | 무엇을 우선하고 무엇을 포기할 수 없나? | [제품 원칙](../PRODUCT.md) |
 | 지금 쓸 수 있는 기능과 조건은? | [README](../README.md), [플랫폼 지원](platform-support.md) |
 | 그림을 열어서 저장하기까지 어느 소스를 따라가나? | [소스 읽기 지도](briefing.md), [아키텍처](architecture.md) |
+| 새 편집기의 대화상자, 테두리, 포커스는 어떤 색을 쓰나? | [편집기 컬러 테마](editor-color-theme.md) |
 | 왜 그렇게 만들었고 어떤 결정이 대체됐나? | [결정 색인](decisions/README.md) |
 | 무엇을 실제 어디서 검증했나? | [측정 기록](measurements/), [배포판별 변경](releases/) |
 

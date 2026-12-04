@@ -93,10 +93,7 @@ impl Reference {
 pub(super) fn tabs(ui: &PanelUi) -> Div {
     row().children(
         [("내비게이터", false), ("참조 이미지", true)].map(|(label, show)| {
-            Button::new(label)
-                .small()
-                .compact()
-                .ghost()
+            compact_ghost_button(label)
                 .label(label)
                 .selected(ui.view.panels.reference.show == show)
                 .on_click(ui.cx.listener(move |v, _, window, cx| {
@@ -115,9 +112,7 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
     #[cfg(any(windows, target_arch = "wasm32"))]
     {
         panel = panel.child(
-            Button::new("open-reference")
-                .small()
-                .compact()
+            compact_button("open-reference")
                 .label(if state.loading {
                     "PNG 여는 중…"
                 } else {
@@ -224,9 +219,7 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
         .host
         .supports_command(&EditorCommand::Tool(ToolCommand::SetColor(p.brush_color)));
     let mut controls = row().child(
-        Button::new("reference-picker")
-            .small()
-            .compact()
+        compact_button("reference-picker")
             .label("색 채취")
             .selected(state.picking)
             .disabled(!can_pick)
@@ -239,7 +232,7 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
             })),
     );
     for (label, factor) in [("맞춤", 0.), ("축소", 0.8), ("확대", 1.25)] {
-        controls = controls.child(Button::new(label).small().compact().label(label).on_click(
+        controls = controls.child(compact_button(label).label(label).on_click(
             ui.cx.listener(move |v, _, _, cx| {
                 let r = &mut v.panels.reference;
                 if factor == 0. {
@@ -253,9 +246,7 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
         ));
     }
     controls = controls.child(format!("{:.0}%", state.zoom * 100.)).child(
-        Button::new("remove-reference")
-            .small()
-            .compact()
+        compact_button("remove-reference")
             .label("닫기")
             .on_click(ui.cx.listener(|v, _, _, cx| {
                 let r = &mut v.panels.reference;

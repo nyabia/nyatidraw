@@ -1,4 +1,7 @@
+mod appearance;
+
 use super::*;
+use crate::dialog::control;
 use gpui_kit::component::{
     Selectable,
     input::{Input, InputEvent},
@@ -88,6 +91,7 @@ pub(super) struct PageDraft {
     model: CanvasDraft,
     mode: PageMode,
     native: Option<NativeInputs>,
+    appearance: Option<appearance::ResizeAppearance>,
     export: Option<ExportDraft>,
     more: bool,
     pending: Option<PendingResize>,
@@ -225,9 +229,16 @@ impl EditorView {
             ResizeOutcome::Crop => !snapshot.edit.has_selection,
         };
         if applied {
-            self.page = None;
-            window.focus(&self.focus, cx);
+            self.finish_page_resize(window, cx);
         }
+    }
+
+    fn finish_page_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = self.page.take().and_then(|page| page.appearance) {
+            draft.publish(self.host.as_ref(), cx);
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     pub(super) fn open_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -265,6 +276,8 @@ impl EditorView {
                 ));
                 NativeInputs { dimensions, _subscriptions: subscriptions }
             });
+        let appearance = (native.is_some() && matches!(mode, PageMode::Resize))
+            .then(|| appearance::ResizeAppearance::new(self.host.appearance(), window, cx));
         let export = matches!(mode, PageMode::Export).then(|| {
             let percent = cx.new(|cx| InputState::new(window, cx).default_value("100"));
             let subscription = cx.subscribe_in(&percent, window, |view, field, event: &InputEvent, window, cx| {
@@ -282,6 +295,7 @@ impl EditorView {
             model,
             mode,
             native,
+            appearance,
             export,
             more: false,
             pending: None,
@@ -441,7 +455,7 @@ impl EditorView {
                     return;
                 }
                 if [width_px, height_px] == [snapshot.canvas.width_px, snapshot.canvas.height_px] {
-                    self.close_page(window, cx);
+                    self.finish_page_resize(window, cx);
                     return;
                 }
                 EditCommand::ResizePage { size: [width_px, height_px] }
@@ -464,14 +478,27 @@ impl EditorView {
         }
         cx.notify();
     }
+}
 
-    pub(super) fn page_dialog(&self, cx: &Context<Self>) -> Option<AnyElement> {
+mod resize_view;
+
+impl EditorView {
+    pub(super) fn native_resize_dialog_open(&self) -> bool {
+        self.page.as_ref().is_some_and(|page| {
+            matches!(page.mode, PageMode::Resize) && page.native.is_some()
+        })
+    }
+
+    pub(super) fn page_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let page = self.page.as_ref()?;
         let native = page.native.as_ref()?;
         if let Some(export) = &page.export {
             return Some(self.export_dialog(page, native, export, cx));
         }
         let controls = page.controls(&self.projection);
+        if matches!(page.mode, PageMode::Resize) {
+            return Some(self.resize_dialog(page, native, controls, window, cx));
+        }
         let mut presets = div().flex().flex_wrap().gap_1();
         for (index, (preset, more)) in CanvasDialog::presets().enumerate() {
             if !more || controls.more {
@@ -493,7 +520,7 @@ impl EditorView {
             })));
         }
         let field = |axis: usize, label: &'static str| div().flex().flex_col().gap_1().child(label).child(
-            div().w(px(105.)).child(Input::new(&native.dimensions[axis]).aria_label(label).disabled(controls.busy)),
+            page_input(&native.dimensions[axis], label, controls.busy),
         );
         let fields = div().flex().gap_2().items_end()
             .child(field(0, "가로 (px)"))
@@ -501,24 +528,16 @@ impl EditorView {
                 v.canvas_dialog_action(CanvasDialogAction::Swap, w, cx);
             })))
             .child(field(1, "세로 (px)"));
-        let dialog = div().id("canvas-dimensions-dialog").flex().flex_col().gap_2()
+        let dialog = dialog::surface("canvas-dimensions-dialog", "새 그림").gap_2()
             .p_4().w(px(440.)).max_w_full().max_h_full().overflow_y_scroll()
-            .bg(rgb(0x393939)).rounded_md()
-            .child(if controls.creating { "새 그림" } else { "캔버스 크기" })
+            .child("새 그림")
             .child(presets).child(scale).child(controls.source).child(fields).child(controls.help)
-            .children(if page.pending.is_some() {
-                Some("캔버스 변경 적용 중…".into())
-            } else {
-                controls.error.map(str::to_owned)
-            })
+            .children(controls.error.map(str::to_owned))
             .child(div().flex().flex_wrap().gap_2().justify_end()
-                .when(!controls.creating, |d| d.child(control("선택 영역으로 자르기", controls.can_crop)
-                    .tooltip("선택 경계에 맞추고 바깥 그림도 함께 이동합니다.")
-                    .on_click(cx.listener(|v, _, w, cx| v.commit_page(true, w, cx)))))
-                .child(control("취소", page.pending.is_none()).on_click(cx.listener(|v, _, w, cx| v.close_page(w, cx))))
-                .child(control(if controls.creating { "새 그림 만들기" } else { "적용" }, controls.can_apply)
+                .child(control("취소", true).on_click(cx.listener(|v, _, w, cx| v.close_page(w, cx))))
+                .child(control("새 그림 만들기", controls.can_apply)
                     .on_click(cx.listener(|v, _, w, cx| v.commit_page(false, w, cx)))));
-        Some(dialog_overlay(dialog))
+        Some(dialog::overlay().child(dialog).into_any_element())
     }
 
     fn export_dialog(&self, page: &PageDraft, native: &NativeInputs, export: &ExportDraft, cx: &Context<Self>) -> AnyElement {
@@ -535,25 +554,24 @@ impl EditorView {
         let size = page.scaled_size(cx);
         let output = size.as_ref().map(|size| format!("결과 {} × {} px", size[0], size[1])).unwrap_or_default();
         let enabled = size.is_ok() && page.error.is_none();
-        let dialog = div().flex().flex_col().gap_3().p_4().rounded_md().bg(rgb(0x393939))
+        let dialog = dialog::surface("canvas-export-dialog", "PNG 크기 지정").gap_3().p_4()
             .child("PNG 크기 지정")
             .child(format!("원본 {} × {} px", export.source[0], export.source[1]))
             .child(scale)
             .child(div().flex().gap_2().items_center().child("비율 (%)")
-                .child(div().w(px(105.)).child(Input::new(&export.percent))))
+                .child(page_input(&export.percent, "비율 (%)", false)))
             .child(div().flex().gap_2().items_center().child("가로")
-                .child(div().w(px(105.)).child(Input::new(&native.dimensions[0])))
-                .child("세로").child(div().w(px(105.)).child(Input::new(&native.dimensions[1]))))
+                .child(page_input(&native.dimensions[0], "가로", false))
+                .child("세로").child(page_input(&native.dimensions[1], "세로", false)))
             .child(output)
             .children(page.error.clone().or_else(|| size.err()))
             .child(div().flex().justify_end().gap_2()
                 .child(control("취소", true).on_click(cx.listener(|v, _, w, cx| v.close_page(w, cx))))
                 .child(control("PNG 내보내기", enabled).on_click(cx.listener(|v, _, w, cx| v.commit_page(false, w, cx)))));
-        dialog_overlay(dialog)
+        dialog::overlay().child(dialog).into_any_element()
     }
 }
 
-fn dialog_overlay(dialog: impl IntoElement) -> AnyElement {
-    div().absolute().inset_0().occlude().flex().justify_center().items_center()
-        .bg(rgba(0x000000a8)).child(dialog).into_any_element()
+fn page_input(input: &Entity<InputState>, label: &'static str, busy: bool) -> Div {
+    div().w(px(105.)).child(Input::new(input).aria_label(label).disabled(busy))
 }

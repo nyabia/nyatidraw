@@ -3,31 +3,26 @@ use std::{collections::BTreeMap, ops::RangeInclusive, sync::Arc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Selectable, Sizable,
-    button::{Button, ButtonVariants},
+    button::Button,
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState, SliderValue},
 };
 use gpui_kit::{prelude::*, *};
 use nyatidraw_api::*;
 
-use crate::EditorView;
+use crate::{
+    EditorView,
+    controls::{compact_button, compact_ghost_button, editor_icon},
+    theme,
+};
 
 mod artwork;
 mod layers;
 mod reference;
 mod timeline;
 
-gpui_kit::assets::icon_assets!(
-    PanelIcons,
-    [ChevronDown, ChevronRight, Ellipsis, GripVertical, Pin]
-);
-
 fn icon(name: IconName) -> Svg {
-    let data = PanelIcons.load(name.path().as_ref()).ok().flatten();
-    svg()
-        .when_some(data, |image, bytes| image.data(&bytes))
-        .size(px(14.))
-        .text_color(rgb(0xf1f1f1))
+    editor_icon(name).unwrap_or_else(svg).size(px(14.))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -265,13 +260,19 @@ impl PanelUi<'_, '_> {
         enabled: bool,
     ) -> Button {
         let label = label.into();
-        let based_on = self.revision;
-        Button::new(label.clone())
+        self.command_button(label.clone(), command, enabled)
             .label(label)
-            .small()
-            .compact()
-            .ghost()
             .selected(selected)
+    }
+
+    fn command_button(
+        &self,
+        id: impl Into<ElementId>,
+        command: EditorCommand,
+        enabled: bool,
+    ) -> Button {
+        let based_on = self.revision;
+        compact_ghost_button(id)
             .disabled(!enabled || !self.view.host.supports_command(&command))
             .on_click(self.cx.listener(move |view, _, window, cx| {
                 window.focus(&view.focus, cx);
@@ -596,10 +597,7 @@ fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
         };
         let color = entry.color;
         let label = format!("#{:08X}", u32::from_be_bytes(color));
-        let swatch = Button::new(("recent-color", index))
-            .small()
-            .compact()
-            .ghost()
+        let swatch = compact_ghost_button(("recent-color", index))
             .tooltip(label.clone())
             .accessibility_label(label)
             .disabled(!can_pick)
@@ -634,9 +632,7 @@ fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
                 d.opacity(0.).group_hover("palette-slot", |s| s.opacity(1.))
             })
             .child(
-                Button::new("pin-color")
-                    .small()
-                    .compact()
+                compact_button("pin-color")
                     .size_full()
                     .p_0()
                     .tooltip(pin_label)
@@ -672,10 +668,7 @@ fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
         };
         let cmd = EditorCommand::Tool(ToolCommand::SwapColors);
         let based_on = p.revision;
-        let swap = Button::new("swap-colors")
-            .small()
-            .compact()
-            .ghost()
+        let swap = compact_ghost_button("swap-colors")
             .w(px(39.))
             .h(px(30.))
             .p_0()
