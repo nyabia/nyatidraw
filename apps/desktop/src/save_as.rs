@@ -1,4 +1,5 @@
 //! Closed-database Save As. This code never replaces an existing destination.
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
@@ -44,12 +45,7 @@ impl Drop for Staging {
 pub(crate) fn copy_closed_project(source: &Path, target: &Path) -> Result<(), String> {
     validate_target(target)?;
     let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        options.share_mode(1); // FILE_SHARE_READ: excludes writers and deletion.
-    }
+    options.read(true).share_mode(1); // FILE_SHARE_READ: excludes writers and deletion.
     let mut source_file = options
         .open(source)
         .map_err(|error| format!("원본 잠금: {error}"))?;

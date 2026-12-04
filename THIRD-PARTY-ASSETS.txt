@@ -10,8 +10,6 @@ The shared editor embeds selected Lucide SVGs from Longbridge GPUI Kit Assets
 v0.10.0 (Lucide 1.43.0). The ISC and Feather MIT notices below also apply to
 those SVGs. https://github.com/longbridge/gpui-kit/tree/v0.10.0/crates/assets
 
-The trash icon in crates/editor-ui/src/lib.rs uses Lucide's trash.svg:
-https://github.com/lucide-icons/lucide/blob/66d8f9fc394b8530377e5f6112f0b8908ba01280/icons/trash.svg
 License source: https://github.com/lucide-icons/lucide/blob/66d8f9fc394b8530377e5f6112f0b8908ba01280/LICENSE
 
 ISC License
@@ -30,7 +28,7 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-The trash icon is derived from the Feather project:
+Lucide includes artwork derived from the Feather project:
 
 The MIT License (MIT)
 

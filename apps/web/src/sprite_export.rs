@@ -1,9 +1,8 @@
-use crate::model_state::{ReadableExt, WritableExt};
 use js_sys::{Array, Uint8Array};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{browser, runtime::Editor};
-pub(crate) fn download(mut editor: Editor, columns: Option<u32>) {
+pub(crate) fn download(editor: Editor, columns: Option<u32>) {
     if *editor.exporting_png.peek() {
         return;
     }

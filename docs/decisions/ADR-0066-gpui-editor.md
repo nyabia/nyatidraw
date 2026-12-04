@@ -25,7 +25,7 @@ Windows 기본 진입점은 `cargo run --locked -p nyatidraw-desktop`이다. `to
 
 `tools/build-web.ps1`은 `target/gpui-web/release/public`에 정적 편집기를 생성한다. GPUI 웹 의존성인 `wasm_thread`에 nightly가 필요하여 웹 UI 빌드에 `nightly-2026-06-09`를 사용한다. 저장 Worker는 기존 도구 모음과 `wasm-bindgen-cli 0.2.127`을 사용한다. 호스팅할 때 편집기 JS, WASM, Worker 및 연동 파일을 같은 빌드의 디렉터리에서 배포한다.
 
-alpha.24부터 Windows 설치 패키지와 웹 배포는 GPUI 편집기를 빌드한다. 이전 Dioxus 화면은 회귀 비교용으로 선택해 빌드할 수 있다.
+Windows와 웹에서 빌드하는 편집 UI는 GPUI 하나다. 구형 실행 대상·전용 의존성·설치 도구는 유지하지 않는다. 회귀 비교는 해당 시점의 Git 리비전으로 하고, 기존 `.ntdr` 읽기와 사용자 레이아웃 이관은 현재 호스트에서 유지한다.
 
 ## 검증 범위
 

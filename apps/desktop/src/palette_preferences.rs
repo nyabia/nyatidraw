@@ -208,7 +208,6 @@ fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-#[cfg(windows)]
 fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows::{
@@ -232,9 +231,4 @@ fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
         )
     }
     .map_err(std::io::Error::other)
-}
-
-#[cfg(not(windows))]
-fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
-    std::fs::rename(source, destination)
 }

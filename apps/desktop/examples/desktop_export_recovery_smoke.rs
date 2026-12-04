@@ -53,7 +53,7 @@ mod windows_probe {
                 .parent()
                 .and_then(Path::parent)
                 .ok_or("missing target profile")?
-                .join("nyatidraw-desktop.exe")
+                .join("nyatidraw-gpui-desktop.exe")
         };
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?

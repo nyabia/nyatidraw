@@ -1,19 +1,10 @@
 //! Windows child-HWND host for the native WGPU drawing surface.
 //!
-//! Dioxus Desktop owns the parent `WebView` and editor chrome. This child window
-//! sits above the `WebView` only inside the canvas rectangle, receives raw
-//! `WM_POINTER` and mouse messages, and presents the existing GPU drawing engine.
+//! GPUI owns the parent/editor chrome, while the child receives native pointer
+//! and mouse input. The render actor presents through `DirectComposition`.
 
-use std::{
-    ffi::c_void,
-    num::NonZeroIsize,
-    rc::Rc,
-    sync::{Arc, Mutex},
-};
+use std::{ffi::c_void, rc::Rc, sync::Arc};
 
-use raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
-};
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -34,15 +25,15 @@ use windows::{
         UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         UI::WindowsAndMessaging::{
             CREATESTRUCTW, CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-            DestroyWindow, GA_ROOT, GWLP_HINSTANCE, GWLP_USERDATA, GetAncestor, GetClientRect,
-            GetForegroundWindow, GetMessageExtraInfo, GetMessagePos, GetMessageTime, GetParent,
-            GetWindowLongPtrW, HWND_BOTTOM, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG,
-            PEN_FLAG_BARREL, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, PostMessageW, RegisterClassW,
-            SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW, SetWindowPos,
-            ShowWindow, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-            WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-            WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
-            WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
+            DestroyWindow, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClientRect, GetForegroundWindow,
+            GetMessageExtraInfo, GetMessagePos, GetMessageTime, GetParent, GetWindowLongPtrW,
+            HWND_BOTTOM, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, PEN_FLAG_BARREL,
+            POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNA,
+            SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ACTIVATEAPP,
+            WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
+            WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
             WM_POINTERUP, WM_POINTERUPDATE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD,
             WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
         },
@@ -63,11 +54,6 @@ mod palm_rejection;
 mod picker_overlay;
 mod present_trace;
 
-pub(crate) fn composition_host_enabled() -> bool {
-    crate::GPUI_SHELL
-        || std::env::var_os("NAYATI_COMPOSITION_HOST").is_some_and(|value| value == "1")
-}
-
 const WM_NAYATI_REDRAW: u32 = WM_APP + 0x4e1;
 // 0x4e2 belongs to the single-instance activation inbox.
 const WM_NAYATI_CLOSE: u32 = WM_APP + 0x4e3;
@@ -86,20 +72,10 @@ pub(crate) struct DesktopCanvasHandle {
 }
 
 impl DesktopCanvasHandle {
-    #[cfg(feature = "legacy-ui")]
-    #[cfg_attr(
-        feature = "gpui",
-        allow(dead_code, reason = "Only the legacy shell uses this adapter.")
-    )]
-    pub(crate) fn input_router_hwnd(&self) -> isize {
-        self.hwnd.0 as isize
-    }
     pub(crate) fn create(
         parent: HWND,
-        parent_anchor: Option<std::sync::Weak<dyn Send + Sync>>,
         live_ink: &LiveInkBridge,
         instance: PrimaryInstance,
-        exit_host: Option<&Mutex<Option<RenderHost>>>,
     ) -> Result<Self, String> {
         register_canvas_class()?;
 
@@ -112,11 +88,7 @@ impl DesktopCanvasHandle {
         // adopted state belongs to the HWND until WM_NCDESTROY reclaims it.
         let hwnd = match unsafe {
             CreateWindowExW(
-                if composition_host_enabled() {
-                    WS_EX_NOREDIRECTIONBITMAP
-                } else {
-                    WINDOW_EX_STYLE::default()
-                },
+                WS_EX_NOREDIRECTIONBITMAP,
                 w!("NyatiDrawWgpuCanvas"),
                 w!(""),
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
@@ -140,7 +112,7 @@ impl DesktopCanvasHandle {
         // WM_NCCREATE before CreateWindowExW returned.
         let state = unsafe { canvas_state(hwnd) }
             .ok_or_else(|| "child canvas state was not installed".to_owned())?;
-        let host = RenderHost::new(parent_anchor, hwnd.0 as isize, live_ink.clone());
+        let host = RenderHost::new(hwnd.0 as isize, live_ink.clone());
         state.host = Some(host.clone());
 
         state.activation.attach_windows(parent, hwnd);
@@ -176,11 +148,6 @@ impl DesktopCanvasHandle {
                 )
             };
         }));
-        if let Some(exit_host) = exit_host {
-            *exit_host
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host.clone());
-        }
         unsafe { SetTimer(Some(hwnd), CLOSE_TIMER, 50, None) };
         state.resize(hwnd);
         state.raw_mouse_hook = match nyatidraw_input_platform::WindowsRawMouseHook::install(
@@ -261,8 +228,7 @@ impl DesktopCanvasHandle {
         }
         self.live_ink
             .set_canvas_client_css_origin(Some([f64::from(x) / scale, f64::from(y) / scale]));
-        // The region-shaped web input sink stays above this child; the parent
-        // DirectComposition visual draws web chrome above both HWNDs.
+        // Keep the input child behind GPUI's other child windows.
         // SAFETY: the child HWND is owned by this desktop window.
         let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNA) };
         if let Some(state) = unsafe { canvas_state(self.hwnd) } {
@@ -271,7 +237,6 @@ impl DesktopCanvasHandle {
         }
     }
 
-    #[cfg(feature = "gpui")]
     pub(crate) fn set_protected_touch_bounds(&self, bounds: Vec<[i32; 4]>) {
         // SAFETY: GPUI updates its owned child HWND on the UI thread.
         if let Some(state) = unsafe { canvas_state(self.hwnd) } {
@@ -279,12 +244,10 @@ impl DesktopCanvasHandle {
         }
     }
 
-    #[cfg(feature = "gpui")]
     pub(crate) fn request_backdrop(&self, request: crate::render_host::BackdropRequest) {
         self.lifetime.0.request_backdrop(request);
     }
 
-    #[cfg(feature = "gpui")]
     pub(crate) fn hide_for_overlay(&self) {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 
@@ -297,14 +260,19 @@ impl DesktopCanvasHandle {
         if !self.live_ink.is_closing() {
             unsafe {
                 windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                    self.hwnd, WM_NAYATI_CANCEL_INPUT, None, None,
+                    self.hwnd,
+                    WM_NAYATI_CANCEL_INPUT,
+                    None,
+                    None,
                 );
             }
         }
         // Hiding the HWND alone need not transfer keyboard focus to GPUI.
         // Do not take focus from another window or another application.
         unsafe {
-            if GetFocus() == self.hwnd && let Ok(parent) = GetParent(self.hwnd) {
+            if GetFocus() == self.hwnd
+                && let Ok(parent) = GetParent(self.hwnd)
+            {
                 let _ = SetFocus(Some(parent));
             }
         }
@@ -319,27 +287,15 @@ impl DesktopCanvasHandle {
         }
         // SAFETY: hiding a live or already-destroyed child is harmless.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
-        if composition_host_enabled()
-            && let Some(state) = unsafe { canvas_state(self.hwnd) }
-        {
+        if let Some(state) = unsafe { canvas_state(self.hwnd) } {
             state.resize(self.hwnd);
         }
     }
 
-    #[cfg(feature = "gpui")]
-    #[cfg_attr(
-        feature = "legacy-ui",
-        allow(dead_code, reason = "Only the GPUI shell wakes commands directly.")
-    )]
     pub(crate) fn wake_for_command(&self) {
         self.lifetime.0.wake();
     }
 
-    #[cfg(feature = "gpui")]
-    #[cfg_attr(
-        feature = "legacy-ui",
-        allow(dead_code, reason = "Only the GPUI shell forwards dock drags.")
-    )]
     pub(crate) fn set_dock_drag(&self, active: bool) {
         // SAFETY: the GPUI host calls on the owning window thread, outside canvas dispatch.
         if let Some(state) = unsafe { canvas_state(self.hwnd) } {
@@ -348,18 +304,6 @@ impl DesktopCanvasHandle {
                 state.clear_pen_hover();
             }
         }
-    }
-
-    #[cfg(feature = "legacy-ui")]
-    #[cfg_attr(
-        feature = "gpui",
-        allow(dead_code, reason = "Only the legacy shell uses this adapter.")
-    )]
-    pub(crate) fn repaint_underlay(&self) {
-        // A changed web input region can invalidate the swapchain's visible
-        // area even if canvas bounds stayed fixed. A fully covered child may
-        // never receive WM_PAINT, so wake the actor directly (still coalesced).
-        self.lifetime.0.wake();
     }
 
     pub(crate) fn open_path(&self, path: std::path::PathBuf) -> Result<(), String> {
@@ -467,11 +411,10 @@ unsafe extern "system" fn close_wnd_proc(
     }
     // SAFETY: only this parent subclass owns data, until WM_NCDESTROY above.
     let state = unsafe { &*(data as *const CloseWindowState) };
-    if crate::GPUI_SHELL
-        && let Some(result) =
-            state
-                .palm
-                .filter(palm_rejection::TouchTarget::Editor(hwnd), message, wparam)
+    if let Some(result) =
+        state
+            .palm
+            .filter(palm_rejection::TouchTarget::Editor(hwnd), message, wparam)
     {
         return result;
     }
@@ -566,13 +509,11 @@ fn register_canvas_class() -> Result<(), String> {
 }
 
 struct CanvasWindowState {
-    #[cfg(feature = "gpui")]
     dock_drag: bool,
     overlay_hidden: bool,
     raw_mouse_hook: Option<nyatidraw_input_platform::WindowsRawMouseHook>,
     live_ink: LiveInkBridge,
-    // The HWND owns the single-instance guard for its full lifetime. Dioxus
-    // drops its one-shot window configuration immediately after construction.
+    // The HWND owns the single-instance guard for its full lifetime.
     _instance: PrimaryInstance,
     activation: ActivationInbox,
     viewport: WindowsViewportInput,
@@ -591,7 +532,6 @@ impl CanvasWindowState {
     fn new(live_ink: LiveInkBridge, instance: PrimaryInstance) -> Self {
         let activation = instance.inbox();
         Self {
-            #[cfg(feature = "gpui")]
             dock_drag: false,
             overlay_hidden: false,
             raw_mouse_hook: None,
@@ -705,9 +645,6 @@ impl CanvasWindowState {
     fn poll_close(&mut self, hwnd: HWND) {
         if self.reopening && !self.live_ink.is_closing() {
             self.reopening = false;
-            if !crate::GPUI_SHELL {
-                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
-            }
             return;
         }
         match self.live_ink.close_status() {
@@ -953,9 +890,8 @@ unsafe extern "system" fn canvas_wnd_proc(
         message,
         WM_NAYATI_CLOSE | WM_NAYATI_CANCEL_INPUT | WM_KILLFOCUS
     ) {
-        // The web visual is above the canvas now, so keep its last frame
-        // visible behind the close dialog. Release only our capture, before
-        // borrowing state because the API can synchronously reenter here.
+        // Keep the last frame visible behind the close dialog. Release only
+        // our capture, before borrowing state because the API can reenter.
         if unsafe { GetCapture() } == hwnd {
             let _ = unsafe { ReleaseCapture() };
         }
@@ -970,7 +906,6 @@ unsafe extern "system" fn canvas_wnd_proc(
             return result;
         }
         match message {
-            #[cfg(feature = "gpui")]
             windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST if state.dock_drag => {
                 // HTTRANSPARENT lets GPUI receive the drop through the drawing surface.
                 return LRESULT(-1);
@@ -1797,50 +1732,11 @@ fn current_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> 
     }
 }
 
-fn canvas_instance() -> Result<wgpu::Instance, String> {
-    let mut descriptor = wgpu::InstanceDescriptor::default();
-    if let Some(backend) = std::env::var_os("NAYATI_GPU_BACKEND") {
-        descriptor.backends = match backend.to_str() {
-            Some("vulkan") => wgpu::Backends::VULKAN,
-            Some("dx12") => wgpu::Backends::DX12,
-            _ => return Err("NAYATI_GPU_BACKEND must be vulkan or dx12".into()),
-        };
-    }
-    if composition_host_enabled() {
-        if !descriptor.backends.contains(wgpu::Backends::DX12) {
-            return Err(
-                "Windows DirectComposition canvas presentation requires the dx12 backend".into(),
-            );
-        }
-        descriptor.backends = wgpu::Backends::DX12;
-    }
-    Ok(wgpu::Instance::new(&descriptor))
-}
-
-fn hwnd_surface(instance: &wgpu::Instance, hwnd: HWND) -> Result<wgpu::Surface<'static>, String> {
-    let mut raw_window =
-        Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("child HWND is null")?);
-    // SAFETY: the parent subclass drains the render actor before destroying
-    // this child. Its HWND and HINSTANCE stay valid for the surface lifetime.
-    raw_window.hinstance = NonZeroIsize::new(unsafe { GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) });
-    if raw_window.hinstance.is_none() {
-        return Err("child HWND has no HINSTANCE".into());
-    }
-    // SAFETY: both handles remain valid for the actor-owned surface lifetime.
-    unsafe {
-        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle: RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
-            raw_window_handle: RawWindowHandle::Win32(raw_window),
-        })
-    }
-    .map_err(|error| format!("create WGPU child surface: {error}"))
-}
-
 pub(crate) struct CanvasSurfaceRenderer {
     _instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     // Drop the surface before releasing its composition target and COM apartment.
-    composition: Option<composition_surface::CompositionSurface>,
+    composition: composition_surface::CompositionSurface,
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     pub(crate) config: wgpu::SurfaceConfiguration,
@@ -1870,23 +1766,15 @@ impl CanvasSurfaceRenderer {
     }
 
     pub(crate) fn new(hwnd: HWND, live_ink: LiveInkBridge) -> Result<Self, String> {
-        let instance = canvas_instance()?;
-        let composition = if composition_host_enabled() {
-            // SAFETY: this actor holds the child's strong parent lifetime anchor.
-            let parent = unsafe { GetParent(hwnd) }
-                .map_err(|error| format!("find canvas composition parent: {error}"))?;
-            Some(composition_surface::CompositionSurface::new(
-                parent,
-                crate::GPUI_SHELL,
-            )?)
-        } else {
-            None
-        };
-        let surface = if let Some(owner) = &composition {
-            owner.create_surface(&instance)?
-        } else {
-            hwnd_surface(&instance, hwnd)?
-        };
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..Default::default()
+        });
+        // SAFETY: the parent destroys this HWND only after the render actor retires.
+        let parent = unsafe { GetParent(hwnd) }
+            .map_err(|error| format!("find canvas composition parent: {error}"))?;
+        let composition = composition_surface::CompositionSurface::new(parent)?;
+        let surface = composition.create_surface(&instance)?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
@@ -1973,25 +1861,17 @@ impl CanvasSurfaceRenderer {
 
     fn configure_surface(&self) -> Result<(), String> {
         self.surface.configure(&self.device, &self.config);
-        if let Some(owner) = &self.composition {
-            owner.commit()?;
-        }
-        Ok(())
+        self.composition.commit()
     }
 
     fn try_resize_geometry(&mut self, geometry: Geometry) -> Result<(), String> {
         self.origin = geometry.origin;
-        let composition_changed = if let Some(owner) = &mut self.composition {
-            let changed = owner.geometry(geometry)?;
-            if !geometry.visible || geometry.width == 0 || geometry.height == 0 {
-                owner.commit()?;
-                self.configured = false;
-                return Ok(());
-            }
-            changed
-        } else {
-            false
-        };
+        let composition_changed = self.composition.geometry(geometry)?;
+        if !geometry.visible || geometry.width == 0 || geometry.height == 0 {
+            self.composition.commit()?;
+            self.configured = false;
+            return Ok(());
+        }
         let Geometry {
             width,
             height,
@@ -2000,8 +1880,8 @@ impl CanvasSurfaceRenderer {
             ..
         } = geometry;
         if self.configured && self.geometry_epoch == epoch {
-            if composition_changed && let Some(owner) = &self.composition {
-                owner.commit()?;
+            if composition_changed {
+                self.composition.commit()?;
             }
             return Ok(());
         }
@@ -2013,10 +1893,6 @@ impl CanvasSurfaceRenderer {
         }
         self.geometry_epoch = epoch;
         self.canvas.set_geometry_epoch(epoch);
-        if width == 0 || height == 0 {
-            self.configured = false;
-            return Ok(());
-        }
         self.config.width = width;
         self.config.height = height;
         self.scale = scale;
@@ -2097,14 +1973,22 @@ impl CanvasSurfaceRenderer {
             }
         };
         drop(acquire_timing);
+        self.present_display(frame, &display);
+        Ok(())
+    }
+
+    fn present_display(
+        &mut self,
+        frame: wgpu::SurfaceTexture,
+        display: &crate::native_canvas::RenderedCanvas,
+    ) {
+        use crate::performance::{FrameMark, Span, Stage, frame_mark};
         let present_timing = Span::new(Stage::SurfacePresent);
         frame_mark(FrameMark::PresentBegin);
         let target = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let picker = if crate::GPUI_SHELL
-            && let Some(snapshot) = self.live_ink.picker_snapshot()
-        {
+        let picker = if let Some(snapshot) = self.live_ink.picker_snapshot() {
             let overlay = self.picker.get_or_insert_with(|| {
                 picker_overlay::PickerOverlay::new(&self.device, &self.presenter)
             });
@@ -2138,7 +2022,7 @@ impl CanvasSurfaceRenderer {
         self.presenter.set_brush_cursor(&self.queue, brush_cursor);
         self.presenter
             .present(&self.device, &self.queue, &display.texture, &target, picker);
-        self.trace_present(&frame, &display);
+        self.trace_present(&frame, display);
         frame.present();
         self.mask_present_trace
             .after_present(&self.device, &self.live_ink);
@@ -2172,7 +2056,6 @@ impl CanvasSurfaceRenderer {
                 self.config.height,
             );
         }
-        Ok(())
     }
 
     pub(crate) fn clear_retained_frame(&mut self) {

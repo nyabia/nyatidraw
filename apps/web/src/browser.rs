@@ -5,7 +5,7 @@ use web_sys::HtmlCanvasElement;
 #[wasm_bindgen(module = "/src/browser.js")]
 extern "C" {
     #[wasm_bindgen(js_name = mountCanvas)]
-    pub fn mount_canvas();
+    pub fn mount_canvas() -> Function;
     #[wasm_bindgen(js_name = monotonicNow)]
     pub fn monotonic_now() -> f64;
     #[wasm_bindgen(js_name = recordWork)]
@@ -13,7 +13,7 @@ extern "C" {
     #[wasm_bindgen(js_name = backgroundTurn)]
     pub fn background_turn(delay_ms: f64) -> Promise;
     #[wasm_bindgen(js_name = bindCanvas)]
-    pub fn bind_canvas(canvas: &HtmlCanvasElement, callback: &Function);
+    pub fn bind_canvas(canvas: &HtmlCanvasElement, callback: &Function) -> Function;
     #[wasm_bindgen(js_name = isHosted)]
     pub fn is_hosted() -> bool;
     #[wasm_bindgen(js_name = embedPrefersHistory)]
@@ -71,8 +71,6 @@ extern "C" {
     pub fn pick_file(png_only: bool) -> Promise;
     #[wasm_bindgen(js_name = setModalOpen)]
     pub fn set_modal_open(open: bool);
-    #[wasm_bindgen(js_name = focusModal)]
-    pub fn focus_modal();
     #[wasm_bindgen(js_name = setCanvasInputMode)]
     pub fn set_canvas_input_mode(mode: &str);
 

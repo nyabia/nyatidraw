@@ -60,7 +60,7 @@ Web Locks를 지원하는 최신 브라우저가 필요합니다. 데스크톱 �
 
 ## 개발
 
-Windows에서는 저장소의 Rust 도구 모음과 Visual Studio C++ 빌드 도구를 사용합니다.
+Windows와 웹 모두 GPUI 편집기 하나만 빌드합니다. Windows에서는 저장소의 Rust 도구 모음과 Visual Studio C++ 빌드 도구를 사용합니다.
 
 ```powershell
 cargo run --locked -p nyatidraw-desktop

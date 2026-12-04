@@ -8,14 +8,15 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncApp, Bounds, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, px, size,
+    AnyElement, App, AppContext as _, AsyncApp, Bounds, Entity, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, px, size,
 };
 use nyatidraw_api::{
     EditCommand, EditorCommand, LayerId, ProjectCommand, Revision, TransformCommand, UiProjection,
 };
 use nyatidraw_editor_gpui::{EditorHost, EditorView, FileAction};
+use nyatidraw_editor_ui::layout_store::PanelHeights;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 
@@ -33,7 +34,7 @@ pub(crate) fn launch(instance: PrimaryInstance) -> Result<(), String> {
         gpui_kit::init(cx);
         let live_ink = LiveInkBridge::with_capacity(512, LayerId(1));
         crate::updates::initialize(live_ink.clone());
-        live_ink.enable_layout_persistence();
+        let legacy_heights = live_ink.enable_layout_persistence();
         let display_id = pointer_display(cx);
         let options = WindowOptions {
             display_id,
@@ -50,28 +51,9 @@ pub(crate) fn launch(instance: PrimaryInstance) -> Result<(), String> {
         };
         let mut startup_error = None;
         let opened = cx.open_window(options, |window, cx| {
-            let content: gpui_kit::AnyView = match WindowsHost::new(window, cx, live_ink, instance)
-            {
-                Ok(host) => {
-                    let host = Rc::new(host);
-                    let (sender, receiver) = async_channel::bounded(1);
-                    host.ink.set_ui_notifier(Arc::new(move || {
-                        let _ = sender.try_send(());
-                    }));
-                    let editor = cx.new(|cx| EditorView::new(host.clone(), window, cx));
-                    let weak_editor = editor.downgrade();
-                    cx.spawn(async move |cx| {
-                        while receiver.recv().await.is_ok() {
-                            if weak_editor.update(cx, |_, cx| cx.notify()).is_err() {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
-                    host.canvas.start_render_worker();
-                    println!("desktop-shell event=gpui-editor-ready");
-                    editor.into()
-                }
+            let host = WindowsHost::new(window, cx, live_ink, instance, legacy_heights);
+            let content: gpui_kit::AnyView = match host {
+                Ok(host) => Rc::new(host).start(window, cx).into(),
                 Err(reason) => {
                     startup_error = Some(reason);
                     cx.new(|_| gpui_kit::Empty).into()
@@ -130,7 +112,7 @@ struct WindowsHost {
     navigator: RefCell<NavigatorImages>,
     palette: PalettePreferences,
     pins: Cell<Pins>,
-    legacy_heights: Cell<Option<nyatidraw_editor_ui::layout_store::PanelHeights>>,
+    legacy_heights: Cell<Option<PanelHeights>>,
 }
 
 #[derive(Default)]
@@ -230,6 +212,7 @@ impl WindowsHost {
         cx: &App,
         ink: LiveInkBridge,
         instance: PrimaryInstance,
+        legacy_heights: Option<PanelHeights>,
     ) -> Result<Self, String> {
         let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)
             .map_err(|e| e.to_string())?
@@ -245,11 +228,11 @@ impl WindowsHost {
             eprintln!("desktop-input event=raw-mouse-registration-unavailable reason={reason}");
             None
         });
-        let canvas = DesktopCanvasHandle::create(parent, None, &ink, instance, None)?;
+        let canvas = DesktopCanvasHandle::create(parent, &ink, instance)?;
         let notify_ink = ink.clone();
         let (palette, pins) = PalettePreferences::open(Arc::new(move || notify_ink.notify_ui()));
         Ok(Self {
-            legacy_heights: Cell::new(ink.take_legacy_panel_heights()),
+            legacy_heights: Cell::new(legacy_heights),
             ink,
             canvas,
             _raw_mouse: raw_mouse,
@@ -264,6 +247,26 @@ impl WindowsHost {
             palette,
             pins: Cell::new(pins),
         })
+    }
+
+    fn start(self: Rc<Self>, window: &mut Window, cx: &mut App) -> Entity<EditorView> {
+        let (sender, receiver) = async_channel::bounded(1);
+        self.ink.set_ui_notifier(Arc::new(move || {
+            let _ = sender.try_send(());
+        }));
+        let editor = cx.new(|cx| EditorView::new(self.clone(), window, cx));
+        let weak_editor = editor.downgrade();
+        cx.spawn(async move |cx| {
+            while receiver.recv().await.is_ok() {
+                if weak_editor.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.canvas.start_render_worker();
+        println!("desktop-shell event=gpui-editor-ready");
+        editor
     }
 
     fn select_file(&self, action: FileAction) -> Result<(), String> {
@@ -552,7 +555,7 @@ impl EditorHost for WindowsHost {
         self.ink.abandon_command_receipt(id);
     }
 
-    fn take_legacy_panel_heights(&self) -> Option<nyatidraw_editor_ui::layout_store::PanelHeights> {
+    fn take_legacy_panel_heights(&self) -> Option<PanelHeights> {
         self.legacy_heights.take()
     }
 

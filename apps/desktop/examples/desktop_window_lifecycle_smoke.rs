@@ -99,7 +99,7 @@ mod windows_probe {
                 .parent()
                 .and_then(Path::parent)
                 .ok_or("missing target profile")?
-                .join("nyatidraw-desktop.exe")
+                .join("nyatidraw-gpui-desktop.exe")
         };
         Ok(path.canonicalize()?)
     }
@@ -463,7 +463,6 @@ mod windows_probe {
             }
             command
                 .env("NAYATI_LAYOUT_PATH", directory.join("layout.state"))
-                .env("WEBVIEW2_USER_DATA_FOLDER", directory.join("webview"))
                 .arg(if label == "zero-byte-seed" {
                     directory.join(PROJECT).with_extension("png")
                 } else {

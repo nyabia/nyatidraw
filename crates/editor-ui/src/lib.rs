@@ -1,6 +1,5 @@
 pub mod brush_preview;
 pub mod canvas_size;
-mod host;
 pub mod layout_codec;
 pub mod layout_store;
 mod mask_preview;
@@ -8,10 +7,7 @@ pub mod palette;
 pub mod picker_loupe;
 pub mod preview;
 pub mod workspace_appearance;
-pub use host::{ExportStatus, PalettePins, UiBackend};
-
-#[cfg(feature = "chrome")]
-include!("chrome.rs");
+pub use palette::PalettePins;
 
 #[must_use]
 pub fn can_begin_transform(projection: &nyatidraw_api::UiProjection) -> bool {
@@ -34,7 +30,10 @@ pub fn can_begin_transform(projection: &nyatidraw_api::UiProjection) -> bool {
 
 #[must_use]
 pub fn reject_label(reason: nyatidraw_api::CommandRejectReason) -> &'static str {
-    use nyatidraw_api::CommandRejectReason::*;
+    use nyatidraw_api::CommandRejectReason::{
+        CommandQueueBusy, InvalidLayerMove, InvalidLayout, InvalidViewport, LayerLocked,
+        RevisionExhausted, StaleProjection, UnknownLayer, UnsupportedCommand, WorkspaceFailed,
+    };
     match reason {
         StaleProjection { .. } => "화면 상태가 바뀌었습니다. 다시 시도하세요",
         UnknownLayer => "레이어를 찾을 수 없습니다",

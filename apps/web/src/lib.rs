@@ -1,4 +1,4 @@
-#![cfg(all(target_arch = "wasm32", feature = "gpui-host"))]
+#![cfg(target_arch = "wasm32")]
 
 mod adapter;
 mod browser;

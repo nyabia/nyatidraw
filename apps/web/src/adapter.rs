@@ -1,4 +1,3 @@
-use crate::model_state::ReadableExt;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 
 use nyatidraw_api::{
@@ -7,7 +6,6 @@ use nyatidraw_api::{
     Revision, ToolCommand, UiProjection, ViewportCommand, ViewportProjection, WorkspaceProjection,
 };
 use nyatidraw_editor_ui::{
-    UiBackend,
     layout_store::PanelHeights,
     preview::{LayerThumbnailSnapshot, NavigatorSnapshot, NavigatorViewport},
     workspace_appearance::WorkspaceAppearance,
@@ -26,7 +24,7 @@ struct Preferences {
     pressure_preset: PressurePreset,
     pressure_writable: bool,
     dock: DockTree,
-    heights: PanelHeights,
+    heights: Option<PanelHeights>,
     appearance: WorkspaceAppearance,
     pins: [Option<[u8; 4]>; 10],
     pencil: PencilTemplate,
@@ -143,7 +141,9 @@ impl Preferences {
                 {
                     return None;
                 }
-                self.heights.values.copy_from_slice(&entries);
+                let mut heights = PanelHeights::default();
+                heights.values.copy_from_slice(&entries);
+                self.heights = Some(heights);
             }
             "appearance" => {
                 let (check, hex) = value.split_once(':')?;
@@ -184,7 +184,7 @@ struct LayerPreviewInput {
 impl WebUiBackend {
     pub fn new(editor: &Editor) -> Rc<Self> {
         Rc::new(Self {
-            editor: *editor,
+            editor: editor.clone(),
             preferences: RefCell::new(Preferences::load(editor)),
             previews: RefCell::default(),
         })
@@ -679,7 +679,7 @@ impl WebUiBackend {
                 if *project_epoch != self.project_epoch() {
                     return Err("그림이 바뀌었습니다. 다시 내보내주세요.".into());
                 }
-                crate::sprite_export::download(self.editor, *columns);
+                crate::sprite_export::download(self.editor.clone(), *columns);
             }
         }
         Ok(())
@@ -691,12 +691,12 @@ impl WebUiBackend {
     }
 }
 
-impl UiBackend for WebUiBackend {
-    fn canvas_input_mode(&self) -> CanvasInputMode {
+impl WebUiBackend {
+    pub(crate) fn canvas_input_mode(&self) -> CanvasInputMode {
         self.preferences.borrow().canvas_input_mode
     }
 
-    fn set_canvas_input_mode(&self, mode: CanvasInputMode) -> Result<(), String> {
+    pub(crate) fn set_canvas_input_mode(&self, mode: CanvasInputMode) -> Result<(), String> {
         if !self.preferences.borrow().input_mode_writable {
             return Err("저장된 입력 설정을 읽지 못해 원본을 보존합니다".into());
         }
@@ -707,11 +707,11 @@ impl UiBackend for WebUiBackend {
         self.editor.refresh();
         Ok(())
     }
-    fn pressure_preset(&self) -> PressurePreset {
+    pub(crate) fn pressure_preset(&self) -> PressurePreset {
         self.preferences.borrow().pressure_preset
     }
 
-    fn set_pressure_preset(&self, preset: PressurePreset) -> Result<(), String> {
+    pub(crate) fn set_pressure_preset(&self, preset: PressurePreset) -> Result<(), String> {
         if !self.preferences.borrow().pressure_writable {
             return Err("저장된 펜 필압 설정을 읽지 못해 원본을 보존합니다".into());
         }
@@ -724,7 +724,7 @@ impl UiBackend for WebUiBackend {
         self.editor.refresh();
         Ok(())
     }
-    fn protocol_snapshot(&self) -> (UiProjection, Option<EventEnvelope>) {
+    pub(crate) fn protocol_snapshot(&self) -> (UiProjection, Option<EventEnvelope>) {
         self.restore_project_tool();
         let mut projection = UiProjection::empty();
         projection.document_title = "NyatiDraw Web · 실험판".into();
@@ -807,7 +807,7 @@ impl UiBackend for WebUiBackend {
         (projection, event)
     }
 
-    fn supports_command(&self, command: &EditorCommand) -> bool {
+    pub(crate) fn supports_command(&self, command: &EditorCommand) -> bool {
         use EditorCommand as C;
         match command {
             C::History(HistoryCommand::Undo) => {
@@ -832,7 +832,7 @@ impl UiBackend for WebUiBackend {
         clippy::too_many_lines,
         reason = "one bounded semantic command dispatch"
     )]
-    fn push_editor_command(
+    pub(crate) fn push_editor_command(
         &self,
         based_on: Revision,
         command: EditorCommand,
@@ -946,10 +946,10 @@ impl UiBackend for WebUiBackend {
         Ok(())
     }
 
-    fn project_epoch(&self) -> u64 {
+    pub(crate) fn project_epoch(&self) -> u64 {
         self.editor.read(|r| r.project_epoch).unwrap_or(0)
     }
-    fn navigator_snapshot(&self) -> NavigatorSnapshot {
+    pub(crate) fn navigator_snapshot(&self) -> NavigatorSnapshot {
         self.update_previews();
         let mut snapshot = self.previews.borrow().navigator.clone();
         snapshot.viewport = self.editor.read(|runtime| {
@@ -976,35 +976,25 @@ impl UiBackend for WebUiBackend {
         });
         snapshot
     }
-    fn layer_thumbnail_snapshot(&self) -> LayerThumbnailSnapshot {
+    pub(crate) fn layer_thumbnail_snapshot(&self) -> LayerThumbnailSnapshot {
         self.update_previews();
         self.previews.borrow().layers.clone()
     }
-    fn frame_thumbnail_snapshot(&self) -> nyatidraw_editor_ui::preview::FrameThumbnailSnapshot {
+    pub(crate) fn frame_thumbnail_snapshot(
+        &self,
+    ) -> nyatidraw_editor_ui::preview::FrameThumbnailSnapshot {
         self.editor.frame_thumbnail_snapshot()
     }
-    fn request_frame_thumbnails(&self, frames: &[nyatidraw_api::FrameId]) {
+    pub(crate) fn request_frame_thumbnails(&self, frames: &[nyatidraw_api::FrameId]) {
         self.editor.request_frame_thumbnails(frames);
     }
-    fn panel_heights(&self) -> PanelHeights {
-        self.preferences.borrow().heights.clone()
+    pub(crate) fn take_legacy_panel_heights(&self) -> Option<PanelHeights> {
+        self.preferences.borrow_mut().heights.take()
     }
-    fn submit_panel_heights(&self, heights: &PanelHeights) {
-        self.preferences.borrow_mut().heights = heights.clone();
-        self.save_preference(
-            "heights",
-            &heights
-                .values
-                .iter()
-                .map(u16::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-    fn workspace_appearance(&self) -> WorkspaceAppearance {
+    pub(crate) fn workspace_appearance(&self) -> WorkspaceAppearance {
         self.preferences.borrow().appearance
     }
-    fn set_workspace_appearance(&self, appearance: WorkspaceAppearance) {
+    pub(crate) fn set_workspace_appearance(&self, appearance: WorkspaceAppearance) {
         self.preferences.borrow_mut().appearance = appearance;
         if let Some(runtime) = self.editor.runtime.peek().borrow_mut().as_mut() {
             runtime
@@ -1023,10 +1013,10 @@ impl UiBackend for WebUiBackend {
             ),
         );
     }
-    fn palette_pins(&self) -> [Option<[u8; 4]>; 10] {
+    pub(crate) fn palette_pins(&self) -> [Option<[u8; 4]>; 10] {
         self.preferences.borrow().pins
     }
-    fn save_palette_pins(&self, pins: [Option<[u8; 4]>; 10]) {
+    pub(crate) fn save_palette_pins(&self, pins: [Option<[u8; 4]>; 10]) {
         self.preferences.borrow_mut().pins = pins;
         self.save_preference(
             "pins",
@@ -1042,10 +1032,10 @@ impl UiBackend for WebUiBackend {
                 .join(":"),
         );
     }
-    fn now_millis(&self) -> f64 {
-        js_sys::Date::now()
-    }
-    fn preview_preset(&self, _projection: &UiProjection) -> nyatidraw_web_core::BrushPreset {
+    pub(crate) fn preview_preset(
+        &self,
+        _projection: &UiProjection,
+    ) -> nyatidraw_web_core::BrushPreset {
         self.editor
             .read(|r| r.document.brush_preset())
             .unwrap_or_else(|| WebDocument::default().brush_preset())

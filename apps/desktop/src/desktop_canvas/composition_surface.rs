@@ -24,17 +24,16 @@ pub(super) struct CompositionSurface {
 }
 
 impl CompositionSurface {
-    pub(super) fn new(parent: HWND, above_children: bool) -> Result<Self, String> {
+    pub(super) fn new(parent: HWND) -> Result<Self, String> {
         let apartment = ActorMta::new()?;
-        // SAFETY: the actor retains the parent HWND until its surface and all
-        // composition objects drop. GPUI owns the bottom target while the
-        // legacy WebView owns the top target; the canvas takes the other one.
+        // SAFETY: the parent HWND remains live until the actor retires its
+        // composition objects. GPUI owns the bottom target; use the top one.
         unsafe {
             let device: IDCompositionDesktopDevice =
                 DCompositionCreateDevice2(None::<&IUnknown>)
                     .map_err(|error| format!("create canvas composition device: {error}"))?;
             let target = device
-                .CreateTargetForHwnd(parent, above_children)
+                .CreateTargetForHwnd(parent, true)
                 .map_err(|error| format!("create parent canvas target: {error}"))?;
             let visual = device
                 .CreateVisual()
@@ -80,8 +79,7 @@ impl CompositionSurface {
         if self.geometry == Some(geometry) {
             return Ok(false);
         }
-        // SAFETY: every interface belongs to this actor's live device. The
-        // UI publishes physical parent-client coordinates, not CSS coordinates.
+        // SAFETY: every interface belongs to this actor's live device.
         unsafe {
             self.visual
                 .SetOffsetX2(geometry.origin[0] as f32)

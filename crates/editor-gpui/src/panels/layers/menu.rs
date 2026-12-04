@@ -184,17 +184,16 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if let Some(target) = self.panels.layer_interaction.correction {
-            if self
+        if let Some(target) = self.panels.layer_interaction.correction
+            && self
                 .projection
                 .edit
                 .color_adjustment
                 .as_ref()
                 .is_some_and(|edit| edit.target == target)
-            {
-                self.panels.layer_interaction.correction = None;
-                self.reveal_layer_correction(cx);
-            }
+        {
+            self.panels.layer_interaction.correction = None;
+            self.reveal_layer_correction(cx);
         }
         if !std::mem::take(&mut self.panels.layer_interaction.menu.as_mut()?.anchored) {
             self.dismiss_layer_menu(false, window, cx);

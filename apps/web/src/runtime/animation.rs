@@ -1,4 +1,3 @@
-use crate::model_state::ReadableExt;
 use nyatidraw_api::{AnimationCommand, AnimationProjection, FrameId};
 use nyatidraw_web_core::CanvasUpdate;
 
@@ -10,7 +9,7 @@ pub(super) struct Playback {
 }
 
 impl Editor {
-    pub fn animation_command(self, command: AnimationCommand) -> Result<(), String> {
+    pub fn animation_command(&self, command: AnimationCommand) -> Result<(), String> {
         let cell = self.runtime.peek().clone();
         let persist = {
             let mut borrow = cell.borrow_mut();

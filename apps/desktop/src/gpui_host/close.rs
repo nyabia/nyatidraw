@@ -1,7 +1,9 @@
 use gpui_kit::{
+    AnyElement, App, FocusHandle, Role, Window,
     component::{ActiveTheme, FocusTrapElement, button::Button},
+    div,
     prelude::*,
-    *,
+    px,
 };
 
 use super::{CloseStatus, WindowsHost};
@@ -11,6 +13,23 @@ pub(super) struct CloseScreen {
     recover: FocusHandle,
     previous: Option<FocusHandle>,
     failed: bool,
+}
+
+impl CloseScreen {
+    fn open(window: &mut Window, cx: &mut App) -> Self {
+        let previous = window.focused(cx);
+        let dialog = cx.focus_handle();
+        window.focus(&dialog, cx);
+        window.defer(cx, |_, _| {
+            println!("desktop-shell event=close-dialog-mounted");
+        });
+        Self {
+            dialog,
+            recover: cx.focus_handle(),
+            previous,
+            failed: false,
+        }
+    }
 }
 
 impl WindowsHost {
@@ -28,17 +47,7 @@ impl WindowsHost {
             return None;
         }
         self.backdrop.borrow_mut().clear(window, cx);
-        let focus = screen.get_or_insert_with(|| {
-            let dialog = cx.focus_handle();
-            let previous = window.focused(cx);
-            window.focus(&dialog, cx);
-            CloseScreen {
-                dialog,
-                recover: cx.focus_handle(),
-                previous,
-                failed: false,
-            }
-        });
+        let focus = screen.get_or_insert_with(|| CloseScreen::open(window, cx));
         let title = match &status {
             CloseStatus::SavingProject => "프로젝트 저장 중…",
             CloseStatus::Exporting => "PNG 내보내는 중…",

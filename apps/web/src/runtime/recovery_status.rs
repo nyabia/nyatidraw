@@ -1,5 +1,3 @@
-use crate::model_state::{ReadableExt, WritableExt};
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryStatus {
     Idle,
@@ -22,7 +20,7 @@ impl RecoveryStatus {
 }
 
 impl super::Editor {
-    pub(super) fn set_recovery_status(mut self, status: RecoveryStatus) {
+    pub(super) fn set_recovery_status(&self, status: RecoveryStatus) {
         if *self.recovery_status.peek() != status {
             self.recovery_status.set(status);
         }

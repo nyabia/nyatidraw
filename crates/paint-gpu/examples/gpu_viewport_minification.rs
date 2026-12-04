@@ -143,12 +143,12 @@ fn main() -> ProbeResult<()> {
 }
 
 fn require_fractional_coverage(device: &wgpu::Device, queue: &wgpu::Queue) -> ProbeResult<()> {
-    const SIZE: usize = 1024;
-    let mut diagonal = vec![255_u8; SIZE * SIZE * 4];
+    const SIZE: u32 = 1024;
+    let mut diagonal = vec![255_u8; usize::try_from(SIZE * SIZE * 4)?];
     for y in 0..SIZE {
         for x in 0..SIZE {
-            if ((y as f64 + 0.5) - (0.31 * (x as f64 + 0.5) + 280.0)).abs() < 2.0 {
-                let index = (y * SIZE + x) * 4;
+            if ((f64::from(y) + 0.5) - (0.31 * (f64::from(x) + 0.5) + 280.0)).abs() < 2.0 {
+                let index = usize::try_from((y * SIZE + x) * 4)?;
                 diagonal[index..index + 3].fill(0);
             }
         }
@@ -157,8 +157,8 @@ fn require_fractional_coverage(device: &wgpu::Device, queue: &wgpu::Queue) -> Pr
         ("checker", vec![0; diagonal.len()]),
         ("white_ink", diagonal),
     ] {
-        let mut scene = GpuCompositeScene::new(device, queue, [SIZE as u32; 2], tree()?)
-            .map_err(debug_error)?;
+        let mut scene =
+            GpuCompositeScene::new(device, queue, [SIZE; 2], tree()?).map_err(debug_error)?;
         scene
             .upload_layer_rgba8(LAYER, &source)
             .map_err(debug_error)?;
@@ -176,23 +176,33 @@ fn require_fractional_coverage(device: &wgpu::Device, queue: &wgpu::Queue) -> Pr
                 .map_err(debug_error)?
                 .ok_or("missing display")?
                 .pixels;
+            let footprint = view.zoom.recip();
+            let inverse_area = (footprint * footprint).recip();
             let (mut error, mut count) = (0.0, 0_u32);
             for y in 50..140 {
+                let y0 = (f64::from(y) - view.pan.y) / view.zoom;
+                let y1 = y0 + footprint;
+                if y0 < 0.0 || y1 >= f64::from(SIZE) {
+                    continue;
+                }
+                let rows = source_cell_range(SIZE, y0, y1);
                 for x in 80..175 {
                     let x0 = (f64::from(x) - view.pan.x) / view.zoom;
-                    let y0 = (f64::from(y) - view.pan.y) / view.zoom;
-                    let (x1, y1) = (x0 + 10.0, y0 + 10.0);
-                    if x0 < 0.0 || y0 < 0.0 || x1 >= SIZE as f64 || y1 >= SIZE as f64 {
+                    let x1 = x0 + footprint;
+                    if x0 < 0.0 || x1 >= f64::from(SIZE) {
                         continue;
                     }
                     let (mut expected, mut coverage) = (0.0, 0.0);
-                    for sy in y0.floor() as usize..y1.ceil() as usize {
-                        for sx in x0.floor() as usize..x1.ceil() as usize {
-                            let area = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0)
-                                * (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0)
-                                * 0.01;
-                            let index = (sy * SIZE + sx) * 4;
-                            let checker = if (sx / 16 + sy / 16) % 2 == 0 {
+                    let columns = source_cell_range(SIZE, x0, x1);
+                    for sy in rows.clone() {
+                        let cell_y = f64::from(sy);
+                        let overlap_y = (y1.min(cell_y + 1.0) - y0.max(cell_y)).max(0.0);
+                        for sx in columns.clone() {
+                            let cell_x = f64::from(sx);
+                            let overlap_x = (x1.min(cell_x + 1.0) - x0.max(cell_x)).max(0.0);
+                            let area = overlap_x * overlap_y * inverse_area;
+                            let index = usize::try_from((sy * SIZE + sx) * 4)?;
+                            let checker = if (sx / 16 + sy / 16).is_multiple_of(2) {
                                 0.72
                             } else {
                                 0.58
@@ -204,7 +214,7 @@ fn require_fractional_coverage(device: &wgpu::Device, queue: &wgpu::Queue) -> Pr
                         }
                     }
                     if label == "checker" || coverage > 0.01 {
-                        let index = ((y * DISPLAY[0] + x) * 4) as usize;
+                        let index = usize::try_from((y * DISPLAY[0] + x) * 4)?;
                         error += (f64::from(pixels[index]) - expected).abs();
                         count += 1;
                     }
@@ -226,6 +236,23 @@ fn require_fractional_coverage(device: &wgpu::Device, queue: &wgpu::Queue) -> Pr
         }
     }
     Ok(())
+}
+
+fn source_cell_range(size: u32, start: f64, end: f64) -> std::ops::Range<u32> {
+    // Search bounded integer edges; every u32 converts exactly to f64.
+    let edge_index = |edge| {
+        let (mut low, mut high) = (0, size);
+        while low < high {
+            let mid = u32::midpoint(low, high);
+            if f64::from(mid) < edge {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    };
+    edge_index(start.floor())..edge_index(end.ceil())
 }
 
 fn require_small_pages(device: &wgpu::Device, queue: &wgpu::Queue) -> ProbeResult<()> {

@@ -1,6 +1,6 @@
-use crate::PalettePins as Pins;
-
 const CAPACITY: usize = 10;
+
+pub type PalettePins = [Option<[u8; 4]>; CAPACITY];
 
 #[derive(Clone, Copy)]
 pub struct PaletteEntry {
@@ -18,12 +18,7 @@ pub struct Palette {
 
 impl Palette {
     #[must_use]
-    pub fn matches_recent(&self, incoming: &[[u8; 4]]) -> bool {
-        self.observed == incoming[..incoming.len().min(CAPACITY)]
-    }
-
-    #[must_use]
-    pub fn new(pins: Pins) -> Self {
+    pub fn new(pins: PalettePins) -> Self {
         Self {
             slots: pins.map(|pin| {
                 pin.map(|color| PaletteEntry {
@@ -108,7 +103,7 @@ impl Palette {
         }
     }
 
-    pub fn toggle_pin(&mut self, index: usize, color: [u8; 4]) -> Option<Pins> {
+    pub fn toggle_pin(&mut self, index: usize, color: [u8; 4]) -> Option<PalettePins> {
         let entry = self.slots.get_mut(index)?.as_mut()?;
         if entry.color != color {
             return None;

@@ -2,7 +2,7 @@
 //!
 //! The Windows adapter owns all Win32 interaction. Apps feed its emitted
 //! [`StylusSample`] values directly to their bounded input queue; this crate
-//! deliberately does not own an unbounded queue or update Dioxus state.
+//! deliberately does not own an unbounded queue or update UI state.
 
 // Unsafe operations are confined to the Windows adapters.
 

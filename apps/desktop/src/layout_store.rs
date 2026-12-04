@@ -1,7 +1,9 @@
 //! Process-wide workspace preferences; never part of a project transaction.
 use nyatidraw_api::DockTree;
-#[cfg(feature = "legacy-ui")]
-use nyatidraw_api::PanelKind;
+use nyatidraw_editor_ui::{
+    layout_codec::{decode, encode},
+    layout_store::PanelHeights,
+};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
@@ -11,8 +13,6 @@ use std::{
 };
 
 const MAX_BYTES: usize = 4096;
-#[cfg(feature = "legacy-ui")]
-pub(crate) use nyatidraw_editor_ui::layout_store::PANELS;
 
 pub(crate) fn settings_path() -> Option<PathBuf> {
     std::env::var_os("NAYATI_LAYOUT_PATH")
@@ -26,7 +26,6 @@ pub(crate) fn settings_path() -> Option<PathBuf> {
         })
 }
 
-#[cfg(any(feature = "legacy-ui", feature = "gpui"))]
 fn read_heights(path: &Path) -> std::io::Result<Option<[u16; 12]>> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -53,84 +52,9 @@ fn read_heights(path: &Path) -> std::io::Result<Option<[u16; 12]>> {
     Ok(Some(values))
 }
 
-/// Small workspace-only sizing preferences. Zero means use the content default.
-#[derive(Clone, PartialEq)]
-#[cfg(feature = "legacy-ui")]
-#[cfg_attr(
-    feature = "gpui",
-    allow(dead_code, reason = "The legacy shell stores per-panel heights.")
-)]
-pub(crate) struct PanelHeights {
-    values: [u16; 12],
-    writable: bool,
-}
-
-#[cfg(feature = "legacy-ui")]
-#[cfg_attr(
-    feature = "gpui",
-    allow(dead_code, reason = "The legacy shell stores per-panel heights.")
-)]
-impl PanelHeights {
-    pub(crate) fn load() -> Self {
-        let mut result = Self {
-            values: [0; 12],
-            writable: true,
-        };
-        let Some(path) = settings_path().map(|path| path.with_extension("heights")) else {
-            result.writable = false;
-            return result;
-        };
-        match read_heights(&path) {
-            Ok(Some(values)) => result.values = values,
-            Ok(None) => {}
-            Err(_) => result.writable = false,
-        }
-        if !result.writable {
-            eprintln!("native-layout event=height-load-failed existing-preferences-preserved");
-        }
-        result
-    }
-
-    pub(crate) fn get(&self, panel: PanelKind) -> Option<u16> {
-        PANELS
-            .iter()
-            .position(|value| *value == panel)
-            .map(|index| self.values[index])
-            .filter(|height| *height != 0)
-    }
-
-    pub(crate) fn set(&mut self, panel: PanelKind, height: u16) -> std::io::Result<()> {
-        if !self.writable || !(64..=4096).contains(&height) {
-            return Err(std::io::Error::other(
-                "panel height preferences unavailable",
-            ));
-        }
-        let mut values = self.values;
-        let index = PANELS
-            .iter()
-            .position(|value| *value == panel)
-            .ok_or_else(|| std::io::Error::other("unknown panel"))?;
-        values[index] = height;
-        self.values = values;
-        Ok(())
-    }
-
-    fn encode(&self) -> Vec<u8> {
-        let mut bytes = b"NYHIGH02".to_vec();
-        for value in self.values {
-            bytes.extend(value.to_le_bytes());
-        }
-        bytes
-    }
-}
-
-pub(crate) use nyatidraw_editor_ui::layout_codec::{decode, encode};
-
 pub(crate) struct LayoutStore {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
-    #[cfg(feature = "gpui")]
-    legacy_heights: Mutex<Option<nyatidraw_editor_ui::layout_store::PanelHeights>>,
 }
 
 struct Shared {
@@ -139,7 +63,6 @@ struct Shared {
 }
 struct State {
     latest: Vec<u8>,
-    pending_heights: Option<Vec<u8>>,
     pending_appearance: Option<Vec<u8>>,
     pending: bool,
     writing: bool,
@@ -147,73 +70,82 @@ struct State {
     notice: Option<String>,
 }
 
+fn legacy_panel_heights(
+    path: Option<&Path>,
+    saved: Option<&std::io::Result<Option<DockTree>>>,
+) -> Option<PanelHeights> {
+    if !matches!(saved, Some(Ok(None))) {
+        return None;
+    }
+    // Only an absent layout permits a one-time legacy heights import.
+    path.and_then(|path| {
+        if !std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        read_heights(&path.with_extension("heights"))
+            .ok()
+            .flatten()
+            .filter(|values| values.iter().any(|value| *value != 0))
+            .map(|values| PanelHeights { values })
+    })
+}
+
+fn initial_state(saved: Option<std::io::Result<Option<DockTree>>>) -> (Arc<Shared>, DockTree) {
+    let (tree, notice) = match saved {
+        Some(Ok(Some(tree))) => {
+            println!("native-layout event=loaded");
+            (tree, None)
+        }
+        Some(Ok(None)) => (DockTree::safe_default(), None),
+        Some(Err(error)) => {
+            eprintln!("native-layout event=recovered error={error}");
+            (
+                DockTree::safe_default(),
+                Some(
+                    "화면 배치를 읽지 못해 기본 배치로 열었습니다. 작품에는 영향이 없습니다."
+                        .into(),
+                ),
+            )
+        }
+        None => (
+            DockTree::safe_default(),
+            Some("화면 배치를 저장할 사용자 설정 경로가 없습니다.".into()),
+        ),
+    };
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State {
+            latest: encode(&tree),
+            pending_appearance: None,
+            pending: false,
+            writing: false,
+            stopping: false,
+            notice,
+        }),
+        changed: Condvar::new(),
+    });
+    (shared, tree)
+}
+
 impl LayoutStore {
-    pub(crate) fn open(notify: Arc<dyn Fn() + Send + Sync>) -> (Self, DockTree) {
+    pub(crate) fn open(
+        notify: Arc<dyn Fn() + Send + Sync>,
+    ) -> (Self, DockTree, Option<PanelHeights>) {
         // The explicit override keeps scratch acceptance away from user preferences.
         let path = settings_path();
         let saved = path.as_deref().map(load);
-        #[cfg(feature = "gpui")]
-        let legacy_heights = if matches!(&saved, Some(Ok(None))) {
-            // The legacy and GPUI trees share a format. Only absence proves there is
-            // no saved ratio layout to supersede these heights.
-            path.as_ref().and_then(|path| {
-                if !std::fs::symlink_metadata(path)
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                {
-                    return None;
-                }
-                read_heights(&path.with_extension("heights"))
-                    .ok()
-                    .flatten()
-                    .filter(|values| values.iter().any(|value| *value != 0))
-                    .map(|values| nyatidraw_editor_ui::layout_store::PanelHeights { values })
-            })
-        } else {
-            None
-        };
-        let (tree, notice) = match saved {
-            Some(Ok(Some(tree))) => {
-                println!("native-layout event=loaded");
-                (tree, None)
-            }
-            Some(Ok(None)) => (DockTree::safe_default(), None),
-            Some(Err(error)) => {
-                eprintln!("native-layout event=recovered error={error}");
-                (
-                    DockTree::safe_default(),
-                    Some(
-                        "화면 배치를 읽지 못해 기본 배치로 열었습니다. 작품에는 영향이 없습니다."
-                            .into(),
-                    ),
-                )
-            }
-            None => (
-                DockTree::safe_default(),
-                Some("화면 배치를 저장할 사용자 설정 경로가 없습니다.".into()),
-            ),
-        };
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                latest: encode(&tree),
-                pending_heights: None,
-                pending_appearance: None,
-                pending: false,
-                writing: false,
-                stopping: false,
-                notice,
-            }),
-            changed: Condvar::new(),
-        });
+        let legacy_heights = legacy_panel_heights(path.as_deref(), saved.as_ref());
+        let (shared, tree) = initial_state(saved);
         let task = shared.clone();
         let worker = std::thread::Builder::new().name("nyatidraw-layout".into()).spawn(move || {
             loop {
                 let mut state = task.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                while !state.pending && state.pending_heights.is_none() && state.pending_appearance.is_none() && !state.stopping {
+                while !state.pending && state.pending_appearance.is_none() && !state.stopping {
                     state = task.changed.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-                if !state.pending && state.pending_heights.is_none() && state.pending_appearance.is_none() { break; }
+                if !state.pending && state.pending_appearance.is_none() { break; }
                 let bytes = state.pending.then(|| state.latest.clone());
-                let heights = state.pending_heights.take();
                 let appearance = state.pending_appearance.take();
                 state.pending = false;
                 state.writing = true;
@@ -221,7 +153,6 @@ impl LayoutStore {
                 let result = path.as_deref().ok_or_else(|| std::io::Error::other("user settings path missing"))
                     .and_then(|path| {
                         if let Some(bytes) = &bytes { replace(path, bytes)?; }
-                        if let Some(heights) = &heights { replace(&path.with_extension("heights"), heights)?; }
                         if let Some(appearance) = &appearance { replace(&path.with_extension("appearance"), appearance)?; }
                         Ok(())
                     });
@@ -232,7 +163,7 @@ impl LayoutStore {
                     "화면 설정을 저장하지 못했습니다. 설정을 다시 변경해 재시도하세요. 작품 저장은 별개입니다.".into()
                 });
                 if state.notice.is_none() {
-                    println!("native-layout event=saved bytes={} heights={} appearance={}", bytes.as_ref().map_or(0, Vec::len), heights.is_some(), appearance.is_some());
+                    println!("native-layout event=saved bytes={} appearance={}", bytes.as_ref().map_or(0, Vec::len), appearance.is_some());
                 }
                 task.changed.notify_all();
                 drop(state);
@@ -248,15 +179,7 @@ impl LayoutStore {
                 "화면 배치 저장 작업을 시작하지 못했습니다. 앱을 다시 열어 재시도하세요.".into(),
             );
         }
-        (
-            Self {
-                shared,
-                worker,
-                #[cfg(feature = "gpui")]
-                legacy_heights: Mutex::new(legacy_heights),
-            },
-            tree,
-        )
+        (Self { shared, worker }, tree, legacy_heights)
     }
 
     pub(crate) fn submit(&self, tree: &DockTree) {
@@ -286,33 +209,6 @@ impl LayoutStore {
             .clone()
     }
 
-    #[cfg(feature = "gpui")]
-    pub(crate) fn take_legacy_panel_heights(
-        &self,
-    ) -> Option<nyatidraw_editor_ui::layout_store::PanelHeights> {
-        self.legacy_heights
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    }
-
-    #[cfg(feature = "legacy-ui")]
-    #[cfg_attr(
-        feature = "gpui",
-        allow(dead_code, reason = "Only the legacy shell uses this adapter.")
-    )]
-    pub(crate) fn submit_heights(&self, heights: &PanelHeights) {
-        if self.worker.is_none() {
-            return;
-        }
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending_heights = Some(heights.encode());
-        self.shared.changed.notify_one();
-    }
-
     pub(crate) fn submit_appearance(
         &self,
         appearance: crate::workspace_appearance::WorkspaceAppearance,
@@ -338,11 +234,7 @@ impl LayoutStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while state.pending
-            || state.pending_heights.is_some()
-            || state.pending_appearance.is_some()
-            || state.writing
-        {
+        while state.pending || state.pending_appearance.is_some() || state.writing {
             state = self
                 .shared
                 .changed
@@ -411,7 +303,6 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-#[cfg(windows)]
 fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows::{
@@ -437,7 +328,41 @@ fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     .map_err(std::io::Error::other)
 }
 
-#[cfg(not(windows))]
-fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
-    std::fs::rename(source, destination)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_heights_seed_only_an_absent_dock_tree() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "nyatidraw-dock-migration-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let layout = directory.join("workspace.layout");
+        let heights = layout.with_extension("heights");
+        for (magic, slots, expected_brush) in [("NYHIGH01", 10, 0), ("NYHIGH02", 12, 320)] {
+            let mut bytes = magic.as_bytes().to_vec();
+            let values = [240_u16, 0, 0, 0, 320, 0, 0, 0, 0, 0, 0, 0];
+            bytes.extend(values[..slots].iter().flat_map(|value| value.to_le_bytes()));
+            std::fs::write(&heights, &bytes).unwrap();
+            let imported = legacy_panel_heights(Some(&layout), Some(&load(&layout))).unwrap();
+            assert_eq!(imported.values[0], values[0]);
+            assert_eq!(imported.values[4], expected_brush);
+
+            for saved in [encode(&DockTree::safe_default()), b"damaged tree".to_vec()] {
+                std::fs::write(&layout, &saved).unwrap();
+                assert!(legacy_panel_heights(Some(&layout), Some(&load(&layout))).is_none());
+                assert_eq!(std::fs::read(&layout).unwrap(), saved);
+            }
+            assert_eq!(std::fs::read(&heights).unwrap(), bytes);
+            std::fs::remove_file(&layout).unwrap();
+        }
+        std::fs::remove_file(heights).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 }

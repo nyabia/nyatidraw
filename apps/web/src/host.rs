@@ -5,14 +5,19 @@ use std::{
 };
 
 use nyatidraw_api::{CanvasSpec, EditorCommand, Revision, UiProjection};
-use nyatidraw_editor_ui::UiBackend;
+use nyatidraw_editor_ui::{
+    layout_store::PanelHeights,
+    preview::{FrameThumbnailSnapshot, LayerThumbnailSnapshot, NavigatorSnapshot},
+    workspace_appearance::WorkspaceAppearance,
+};
+use nyatidraw_input::{CanvasInputMode, PressurePreset};
 pub use nyatidraw_web_core::MAX_CANVAS_EDGE;
 
 use crate::{
     adapter::WebUiBackend,
     browser,
-    model_state::{ReadableExt, StateOwner},
-    runtime::{Editor, RecoveryStatus},
+    model_state::StateOwner,
+    runtime::{Editor, EditorState, RecoveryStatus},
 };
 
 pub use crate::browser::{can_start_standalone, host_toolbar_active, install_host_toolbar};
@@ -20,26 +25,64 @@ pub use crate::runtime::{EditorModal, download_recovery_file};
 
 pub struct BrowserEditor {
     adapter: Rc<WebUiBackend>,
-    _state: StateOwner,
     initialization_failed: Cell<bool>,
 }
 
 impl BrowserEditor {
-    pub fn backend(&self) -> &dyn UiBackend {
-        &*self.adapter
+    pub fn navigator_snapshot(&self) -> NavigatorSnapshot {
+        self.adapter.navigator_snapshot()
+    }
+    pub fn preview_preset(&self, projection: &UiProjection) -> nyatidraw_web_core::BrushPreset {
+        self.adapter.preview_preset(projection)
+    }
+    pub fn canvas_input_mode(&self) -> CanvasInputMode {
+        self.adapter.canvas_input_mode()
+    }
+    /// # Errors
+    /// Leaves the input mode unchanged if its stored value was unreadable or saving fails.
+    pub fn set_canvas_input_mode(&self, mode: CanvasInputMode) -> Result<(), String> {
+        self.adapter.set_canvas_input_mode(mode)
+    }
+    pub fn pressure_preset(&self) -> PressurePreset {
+        self.adapter.pressure_preset()
+    }
+    /// # Errors
+    /// Leaves pen pressure unchanged if its stored preset was unreadable or saving fails.
+    pub fn set_pressure_preset(&self, preset: PressurePreset) -> Result<(), String> {
+        self.adapter.set_pressure_preset(preset)
+    }
+    pub fn workspace_appearance(&self) -> WorkspaceAppearance {
+        self.adapter.workspace_appearance()
+    }
+    pub fn set_workspace_appearance(&self, appearance: WorkspaceAppearance) {
+        self.adapter.set_workspace_appearance(appearance);
+    }
+    pub fn layer_thumbnail_snapshot(&self) -> LayerThumbnailSnapshot {
+        self.adapter.layer_thumbnail_snapshot()
+    }
+    pub fn frame_thumbnail_snapshot(&self) -> FrameThumbnailSnapshot {
+        self.adapter.frame_thumbnail_snapshot()
+    }
+    pub fn request_frame_thumbnails(&self, frames: &[nyatidraw_api::FrameId]) {
+        self.adapter.request_frame_thumbnails(frames);
+    }
+    pub fn take_legacy_panel_heights(&self) -> Option<PanelHeights> {
+        self.adapter.take_legacy_panel_heights()
     }
 
     pub fn export_sized_png(&self, size: [u32; 2]) {
         self.adapter.editor.download_scaled_png(size);
     }
     pub fn export_sprite_sheet(&self) {
-        crate::sprite_export::download(self.adapter.editor, None);
+        crate::sprite_export::download(self.adapter.editor.clone(), None);
     }
 
     #[must_use]
     pub fn new(changed: Rc<dyn Fn()>) -> Self {
         let state = StateOwner::new(changed);
-        let editor = Editor {
+        let editor = Editor(Rc::new(EditorState {
+            canvas_input: RefCell::new(None),
+            mount_cleanup: RefCell::new(None),
             runtime: state.field(Rc::new(RefCell::new(None))),
             revision: state.field(0),
             status: state.field("그리기 화면을 준비하는 중…".into()),
@@ -52,17 +95,16 @@ impl BrowserEditor {
             integration_closed: state.field(false),
             copying_png: state.field(false),
             exporting_png: state.field(false),
-        };
+        }));
         Self {
             adapter: WebUiBackend::new(&editor),
-            _state: state,
             initialization_failed: Cell::new(false),
         }
     }
 
     pub async fn initialize(&self) {
-        let editor = self.adapter.editor;
-        match editor.initialize().await {
+        let editor = self.adapter.editor.clone();
+        match Box::pin(editor.initialize()).await {
             Ok(()) => {
                 self.adapter.configure_embed_panels();
                 self.adapter

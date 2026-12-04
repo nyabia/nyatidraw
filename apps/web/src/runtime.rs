@@ -1,6 +1,6 @@
 use std::{cell::RefCell, io::Cursor, rc::Rc};
 
-use crate::model_state::{ReadableExt, Signal, WritableExt};
+use crate::model_state::Signal;
 use js_sys::{Array, Uint8Array};
 use nyatidraw_api::{AffineTransform, DrawingTool, EditCommand, TransformCommand};
 use nyatidraw_input::{LivePressureMapper, Point, PointerPhase, PressurePreset, ViewportTransform};
@@ -197,8 +197,28 @@ pub enum EditorModal {
     CancelIntegration,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub struct Editor {
+#[derive(Clone)]
+pub struct Editor(pub Rc<EditorState>);
+
+impl PartialEq for Editor {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for Editor {
+    type Target = EditorState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+type CanvasInput = Closure<dyn FnMut(String, f64, f64, f64, f64, bool, Option<bool>)>;
+
+pub struct EditorState {
+    pub canvas_input: RefCell<Option<(CanvasInput, js_sys::Function)>>,
+    pub mount_cleanup: RefCell<Option<js_sys::Function>>,
     pub runtime: Signal<Rc<RefCell<Option<Runtime>>>>,
     pub revision: Signal<u64>,
     pub status: Signal<String>,
@@ -213,35 +233,47 @@ pub struct Editor {
     pub exporting_png: Signal<bool>,
 }
 
+impl Drop for EditorState {
+    fn drop(&mut self) {
+        if let Some((callback, cleanup)) = self.canvas_input.get_mut().take() {
+            let _ = cleanup.call0(&JsValue::UNDEFINED);
+            drop(callback);
+        }
+        if let Some(cleanup) = self.mount_cleanup.get_mut().take() {
+            let _ = cleanup.call0(&JsValue::UNDEFINED);
+        }
+    }
+}
+
 impl Editor {
-    pub fn read<T>(self, read: impl FnOnce(&Runtime) -> T) -> Option<T> {
+    pub fn read<T>(&self, read: impl FnOnce(&Runtime) -> T) -> Option<T> {
         let cell = self.runtime.peek().clone();
         cell.borrow().as_ref().map(read)
     }
 
-    pub fn refresh(mut self) {
-        self.revision += 1;
+    pub fn refresh(&self) {
+        self.revision.increment();
     }
 
-    pub fn report(mut self, text: impl Into<String>) {
+    pub fn report(&self, text: impl Into<String>) {
         self.status.set(text.into());
     }
 
-    pub fn warn(mut self, text: impl Into<String>) {
+    pub fn warn(&self, text: impl Into<String>) {
         self.notice.set(Some(text.into()));
     }
 
-    pub fn dismiss_notice(mut self) {
+    pub fn dismiss_notice(&self) {
         self.notice.set(None);
     }
 
-    pub fn show_modal(mut self, modal: EditorModal) {
+    pub fn show_modal(&self, modal: EditorModal) {
         self.picker.set(None);
         browser::set_modal_open(true);
         self.modal.set(Some(modal));
     }
 
-    pub fn close_modal(mut self) {
+    pub fn close_modal(&self) {
         if let Some(runtime) = self.runtime.peek().borrow_mut().as_mut() {
             runtime.pending_document = None;
         }
@@ -249,7 +281,7 @@ impl Editor {
         browser::set_modal_open(false);
     }
 
-    pub fn confirm_replacement(self) {
+    pub fn confirm_replacement(&self) {
         let document = self
             .runtime
             .peek()
@@ -264,7 +296,7 @@ impl Editor {
         }
     }
 
-    pub async fn initialize(mut self) -> Result<(), String> {
+    pub async fn initialize(&self) -> Result<(), String> {
         let hosted = browser::is_hosted();
         if !hosted && !browser::can_start_standalone() {
             return Err("이 페이지는 호스트 연결 없이 프레임에서 열 수 없습니다.".into());
@@ -307,7 +339,14 @@ impl Editor {
         };
         let (tool_preferences, tool_notice) = crate::tool_preferences::AppToolPreferences::load();
         tool_preferences.restore_fallback(&mut document)?;
-        browser::mount_canvas();
+        if let Some((callback, cleanup)) = self.canvas_input.borrow_mut().take() {
+            let _ = cleanup.call0(&JsValue::UNDEFINED);
+            drop(callback);
+        }
+        if let Some(cleanup) = self.mount_cleanup.borrow_mut().take() {
+            let _ = cleanup.call0(&JsValue::UNDEFINED);
+        }
+        *self.mount_cleanup.borrow_mut() = Some(browser::mount_canvas());
         let canvas = web_sys::window()
             .and_then(|w| w.document())
             .and_then(|d| d.get_element_by_id("drawing-canvas"))
@@ -329,22 +368,7 @@ impl Editor {
         runtime.resize();
         runtime.fit();
         *self.runtime.peek().borrow_mut() = Some(runtime);
-        let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, bool, Option<bool>)>::new(
-            move |phase: String, x, y, pressure, time, is_pen, mouse_grid: Option<bool>| {
-                self.input(
-                    &phase,
-                    x,
-                    y,
-                    pressure,
-                    time,
-                    is_pen,
-                    mouse_grid.unwrap_or(false),
-                );
-            },
-        );
-        browser::bind_canvas(&canvas, callback.as_ref().unchecked_ref());
-        browser::set_canvas_tool(canvas_input_mode(selected_tool));
-        callback.forget();
+        self.bind_canvas_input(&canvas, selected_tool);
         if recovery_error.is_some() {
             self.set_recovery_status(RecoveryStatus::Failed);
         } else if restored {
@@ -373,14 +397,41 @@ impl Editor {
         Ok(())
     }
 
-    pub fn edit(self, operation: impl FnOnce(&mut WebDocument) -> Result<CanvasUpdate, WebError>) {
+    fn bind_canvas_input(&self, canvas: &HtmlCanvasElement, selected_tool: DrawingTool) {
+        if let Some((callback, cleanup)) = self.canvas_input.borrow_mut().take() {
+            let _ = cleanup.call0(&JsValue::UNDEFINED);
+            drop(callback);
+        }
+        let editor = Rc::downgrade(&self.0);
+        let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, bool, Option<bool>)>::new(
+            move |phase: String, x, y, pressure, time, is_pen, mouse_grid: Option<bool>| {
+                let Some(editor) = editor.upgrade() else {
+                    return;
+                };
+                Editor(editor).input(
+                    &phase,
+                    x,
+                    y,
+                    pressure,
+                    time,
+                    is_pen,
+                    mouse_grid.unwrap_or(false),
+                );
+            },
+        );
+        let cleanup = browser::bind_canvas(canvas, callback.as_ref().unchecked_ref());
+        browser::set_canvas_tool(canvas_input_mode(selected_tool));
+        *self.canvas_input.borrow_mut() = Some((callback, cleanup));
+    }
+
+    pub fn edit(&self, operation: impl FnOnce(&mut WebDocument) -> Result<CanvasUpdate, WebError>) {
         if let Err(error) = self.try_edit(operation) {
             self.warn(error);
         }
     }
 
     pub fn try_edit(
-        self,
+        &self,
         operation: impl FnOnce(&mut WebDocument) -> Result<CanvasUpdate, WebError>,
     ) -> Result<(), String> {
         self.try_runtime_edit(false, |runtime| {
@@ -390,7 +441,7 @@ impl Editor {
         })
     }
 
-    pub(crate) fn try_edit_command(self, command: EditCommand) -> Result<(), String> {
+    pub(crate) fn try_edit_command(&self, command: EditCommand) -> Result<(), String> {
         let begin_transform = matches!(
             command,
             EditCommand::FreeTransform(
@@ -403,7 +454,7 @@ impl Editor {
     }
 
     fn try_runtime_edit(
-        self,
+        &self,
         begin_transform: bool,
         operation: impl FnOnce(&mut Runtime) -> Result<Option<CanvasUpdate>, String>,
     ) -> Result<(), String> {
@@ -465,7 +516,7 @@ impl Editor {
     }
 
     pub fn try_preferences(
-        self,
+        &self,
         operation: impl FnOnce(&mut WebDocument) -> Result<(), WebError>,
     ) -> Result<(), String> {
         self.try_edit(|document| {
@@ -474,7 +525,7 @@ impl Editor {
         })
     }
 
-    pub fn fit(self) {
+    pub fn fit(&self) {
         if self.modal.peek().is_some() {
             return;
         }
@@ -488,7 +539,7 @@ impl Editor {
         self.redraw();
     }
 
-    pub(crate) fn cancel_gesture(self) {
+    pub(crate) fn cancel_gesture(&self) {
         self.input("cancel", 0.0, 0.0, 0.0, 0.0, false, false);
     }
 
@@ -499,7 +550,7 @@ impl Editor {
         clippy::too_many_lines
     )]
     fn input(
-        mut self,
+        &self,
         phase: &str,
         x: f64,
         y: f64,
@@ -969,7 +1020,7 @@ impl Editor {
         }
     }
 
-    pub fn redraw(self) {
+    pub fn redraw(&self) {
         self.queue_previews();
         self.queue_frame_previews();
         let cell = self.runtime.peek().clone();
@@ -983,7 +1034,11 @@ impl Editor {
             }
             runtime.frame_pending = true;
         }
+        let editor = Rc::downgrade(&self.0);
         let callback = Closure::once_into_js(move || {
+            let Some(editor) = editor.upgrade().map(Editor) else {
+                return;
+            };
             let (result, changed, playing, move_error, transform_error) = {
                 let mut borrow = cell.borrow_mut();
                 let Some(runtime) = borrow.as_mut() else {
@@ -1026,20 +1081,20 @@ impl Editor {
                 )
             };
             if let Some(error) = move_error {
-                self.warn(error);
+                editor.warn(error);
             }
             if let Some(error) = transform_error {
-                self.warn(error);
+                editor.warn(error);
             }
             if changed {
-                self.refresh();
+                editor.refresh();
             }
             if let Err(error) = result {
-                self.refresh();
-                self.persist();
-                self.warn(error);
+                editor.refresh();
+                editor.persist();
+                editor.warn(error);
             } else if playing {
-                self.redraw();
+                editor.redraw();
             }
         });
         if let Some(window) = web_sys::window() {
@@ -1047,7 +1102,7 @@ impl Editor {
         }
     }
 
-    fn queue_previews(self) {
+    fn queue_previews(&self) {
         let cell = self.runtime.peek().clone();
         {
             let mut borrow = cell.borrow_mut();
@@ -1059,6 +1114,7 @@ impl Editor {
             }
             runtime.preview_running = true;
         }
+        let editor = self.clone();
         spawn_local(async move {
             let _ = JsFuture::from(browser::background_turn(PREVIEW_DELAY_MS)).await;
             let publish = {
@@ -1076,17 +1132,17 @@ impl Editor {
                 }
             };
             if publish {
-                self.refresh();
+                editor.refresh();
             }
         });
     }
 
-    pub fn persist(self) {
+    pub fn persist(&self) {
         self.persist_recovery(true);
     }
 
     #[allow(clippy::too_many_lines)]
-    fn persist_recovery(self, save_app_preferences: bool) {
+    fn persist_recovery(&self, save_app_preferences: bool) {
         let hosted = browser::is_hosted();
         let cell = self.runtime.peek().clone();
         {
@@ -1121,6 +1177,7 @@ impl Editor {
             }
             runtime.save_running = true;
         }
+        let editor = self.clone();
         spawn_local(async move {
             loop {
                 let delay = cell.borrow().as_ref().map_or(0.0, |runtime| {
@@ -1153,7 +1210,7 @@ impl Editor {
                     browser::record_work("recovery_capture", started);
                     result
                 };
-                self.set_recovery_status(RecoveryStatus::Saving);
+                editor.set_recovery_status(RecoveryStatus::Saving);
                 let (generation, request, download) = match prepared {
                     Ok(value) => value,
                     Err(error) => {
@@ -1161,8 +1218,8 @@ impl Editor {
                             runtime.save_running = false;
                             runtime.worker_failed = true;
                         }
-                        self.set_recovery_status(RecoveryStatus::Failed);
-                        self.warn(format!(
+                        editor.set_recovery_status(RecoveryStatus::Failed);
+                        editor.warn(format!(
                             "자동 복구 저장 실패 · 작업 저장으로 내려받으세요: {error}"
                         ));
                         return;
@@ -1181,8 +1238,8 @@ impl Editor {
                     runtime.save_running = false;
                     runtime.worker_failed = true;
                     drop(borrow);
-                    self.set_recovery_status(RecoveryStatus::Failed);
-                    self.warn(format!(
+                    editor.set_recovery_status(RecoveryStatus::Failed);
+                    editor.warn(format!(
                         "브라우저 저장 실패 · 작업 파일을 내려받으세요: {}",
                         browser::error_text(&error)
                     ));
@@ -1199,7 +1256,7 @@ impl Editor {
                 if download {
                     let bytes = Uint8Array::new(&result.unwrap_or(JsValue::NULL));
                     browser::download_bytes(&bytes, "drawing.ntdr", "application/octet-stream");
-                    self.report(
+                    editor.report(
                         "작업 파일 다운로드를 요청했습니다. 브라우저 다운로드를 확인하세요.",
                     );
                 }
@@ -1208,19 +1265,19 @@ impl Editor {
                 }
                 if current {
                     browser::set_unsaved(false);
-                    self.set_recovery_status(RecoveryStatus::Saved);
-                    if self.read(|r| r.gpu_failed).unwrap_or(false) {
-                        self.warn("화면 표시 중단 · 복구 저장 완료 · 작업 파일을 내려받은 후 새로고침해주세요");
+                    editor.set_recovery_status(RecoveryStatus::Saved);
+                    if editor.read(|r| r.gpu_failed).unwrap_or(false) {
+                        editor.warn("화면 표시 중단 · 복구 저장 완료 · 작업 파일을 내려받은 후 새로고침해주세요");
                     }
                 } else {
-                    self.set_recovery_status(RecoveryStatus::Pending);
+                    editor.set_recovery_status(RecoveryStatus::Pending);
                 }
                 return;
             }
         });
     }
 
-    pub fn download_project(self) {
+    pub fn download_project(&self) {
         let hosted = browser::is_hosted();
         let Some((draft, use_worker)) = self.read(|runtime| {
             (
@@ -1259,7 +1316,7 @@ impl Editor {
         }
     }
 
-    fn download_project_bytes(self, bytes: &[u8]) {
+    fn download_project_bytes(&self, bytes: &[u8]) {
         browser::download_bytes(
             &Uint8Array::from(bytes),
             "drawing.ntdr",
@@ -1268,15 +1325,16 @@ impl Editor {
         self.report("작업 파일 다운로드를 요청했습니다. 브라우저 다운로드를 확인하세요.");
     }
 
-    pub fn download_recovery(self) {
+    pub fn download_recovery(&self) {
+        let editor = self.clone();
         spawn_local(async move {
             if let Err(error) = download_recovery_file().await {
-                self.warn(error);
+                editor.warn(error);
             }
         });
     }
 
-    pub fn download_png(self) {
+    pub fn download_png(&self) {
         let Some(result) = self.read(|runtime| encode_png(&runtime.document)) else {
             return;
         };
@@ -1293,7 +1351,7 @@ impl Editor {
         }
     }
 
-    pub fn download_scaled_png(mut self, size: [u32; 2]) {
+    pub fn download_scaled_png(&self, size: [u32; 2]) {
         if *self.exporting_png.peek() {
             return;
         }
@@ -1340,11 +1398,12 @@ impl Editor {
             size[0],
             size[1],
         );
+        let editor = self.clone();
         spawn_local(async move {
             let result = JsFuture::from(pending).await;
-            self.exporting_png.set(false);
-            if self.read(|runtime| runtime.project_epoch) != Some(epoch) {
-                self.warn("그림이 바뀌어 이전 그림의 PNG 내보내기를 취소했습니다.");
+            editor.exporting_png.set(false);
+            if editor.read(|runtime| runtime.project_epoch) != Some(epoch) {
+                editor.warn("그림이 바뀌어 이전 그림의 PNG 내보내기를 취소했습니다.");
                 return;
             }
             match result {
@@ -1354,12 +1413,12 @@ impl Editor {
                         &format!("drawing-{}x{}.png", size[0], size[1]),
                         "image/png",
                     );
-                    self.report(format!(
+                    editor.report(format!(
                         "{} × {} PNG 내보내기 완료 · 원본 크기 유지",
                         size[0], size[1]
                     ));
                 }
-                Err(error) => self.warn(format!(
+                Err(error) => editor.warn(format!(
                     "PNG 내보내기 실패 · 원본 유지: {}",
                     browser::error_text(&error)
                 )),
@@ -1367,7 +1426,7 @@ impl Editor {
         });
     }
 
-    pub fn copy_png(mut self) {
+    pub fn copy_png(&self) {
         if *self.copying_png.peek() {
             self.warn("PNG 복사가 진행 중입니다. 잠시 기다려주세요.");
             return;
@@ -1396,22 +1455,23 @@ impl Editor {
 
         self.copying_png.set(true);
         let write = browser::write_png_clipboard(&Uint8Array::from(bytes.as_slice()));
+        let editor = self.clone();
         spawn_local(async move {
             let result = JsFuture::from(write).await;
-            self.copying_png.set(false);
+            editor.copying_png.set(false);
             match result {
                 Ok(_) => {
-                    let message = if self.read(|runtime| runtime.project_epoch) == Some(epoch) {
+                    let message = if editor.read(|runtime| runtime.project_epoch) == Some(epoch) {
                         "PNG를 복사했습니다. 돌아가서 붙여넣으세요."
                     } else {
                         "이전 그림의 PNG를 복사했습니다. 돌아가서 붙여넣으세요."
                     };
-                    self.report(message);
+                    editor.report(message);
                     if browser::host_toolbar_active() {
-                        self.warn(message);
+                        editor.warn(message);
                     }
                 }
-                Err(error) => self.warn(format!(
+                Err(error) => editor.warn(format!(
                     "PNG 복사에 실패했습니다. 브라우저 권한을 확인하거나 PNG 내려받기를 이용해주세요: {}",
                     browser::error_text(&error)
                 )),
@@ -1419,7 +1479,7 @@ impl Editor {
         });
     }
 
-    pub fn complete_integration(mut self) {
+    pub fn complete_integration(&self) {
         if !browser::is_hosted() || *self.integration_busy.peek() || *self.integration_closed.peek()
         {
             return;
@@ -1480,17 +1540,18 @@ impl Editor {
         self.integration_busy.set(true);
         browser::set_modal_open(true);
         self.report("호스트에 그림 전달 중…");
+        let editor = self.clone();
         spawn_local(async move {
             let result = JsFuture::from(pending).await;
             browser::set_modal_open(false);
-            self.integration_busy.set(false);
+            editor.integration_busy.set(false);
             match result {
                 Ok(_) => {
                     browser::set_unsaved(false);
-                    self.integration_closed.set(true);
-                    self.report("완료 · 호스트에 그림을 전달했습니다");
+                    editor.integration_closed.set(true);
+                    editor.report("완료 · 호스트에 그림을 전달했습니다");
                 }
-                Err(error) => self.warn(format!(
+                Err(error) => editor.warn(format!(
                     "호스트 전달 실패 · 다시 완료를 누르거나 PNG를 내려받아주세요: {}",
                     browser::error_text(&error)
                 )),
@@ -1498,7 +1559,7 @@ impl Editor {
         });
     }
 
-    pub fn cancel_integration(mut self) {
+    pub fn cancel_integration(&self) {
         if !browser::is_hosted() || *self.integration_busy.peek() || *self.integration_closed.peek()
         {
             return;
@@ -1506,6 +1567,7 @@ impl Editor {
         self.close_modal();
         self.integration_busy.set(true);
         browser::set_modal_open(true);
+        let editor = self.clone();
         spawn_local(async move {
             let result = JsFuture::from(browser::integration_send(
                 "cancel",
@@ -1515,14 +1577,14 @@ impl Editor {
             ))
             .await;
             browser::set_modal_open(false);
-            self.integration_busy.set(false);
+            editor.integration_busy.set(false);
             match result {
                 Ok(_) => {
                     browser::set_unsaved(false);
-                    self.integration_closed.set(true);
-                    self.report("취소됨");
+                    editor.integration_closed.set(true);
+                    editor.report("취소됨");
                 }
-                Err(error) => self.warn(format!(
+                Err(error) => editor.warn(format!(
                     "호스트가 취소를 확인하지 않았습니다. 다시 시도할 수 있습니다: {}",
                     browser::error_text(&error)
                 )),
@@ -1530,33 +1592,21 @@ impl Editor {
         });
     }
 
-    #[cfg(feature = "web")]
-    pub fn new_document(self, width: u32, height: u32) {
-        match WebProject::new(CanvasSpec {
-            width_px: width,
-            height_px: height,
-            pixels_per_inch: 96,
-        }) {
-            Ok(document) => self.stage_replacement(document),
-            Err(error) => self.warn(error),
-        }
-    }
-
-    #[cfg(feature = "gpui-host")]
-    pub fn create_document(self, canvas: CanvasSpec) -> Result<(), String> {
+    pub fn create_document(&self, canvas: CanvasSpec) -> Result<(), String> {
         self.replace(WebProject::new(canvas)?)
     }
 
-    pub fn open(self) {
+    pub fn open(&self) {
         if self.modal.peek().is_some() {
             return;
         }
+        let editor = self.clone();
         spawn_local(async move {
             let file = match JsFuture::from(browser::pick_file(false)).await {
                 Ok(file) if file.is_null() => return,
                 Ok(file) => Array::from(&file),
                 Err(error) => {
-                    self.warn(browser::error_text(&error));
+                    editor.warn(browser::error_text(&error));
                     return;
                 }
             };
@@ -1568,15 +1618,15 @@ impl Editor {
                 WebProject::decode_ntdr(&bytes)
             };
             match document {
-                Ok(document) => self.stage_replacement(document),
+                Ok(document) => editor.stage_replacement(document),
                 Err(error) => {
-                    self.warn(format!("열지 못했습니다. 현재 그림은 유지됩니다: {error}"));
+                    editor.warn(format!("열지 못했습니다. 현재 그림은 유지됩니다: {error}"));
                 }
             }
         });
     }
 
-    pub async fn import_png_layer(self) {
+    pub async fn import_png_layer(&self) {
         let Some(epoch) = self.read(|runtime| runtime.project_epoch) else {
             return;
         };
@@ -1625,7 +1675,7 @@ impl Editor {
         }
     }
 
-    fn stage_replacement(self, document: WebProject) {
+    fn stage_replacement(&self, document: WebProject) {
         {
             let cell = self.runtime.peek().clone();
             let mut borrow = cell.borrow_mut();
@@ -1641,7 +1691,7 @@ impl Editor {
         self.show_modal(EditorModal::ReplaceDocument);
     }
 
-    fn replace(self, mut document: WebProject) -> Result<(), String> {
+    fn replace(&self, mut document: WebProject) -> Result<(), String> {
         let import_notice = document.import_notice();
         let cell = self.runtime.peek().clone();
         let result = {

@@ -5,37 +5,17 @@ edition.workspace = true
 license.workspace = true
 default-run = "nyatidraw-gpui-desktop"
 
-[features]
-default = ["gpui"]
-legacy-ui = ["dep:dioxus", "dep:dioxus-desktop", "nyatidraw-editor-ui/chrome"]
-gpui = ["dep:gpui-kit", "dep:nyatidraw-editor-gpui", "dep:async-channel", "dep:base64", "dep:image"]
-
-[[bin]]
-name = "nyatidraw-desktop"
-path = "src/main.rs"
-required-features = ["legacy-ui"]
-
 [[bin]]
 name = "nyatidraw-gpui-desktop"
 path = "src/gpui.rs"
-required-features = ["gpui"]
-test = false
 
 [dependencies]
-dioxus = { workspace = true, optional = true }
-dioxus-desktop = { workspace = true, optional = true }
-async-channel = { version = "=2.5.0", optional = true }
-base64 = { version = "=0.22.1", optional = true }
-gpui-kit = { workspace = true, optional = true }
-nyatidraw-editor-gpui = { workspace = true, optional = true }
 nyatidraw-api.workspace = true
 nyatidraw-brush.workspace = true
 nyatidraw-document.workspace = true
 nyatidraw-editor.workspace = true
-nyatidraw-editor-ui.workspace = true
 nyatidraw-input.workspace = true
 nyatidraw-input-queue.workspace = true
-nyatidraw-input-platform.workspace = true
 nyatidraw-paint-gpu.workspace = true
 nyatidraw-paint-cpu.workspace = true
 nyatidraw-png-io.workspace = true
@@ -44,11 +24,17 @@ nyatidraw-project-redb.workspace = true
 nyatidraw-stroke.workspace = true
 nyatidraw-tiles.workspace = true
 pollster.workspace = true
-raw-window-handle.workspace = true
 wgpu.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-image = { version = "=0.25.6", default-features = false, optional = true }
+async-channel = "=2.5.0"
+base64 = "=0.22.1"
+gpui-kit.workspace = true
+nyatidraw-editor-gpui.workspace = true
+nyatidraw-editor-ui.workspace = true
+nyatidraw-input-platform.workspace = true
+raw-window-handle.workspace = true
+image = { version = "=0.25.6", default-features = false }
 rfd = { version = "=0.17.2", default-features = false }
 velopack = "=1.2.0"
 windows = { version = "=0.62.2", features = [
@@ -56,7 +42,6 @@ windows = { version = "=0.62.2", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_DirectComposition",
     "Win32_System_Com",
-    "Win32_UI_Controls",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_IO",

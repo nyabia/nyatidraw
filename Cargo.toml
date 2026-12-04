@@ -1,6 +1,5 @@
 [workspace]
 resolver = "3"
-exclude = ["third_party/wry", "third_party/dioxus-desktop"]
 members = [
     "apps/cli",
     "apps/desktop",
@@ -40,7 +39,7 @@ nyatidraw-brush = { path = "crates/brush" }
 nyatidraw-diagnostics = { path = "crates/diagnostics" }
 nyatidraw-document = { path = "crates/document" }
 nyatidraw-editor = { path = "crates/editor" }
-nyatidraw-editor-ui = { path = "crates/editor-ui", default-features = false }
+nyatidraw-editor-ui = { path = "crates/editor-ui" }
 nyatidraw-editor-gpui = { path = "crates/editor-gpui" }
 gpui-kit = { version = "=0.10.0", default-features = false }
 nyatidraw-history = { path = "crates/history" }
@@ -57,8 +56,6 @@ nyatidraw-stroke = { path = "crates/stroke" }
 nyatidraw-tiles = { path = "crates/tiles" }
 nyatidraw-web-core = { path = "crates/web-core" }
 blake3 = "=1.8.7"
-dioxus = { version = "=0.7.9", default-features = false, features = ["desktop", "launch", "lib"] }
-dioxus-desktop = { version = "=0.7.9", default-features = false, features = ["tokio_runtime"] }
 pollster = "=0.4.0"
 raw-window-handle = { version = "=0.6.2", features = ["std"] }
 wgpu = "=26.0.1"
@@ -66,12 +63,6 @@ png = "=0.17.16"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
-
-# Wry #1799 backport for the version required by Dioxus Desktop 0.7.9.
-# See third_party/wry/NYATIDRAW.md for provenance and removal criteria.
-[patch.crates-io]
-wry = { path = "third_party/wry" }
-dioxus-desktop = { path = "third_party/dioxus-desktop" }
 
 [workspace.lints.clippy]
 all = "warn"
