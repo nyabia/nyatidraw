@@ -76,7 +76,7 @@ No live render-thread join occurs on the UI thread. Earlier
 WebView construction failure has no render worker to await.
 
 Exact published archive provenance, patch scope, and removal criteria are in
-[`third_party/dioxus-desktop/NYATIDRAW.md`](../../third_party/dioxus-desktop/NYATIDRAW.md).
+[`third_party/dioxus-desktop/NYATIDRAW.md`](https://github.com/nyabia/nyatidraw/blob/ff23dcba45b6228f9b12b54ad37e2fd96615d870/third_party/dioxus-desktop/NYATIDRAW.md).
 The workspace lockfile remains authoritative. No dependency versions or features
 were upgraded. The first rebuild recompiles Dioxus Desktop and its application
 dependents because the package source is now a local path.

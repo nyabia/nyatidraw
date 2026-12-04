@@ -81,23 +81,27 @@ impl WebProject {
         }
     }
 
+    fn import_portable(bytes: &[u8]) -> Result<Self, String> {
+        use nyatidraw_web_core::WebTool;
+
+        let mut project =
+            Self::from_document(WebDocument::decode_portable(bytes).map_err(message)?);
+        project.selected_tool = Some(match project.document.tool() {
+            WebTool::Pencil2H | WebTool::Pencil2B => DrawingTool::Pencil,
+            WebTool::Pen => DrawingTool::Pen,
+            WebTool::SoftBrush => DrawingTool::Brush,
+            WebTool::Eraser => DrawingTool::Eraser,
+        });
+        project.saved_selected_tool = project.selected_tool;
+        Ok(project)
+    }
+
     /// Loads native bytes without modifying the input. Portable NYWEB is import-only.
     /// # Errors
     /// Rejects corruption and resource limits before replacement, preserving groups.
     pub fn decode_ntdr(bytes: &[u8]) -> Result<Self, String> {
         if bytes.starts_with(b"NYWEB001") || bytes.starts_with(b"NYWEB002") {
-            let mut project =
-                Self::from_document(WebDocument::decode_portable(bytes).map_err(message)?);
-            project.selected_tool = Some(match project.document.tool() {
-                nyatidraw_web_core::WebTool::Pencil2H | nyatidraw_web_core::WebTool::Pencil2B => {
-                    DrawingTool::Pencil
-                }
-                nyatidraw_web_core::WebTool::Pen => DrawingTool::Pen,
-                nyatidraw_web_core::WebTool::SoftBrush => DrawingTool::Brush,
-                nyatidraw_web_core::WebTool::Eraser => DrawingTool::Eraser,
-            });
-            project.saved_selected_tool = project.selected_tool;
-            return Ok(project);
+            return Self::import_portable(bytes);
         }
         let memory = MemoryProjectDb::open(bytes, MAX_NTDR_BYTES).map_err(message)?;
         let db = memory.db();

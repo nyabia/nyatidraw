@@ -1,5 +1,7 @@
 # Native mask presentation investigation
 
+Historical investigation of the former Windows shell. The backend and composition switches below belonged to that build; the GPUI host uses DX12 DirectComposition.
+
 Status: native visible/captured mask presentation remains unresolved. DX12 FIFO,
 unchanged-input-region suppression, Vulkan, and the child-window `SWP_NOCOPYBITS`
 trial did not prevent the menu-triggered missing-hole capture. The corrected

@@ -3,7 +3,7 @@
 `nyatidraw-web-core` is a CPU-authoritative, platform-neutral browser MVP adapter.
 It uses the existing brush evaluator (including the real 2H/2B dry-pencil models),
 pressure mapping, smoothing, CPU dab rasterizer, linear premultiplied tiles and
-layer compositor. It has no Dioxus, wgpu, filesystem, platform-input, redb, project
+layer compositor. It has no UI framework, wgpu, filesystem, platform-input, redb, project
 wire, Zstd, browser or WASM-bindgen dependencies. Native project persistence is
 provided by the separate `nyatidraw-project-web` adapter.
 

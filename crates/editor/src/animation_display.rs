@@ -308,16 +308,10 @@ mod tests {
     use nyatidraw_api::{AnimationCommand, GroupId};
     use nyatidraw_document::GroupNode;
 
-    #[test]
-    fn onion_keeps_white_paper_and_current_ink_above_distinct_neighbors() {
-        use nyatidraw_api::{CelId, FrameId};
-        use nyatidraw_document::{AnimationCel, AnimationFrame, AnimationTimeline};
+    fn three_ink_cels_on_paper() -> (LayerTree, AnimationTimeline, TileSnapshot) {
+        use nyatidraw_api::CelId;
+        use nyatidraw_document::{AnimationCel, AnimationFrame};
 
-        let canvas = CanvasSpec {
-            width_px: 16,
-            height_px: 16,
-            pixels_per_inch: 96,
-        };
         let mut root = GroupNode {
             id: GroupId(0),
             name: "Root".into(),
@@ -330,10 +324,10 @@ mod tests {
         let mut objects = Vec::new();
         let mut frames = Vec::new();
         let mut cels = Vec::new();
-        for i in 0..3_u128 {
-            let paper = LayerId(1 + i * 2);
-            let ink = LayerId(2 + i * 2);
-            let group = GroupId(10 + i);
+        for frame_index in 0..3_u8 {
+            let paper = LayerId(1 + u128::from(frame_index) * 2);
+            let ink = LayerId(2 + u128::from(frame_index) * 2);
+            let group = GroupId(10 + u128::from(frame_index));
             root.children.push(LayerTreeNode::Group(GroupNode {
                 id: group,
                 name: "Cel".into(),
@@ -354,22 +348,33 @@ mod tests {
             };
             objects.push((key(paper), vec![255; TILE_BYTE_LEN]));
             let mut pixels = vec![0; TILE_BYTE_LEN];
-            let offset = (i as usize + 1) * 4;
+            let offset = (usize::from(frame_index) + 1) * 4;
             pixels[offset..offset + 4].copy_from_slice(&[0, 0, 0, 255]);
             objects.push((key(ink), pixels));
             frames.push(AnimationFrame {
-                id: FrameId(20 + i),
-                cel: CelId(30 + i),
+                id: FrameId(20 + u128::from(frame_index)),
+                cel: CelId(30 + u128::from(frame_index)),
                 duration_ms: 100,
             });
             cels.push(AnimationCel {
-                id: CelId(30 + i),
+                id: CelId(30 + u128::from(frame_index)),
                 root_group: group,
             });
         }
         let tree = LayerTree::new(root).unwrap();
         let timeline = AnimationTimeline::new(frames, cels, &tree).unwrap();
         let tiles = TileSnapshot::from_tiles(objects).unwrap();
+        (tree, timeline, tiles)
+    }
+
+    #[test]
+    fn onion_keeps_white_paper_and_current_ink_above_distinct_neighbors() {
+        let (tree, timeline, tiles) = three_ink_cels_on_paper();
+        let canvas = CanvasSpec {
+            width_px: 16,
+            height_px: 16,
+            pixels_per_inch: 96,
+        };
         let display = build_frame_display(
             &tree,
             &tiles,

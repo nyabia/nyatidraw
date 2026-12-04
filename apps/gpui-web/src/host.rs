@@ -90,43 +90,45 @@ struct WebHost {
 impl EditorHost for WebHost {
     fn navigator_quad(&self) -> Option<[[i32; 2]; 4]> {
         self.editor
-            .backend()
             .navigator_snapshot()
             .viewport
             .map(|v| v.quad_page_10k)
     }
     fn brush_preview(&self, snapshot: &UiProjection) -> Result<Arc<str>, String> {
         nyatidraw_editor_ui::brush_preview::render(
-            self.editor.backend().preview_preset(snapshot),
+            self.editor.preview_preset(snapshot),
             snapshot.drawing_tool,
         )
     }
     fn input_mode(&self) -> CanvasInputMode {
-        self.editor.backend().canvas_input_mode()
+        self.editor.canvas_input_mode()
     }
     fn set_input_mode(&self, mode: CanvasInputMode) -> Result<(), String> {
-        self.editor.backend().set_canvas_input_mode(mode)
+        self.editor.set_canvas_input_mode(mode)
     }
     fn pressure_preset(&self) -> PressurePreset {
-        self.editor.backend().pressure_preset()
+        self.editor.pressure_preset()
     }
     fn set_pressure_preset(&self, preset: PressurePreset) -> Result<(), String> {
-        self.editor.backend().set_pressure_preset(preset)
+        self.editor.set_pressure_preset(preset)
     }
     fn appearance(&self) -> WorkspaceAppearance {
-        self.editor.backend().workspace_appearance()
+        self.editor.workspace_appearance()
     }
     fn set_appearance(&self, appearance: WorkspaceAppearance) {
-        self.editor.backend().set_workspace_appearance(appearance);
+        self.editor.set_workspace_appearance(appearance);
     }
     fn layer_thumbnails(&self) -> LayerThumbnailSnapshot {
-        self.editor.backend().layer_thumbnail_snapshot()
+        self.editor.layer_thumbnail_snapshot()
     }
     fn frame_thumbnails(&self) -> FrameThumbnailSnapshot {
-        self.editor.backend().frame_thumbnail_snapshot()
+        self.editor.frame_thumbnail_snapshot()
     }
     fn request_frame_thumbnails(&self, frames: &[FrameId]) {
-        self.editor.backend().request_frame_thumbnails(frames);
+        self.editor.request_frame_thumbnails(frames);
+    }
+    fn take_legacy_panel_heights(&self) -> Option<nyatidraw_editor_ui::layout_store::PanelHeights> {
+        self.editor.take_legacy_panel_heights()
     }
     fn can_file(&self, _: FileAction) -> bool {
         self.editor.ready() && !self.editor.busy() && self.editor.modal().is_none()
@@ -417,7 +419,7 @@ pub fn canvas_dialog_action(action: &str, value: String) {
                 app.update(|cx| {
                     let _ = window.update(cx, |_, window, cx| {
                         view.update(cx, |editor, cx| {
-                            editor.canvas_dialog_action(action, window, cx)
+                            editor.canvas_dialog_action(action, window, cx);
                         });
                     });
                 });

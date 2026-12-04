@@ -500,42 +500,6 @@ export function setModalOpen(open) {
     });
   }
 }
-export function focusModal() {
-  const dialog = document.querySelector('.modal-shade [role="dialog"]');
-  const target =
-    dialog?.querySelector("[data-dialog-initial]") ||
-    dialog?.querySelector("button, [href], input");
-  (target || dialog)?.focus({ preventScroll: true });
-}
-function containDialogFocus(event) {
-  const dialog = document.querySelector('.modal-shade [role="dialog"]');
-  if (!dialog) return;
-  const targets = [
-    ...dialog.querySelectorAll(
-      'button:not(:disabled), [href], input:not(:disabled), [tabindex="0"]',
-    ),
-  ];
-  const first = targets[0];
-  const last = targets[targets.length - 1];
-  if (!first) {
-    event.preventDefault();
-    dialog.focus();
-  } else if (
-    event.shiftKey &&
-    (document.activeElement === first ||
-      !dialog.contains(document.activeElement))
-  ) {
-    event.preventDefault();
-    last.focus();
-  } else if (
-    !event.shiftKey &&
-    (document.activeElement === last ||
-      !dialog.contains(document.activeElement))
-  ) {
-    event.preventDefault();
-    first.focus();
-  }
-}
 export function mountCanvas() {
   const canvas = document.createElement("canvas");
   canvas.id = "drawing-canvas";
@@ -563,10 +527,16 @@ export function mountCanvas() {
     }
   };
   attach();
-  new MutationObserver(attach).observe(document.body, { childList: true, subtree: true });
+  const observer = new MutationObserver(attach);
+  observer.observe(document.body, { childList: true, subtree: true });
+  return () => {
+    observer.disconnect();
+    canvas.remove();
+    ring.remove();
+  };
 }
 
-function installPalmRejection(rejectTouchStart) {
+function installPalmRejection(rejectTouchStart, listen) {
   const blockedPointers = new Map();
   const blockedClicks = new Map();
   const blockedTouches = new Map();
@@ -600,7 +570,7 @@ function installPalmRejection(rejectTouchStart) {
     event.preventDefault();
     event.stopImmediatePropagation();
   };
-  window.addEventListener("pointerdown", (event) => {
+  listen(window, "pointerdown", (event) => {
     if (event.pointerType !== "touch") return;
     blockedPointers.delete(event.pointerId);
     blockedClicks.delete(event.pointerId);
@@ -612,7 +582,7 @@ function installPalmRejection(rejectTouchStart) {
     swallow(event);
   }, capture);
   for (const phase of ["pointermove", "pointerup", "pointercancel"]) {
-    window.addEventListener(phase, (event) => {
+    listen(window, phase, (event) => {
       if (event.pointerType !== "touch" || !blockedPointers.has(event.pointerId)) return;
       if (phase === "pointermove") {
         blockedPointers.set(event.pointerId, event);
@@ -625,7 +595,7 @@ function installPalmRejection(rejectTouchStart) {
   }
   // WebKit may synthesize untyped mouse events unless the touch itself is canceled.
   for (const phase of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
-    window.addEventListener(phase, (event) => {
+    listen(window, phase, (event) => {
       let blocked = 0;
       for (let i = 0; i < event.changedTouches.length; i++) {
         const touch = event.changedTouches[i];
@@ -654,7 +624,7 @@ function installPalmRejection(rejectTouchStart) {
     }, capture);
   }
   for (const phase of ["mousedown", "mouseup", "click", "auxclick", "contextmenu"]) {
-    window.addEventListener(phase, (event) => {
+    listen(window, phase, (event) => {
       const touchPointer = event.pointerType === "touch";
       if ((touchPointer && (blockedPointers.has(event.pointerId) || blockedClicks.has(event.pointerId))) ||
           (!touchPointer && event.sourceCapabilities?.firesTouchEvents && matchesBlockedClick(event))) {
@@ -672,6 +642,11 @@ const touchTwistTravel = 8;
 const fullTurn = 2 * Math.PI;
 
 export function bindCanvas(canvas, callback) {
+  const controller = new AbortController();
+  const listen = (target, type, handler, options) => target.addEventListener(type, handler, {
+    ...(typeof options === "boolean" ? { capture: options } : options),
+    signal: controller.signal,
+  });
   if (timingEnabled) {
     const dispatch = callback;
     callback = (...args) => {
@@ -882,7 +857,7 @@ export function bindCanvas(canvas, callback) {
       send("move", sample, rect);
     }
   };
-  canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+  listen(canvas, "contextmenu", (event) => event.preventDefault());
   const observePen = (event) => {
     if (event.pointerType !== "pen") return;
     const { pointerId, type, target, clientX, clientY } = event;
@@ -916,7 +891,7 @@ export function bindCanvas(canvas, callback) {
   };
   for (const phase of ["pointerover", "pointerout", "pointerdown", "pointermove",
                        "pointerup", "pointercancel", "lostpointercapture"]) {
-    window.addEventListener(phase, observePen, true);
+    listen(window, phase, observePen, true);
   }
   installPalmRejection((target, x, y) => {
     const penNear = penPosition !== null || penContact !== null;
@@ -928,11 +903,11 @@ export function bindCanvas(canvas, callback) {
     return penNear && target instanceof HTMLCanvasElement &&
       protectedTouchBounds.some(([left, top, right, bottom]) =>
         x >= left && x < right && y >= top && y < bottom);
-  });
+  }, listen);
   // Chromium may report raw updates in parent coordinates inside an iframe.
   // Coalesced pointermove samples stay in the same space as down and up.
   if (!framed && window.isSecureContext && "onpointerrawupdate" in window) {
-    canvas.addEventListener("pointerrawupdate", sendStrokeMoves);
+    listen(canvas, "pointerrawupdate", sendStrokeMoves);
   }
   const beginPointer = (event) => {
     document.activeElement?.blur();
@@ -950,7 +925,7 @@ export function bindCanvas(canvas, callback) {
     if (activePointerType !== "touch") canvas.setPointerCapture(active);
     send(mode === "rotate" ? "rotateBegin" : mode === "pan" ? "panBegin" : mode === "pick" ? "pickBegin" : "begin", event);
   };
-  canvas.addEventListener("pointerdown", (event) => {
+  listen(canvas, "pointerdown", (event) => {
     if (modalOpen || ![0, 1].includes(event.button)) return;
     if (event.pointerType !== "touch") {
       if (active !== null || !event.isPrimary) return;
@@ -980,7 +955,7 @@ export function bindCanvas(canvas, callback) {
       pendingTouch = event;
     }
   });
-  canvas.addEventListener("pointermove", (event) => {
+  listen(canvas, "pointermove", (event) => {
     if (event.pointerType === "touch" && canvasTouches.has(event.pointerId)) {
       canvasTouches.set(event.pointerId, event);
       if (touchView && (event.pointerId === touchView.first || event.pointerId === touchView.second)) {
@@ -1021,11 +996,11 @@ export function bindCanvas(canvas, callback) {
     updateBrushCursor();
     releaseCapture(event.pointerId);
   };
-  canvas.addEventListener("pointerup", (event) => {
+  listen(canvas, "pointerup", (event) => {
     if (!modalOpen && event.pointerId === active) finishPointer(event);
   });
   for (const phase of ["pointerup", "pointercancel", "lostpointercapture"]) {
-    window.addEventListener(phase, (event) => {
+    listen(window, phase, (event) => {
       const id = event.pointerId;
       if (!canvasTouches.has(id) || event.pointerType !== "touch") return;
       if (touchView && (id === touchView.first || id === touchView.second)) {
@@ -1054,12 +1029,12 @@ export function bindCanvas(canvas, callback) {
     if (event.pointerId !== active) return;
     cancel();
   };
-  canvas.addEventListener("nyati-hide-canvas", () => {
+  listen(canvas, "nyati-hide-canvas", () => {
     leavePen();
     cancel();
   });
-  canvas.addEventListener("pointercancel", cancelActivePointer);
-  canvas.addEventListener("lostpointercapture", cancelActivePointer);
+  listen(canvas, "pointercancel", cancelActivePointer);
+  listen(canvas, "lostpointercapture", cancelActivePointer);
   const loseInput = () => {
     alt = false;
     penContact = null;
@@ -1068,11 +1043,11 @@ export function bindCanvas(canvas, callback) {
     for (const id of canvasTouches.keys()) releaseCapture(id);
     canvasTouches.clear();
   };
-  window.addEventListener("blur", loseInput);
-  document.addEventListener("visibilitychange", () => {
+  listen(window, "blur", loseInput);
+  listen(document, "visibilitychange", () => {
     if (document.hidden) loseInput();
   });
-  canvas.addEventListener(
+  listen(canvas, 
     "wheel",
     (event) => {
       event.preventDefault();
@@ -1082,15 +1057,13 @@ export function bindCanvas(canvas, callback) {
     },
     { passive: false },
   );
-  window.addEventListener("keydown", (event) => {
+  listen(window, "keydown", (event) => {
     if (modalOpen) {
       const key = event.key.toLowerCase();
       if (key === "escape") {
         event.preventDefault();
         event.stopPropagation();
         callback("dismissModal", 0, 0, 0, 0, false);
-      } else if (key === "tab") {
-        containDialogFocus(event);
       } else if (
         (event.ctrlKey || event.metaKey) &&
         ["s", "z", "y"].includes(key)
@@ -1120,7 +1093,7 @@ export function bindCanvas(canvas, callback) {
       return;
     }
   });
-  window.addEventListener("keyup", (event) => {
+  listen(window, "keyup", (event) => {
     if (event.code === "Space") space = false;
     if (event.key === "Alt") alt = false;
     updateBrushCursor();
@@ -1131,4 +1104,12 @@ export function bindCanvas(canvas, callback) {
     updateBrushCursor();
   });
   resize.observe(canvas);
+  const cursorUpdater = updateBrushCursor;
+  return () => {
+    controller.abort();
+    resize.disconnect();
+    if (cursorFrame) cancelAnimationFrame(cursorFrame);
+    if (cancelCanvasGesture === cancel) cancelCanvasGesture = undefined;
+    if (updateBrushCursor === cursorUpdater) updateBrushCursor = undefined;
+  };
 }

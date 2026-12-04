@@ -1,49 +1,10 @@
-//! Disposable, bounded chrome preview using the selected engine and CPU renderer.
+//! Disposable, bounded brush preview using the selected engine and CPU renderer.
 //! Never admitted to the editor, project, history, or recent-size list.
-#[cfg(feature = "chrome")]
-use dioxus::prelude::*;
 use nyatidraw_api::DrawingTool;
-#[cfg(feature = "chrome")]
-use nyatidraw_api::{BrushSettings, PencilTemplate, UiProjection};
 use nyatidraw_brush::{BrushEvaluator, RoundBrushEvaluator, begin_round_stroke};
 use nyatidraw_input::{PenButtons, Point, PointerPhase, StylusSample};
 use nyatidraw_paint_cpu::{CpuCanvas, PremultipliedRgba8};
 use nyatidraw_tiles::FlattenedRgba8;
-
-#[cfg(feature = "chrome")]
-#[component]
-pub fn BrushStrokePreview(
-    tool: DrawingTool,
-    pencil_template: PencilTemplate,
-    size_tenths: u16,
-    opacity_u16: u16,
-    settings: BrushSettings,
-) -> Element {
-    let host = use_context::<crate::UiHost>();
-    let image = use_memo(use_reactive(
-        (
-            &tool,
-            &pencil_template,
-            &size_tenths,
-            &opacity_u16,
-            &settings,
-        ),
-        move |(tool, pencil_template, size, opacity, settings)| {
-            let mut projection = UiProjection::empty();
-            projection.drawing_tool = tool;
-            projection.pencil_template = pencil_template;
-            projection.brush_size_tenths = size;
-            projection.brush_opacity_u16 = opacity;
-            projection.brush_settings = settings;
-            render(host.preview_preset(&projection), tool).ok()
-        },
-    ));
-    rsx! { div { class: "brush-stroke-preview", title: "현재 브러시의 필압 변화 예시 · 흑백 표시, 큰 크기는 축소 · 보정 감각은 실제 획으로 확인",
-        if let Some(source) = image.read().as_ref() {
-            img { src: "{source}", draggable: "false", alt: "현재 브러시 획 미리보기" }
-        }
-    } }
-}
 
 /// Renders an isolated exemplar stroke for the tool properties panel.
 ///

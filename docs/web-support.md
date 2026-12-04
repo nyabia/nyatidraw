@@ -5,7 +5,7 @@
 
 개발판의 Windows와 웹은 Longbridge GPUI Kit 화면을 공유한다. 지원 브라우저와 확인한 작업은
 [GPUI 편집기 결정](decisions/ADR-0066-gpui-editor.md)에 기록했다.
-이전 릴리스에서는 데스크톱과 같은 공용 Dioxus 화면과 NTDR 저장 형식을 Pages에 배포했다.
+이전 릴리스에서도 Windows와 웹은 NTDR 저장 형식을 공유했다.
 이후 선택·채우기·변형·그룹·도킹을 공용 편집 코어에 연결한 확장도 Pages에 배포했다.
 Windows alpha.14의 패키징·공개 결과는 [배포 기록](releasing.md)에서 확인한다. 아래 현재 소스 범위와 과거
 공용 UI/NTDR 배포 기록, 초기 별도 UI 스파이크 기록을 구분한다.
@@ -69,11 +69,11 @@ completed tile delta + metadata → dedicated Worker (own WASM)
 - `crates/editor`: 선택 제스처·레이어 변경 계획·픽셀 편집·스포이트·자유 변형 세션·핸들 좌표를
   데스크톱에서 추출했다. 양쪽이 같은 구현을 호출하며, DB 쓰기와 이력 수용은 호스트가 맡는다.
 - `crates/web-core`: `editor`/`brush`/`input`/`paint-cpu`/`tiles`/`document` 재사용.
-  Dioxus, wgpu, redb, Windows API 없이 브라우저 자원 한도와 세션 이력을 관리한다.
+  UI 프레임워크, wgpu, redb, Windows API 없이 브라우저 자원 한도와 세션 이력을 관리한다.
 - `crates/project-web`: 웹 문서와 공용 프로젝트 저장소 사이의 어댑터.
   `project-redb::MemoryProjectDb`로 데스크톱과 같은 redb 파일·타일 압축·메타데이터를 사용한다.
 - `apps/web-worker`: 공용 NTDR 인코딩과 IndexedDB 쓰기를 실행하는 별도 WASM/JS Worker.
-  변경 타일을 전달받으며 Dioxus나 렌더러를 초기화하지 않는다.
+  변경 타일을 전달받으며 편집 화면이나 렌더러를 초기화하지 않는다.
 - `crates/paint-gpu::GpuCompositeScene`: 기존 합성기를 웹 호스트에서도 사용한다.
   새 브러시 엔진이나 Canvas 2D 그림판을 따로 만들지 않았다.
 
@@ -458,4 +458,4 @@ NTDR 통합의 별도 경계는 [ADR-0061](decisions/ADR-0061-shared-ntdr-browse
 이는 경로 정보에 대한 제한된 검사이며 모든 종류의 민감정보 부재를 증명하는 것은 아니다.
 
 웹 호스트 경계는 [ADR-0059](decisions/ADR-0059-web-editor-spike.md),
-공용 화면은 [ADR-0060](decisions/ADR-0060-shared-dioxus-editor-ui.md)을 따른다.
+현재 공용 화면은 [ADR-0066](decisions/ADR-0066-gpui-editor.md)을 따른다.

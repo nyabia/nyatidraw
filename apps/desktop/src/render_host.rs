@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -48,7 +48,6 @@ struct Pending {
     controls: Controls,
     retire: bool,
     activations: VecDeque<PathBuf>,
-    #[cfg(feature = "gpui")]
     backdrop: Option<BackdropRequest>,
 }
 
@@ -59,7 +58,6 @@ struct Controls {
     save_as: bool,
 }
 
-#[cfg(feature = "gpui")]
 pub(crate) struct BackdropRequest {
     pub size: [u32; 2],
     pub scale: f64,
@@ -67,7 +65,6 @@ pub(crate) struct BackdropRequest {
     pub reply: async_channel::Sender<Result<image::Frame, String>>,
 }
 
-#[cfg(feature = "gpui")]
 impl BackdropRequest {
     fn capture(&self, renderer: &mut CanvasSurfaceRenderer) -> Result<image::Frame, String> {
         let mut frame = renderer.canvas.overlay_viewport(self.size, self.scale)?;
@@ -127,7 +124,6 @@ struct Inner {
     started: AtomicBool,
     finished: AtomicBool,
     surface_retired: AtomicBool,
-    parent: Option<Weak<dyn Send + Sync>>,
     child: isize,
     live_ink: LiveInkBridge,
 }
@@ -135,8 +131,7 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct RenderHost(Arc<Inner>);
 
-/// Only VDOM-owned UI handles share this lease. HWND state and the actor do
-/// not own it, so dropping the VDOM cannot create a parent/worker ownership cycle.
+/// Only GPUI-owned handles share this lease; HWND state and the actor do not.
 pub(crate) struct RenderLifetime(pub RenderHost);
 
 impl Drop for RenderLifetime {
@@ -146,11 +141,7 @@ impl Drop for RenderLifetime {
 }
 
 impl RenderHost {
-    pub(crate) fn new(
-        parent: Option<Weak<dyn Send + Sync>>,
-        child: isize,
-        live_ink: LiveInkBridge,
-    ) -> Self {
+    pub(crate) fn new(child: isize, live_ink: LiveInkBridge) -> Self {
         Self(Arc::new(Inner {
             pending: Mutex::new(Pending::default()),
             changed: Condvar::new(),
@@ -158,25 +149,16 @@ impl RenderHost {
             started: AtomicBool::new(false),
             finished: AtomicBool::new(true),
             surface_retired: AtomicBool::new(true),
-            parent,
             child,
             live_ink,
         }))
     }
 
-    /// Called during the root's initial render after `WebView` construction.
-    /// Browser DOM mount and mutation acknowledgement have not yet been proven.
+    /// Starts the actor after the child HWND and the GPUI editor are constructed.
     pub(crate) fn start(&self) {
         if self.0.started.swap(true, Ordering::AcqRel) {
             return;
         }
-        let parent = match &self.0.parent {
-            Some(anchor) => match anchor.upgrade() {
-                Some(parent) => Some(parent),
-                None => return,
-            },
-            None => None,
-        };
         if self
             .0
             .pending
@@ -192,8 +174,6 @@ impl RenderHost {
         let result = thread::Builder::new()
             .name("nyatidraw-render".into())
             .spawn(move || {
-                // Keep this anchor outside the catch boundary. Every surface,
-                // including one unwound by startup/render failure, drops first.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&inner)));
                 if result.is_err() {
                     inner.live_ink.publish_workspace_error(
@@ -210,7 +190,6 @@ impl RenderHost {
                     thread::current().id()
                 );
                 inner.surface_retired.store(true, Ordering::Release);
-                drop(parent);
                 inner.finished.store(true, Ordering::Release);
                 inner.live_ink.request_redraw();
             });
@@ -250,10 +229,11 @@ impl RenderHost {
     pub(crate) fn geometry(&self, geometry: Geometry) {
         self.update(|pending| pending.geometry = geometry);
     }
-    #[cfg(feature = "gpui")]
+
     pub(crate) fn request_backdrop(&self, request: BackdropRequest) {
         self.update(|pending| pending.backdrop = Some(request));
     }
+
     pub(crate) fn close(&self) {
         self.update(|pending| pending.controls.close = true);
     }
@@ -300,16 +280,6 @@ impl RenderHost {
         true
     }
 
-    #[cfg(feature = "legacy-ui")]
-    #[cfg_attr(
-        feature = "gpui",
-        allow(dead_code, reason = "Only the legacy shell uses this adapter.")
-    )]
-    pub(crate) fn exit_ready(&self) -> bool {
-        self.retire();
-        self.finished()
-    }
-
     pub(crate) fn surface_retired(&self) -> bool {
         self.0.surface_retired.load(Ordering::Acquire)
     }
@@ -339,6 +309,32 @@ impl RenderHost {
     }
 }
 
+fn wait_for_batch(inner: &Inner, renderer: &CanvasSurfaceRenderer, closing: bool) -> Pending {
+    let mut pending = inner
+        .pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !pending.wake
+        && !closing
+        && !inner.live_ink.is_saving_as()
+        && !renderer.canvas.has_pending_artwork()
+    {
+        pending = inner
+            .changed
+            .wait(pending)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    if !pending.wake {
+        pending = inner
+            .changed
+            .wait_timeout(pending, Duration::from_millis(20))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+    // Drop the lock before the actor performs GPU, project or HWND operations.
+    pending.take_batch()
+}
+
 fn run(inner: &Inner) {
     use windows::Win32::Foundation::HWND;
     println!(
@@ -359,29 +355,7 @@ fn run(inner: &Inner) {
     };
     let mut closing = false;
     loop {
-        let mut pending = inner
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !pending.wake
-            && !closing
-            && !inner.live_ink.is_saving_as()
-            && !renderer.canvas.has_pending_artwork()
-        {
-            pending = inner
-                .changed
-                .wait(pending)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        if !pending.wake {
-            pending = inner
-                .changed
-                .wait_timeout(pending, Duration::from_millis(20))
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
-        }
-        let work = pending.take_batch();
-        drop(pending); // GPU, project and HWND operations never hold this lock.
+        let work = wait_for_batch(inner, &renderer, closing);
         let _frame_batch = crate::performance::FrameBatch::begin(
             work.retire
                 || work.controls.close
@@ -437,13 +411,14 @@ fn run(inner: &Inner) {
                 inner.live_ink.publish_workspace_error(error);
             }
         } else {
-            #[cfg(feature = "gpui")]
             if let Some(request) = work.backdrop
                 && !work.geometry.visible
                 && request.epoch == inner.live_ink.project_epoch()
                 && !request.reply.is_closed()
             {
-                renderer.canvas.poll_save_as(&renderer.device, &renderer.queue);
+                renderer
+                    .canvas
+                    .poll_save_as(&renderer.device, &renderer.queue);
                 let result = request.capture(&mut renderer);
                 if request.reply.try_send(result).is_ok() {
                     inner.live_ink.notify_ui();

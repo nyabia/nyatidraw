@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui_kit::{App, Bounds, Pixels, RenderImage, Size, Window, px, size};
+use gpui_kit::{App, Bounds, Corners, Pixels, RenderImage, Size, Window, px, size};
 
 use crate::{
     desktop_canvas::DesktopCanvasHandle, live_ink::LiveInkBridge, render_host::BackdropRequest,
@@ -115,7 +115,7 @@ pub(super) fn paint(
     if let Err(error) = window.paint_image(
         clip,
         Bounds::new(clip.origin, size),
-        Default::default(),
+        Corners::default(),
         image,
         0,
         false,

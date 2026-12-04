@@ -1,13 +1,61 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
-include!("desktop_runtime_modules.rs");
+mod artwork_clipboard;
+#[cfg(windows)]
+mod desktop_canvas;
+#[cfg(windows)]
+mod edit_gesture;
+#[cfg(windows)]
+mod edit_worker;
+#[cfg(windows)]
+mod file_associations;
 #[cfg(windows)]
 mod gpui_host;
 #[cfg(windows)]
-const GPUI_SHELL: bool = true;
+mod image_import;
+#[cfg(windows)]
+mod input_preferences;
+#[cfg(windows)]
+mod layout_store;
+#[cfg(windows)]
+mod live_ink;
+#[cfg(windows)]
+mod native_canvas;
 #[cfg(windows)]
 mod palette_preferences;
+#[cfg(windows)]
+mod performance;
+#[cfg(windows)]
+mod performance_probe;
+#[cfg(windows)]
+mod performance_workload;
+#[cfg(windows)]
+mod pressure_preferences;
+#[cfg(windows)]
+mod preview;
+#[cfg(windows)]
+mod recent_projects;
+#[cfg(windows)]
+mod render_host;
+#[cfg(windows)]
+mod save_as;
+#[cfg(windows)]
+mod scaled_export;
+#[cfg(windows)]
+mod single_instance;
+#[cfg(windows)]
+mod sketchbook;
+#[cfg(windows)]
+mod sprite_export;
+#[cfg(windows)]
+mod transform_gesture;
+#[cfg(windows)]
+mod transform_worker;
+#[cfg(windows)]
+mod updates;
+#[cfg(windows)]
+mod workspace_appearance;
 
 #[cfg(windows)]
 pub(crate) fn elapsed_since_launch() -> u128 {

@@ -456,14 +456,12 @@ impl ProjectLocation {
             };
         }
 
-        #[cfg(windows)]
         if let Some(path) = crate::recent_projects::last_existing()
             && let Ok(Some(location)) = Self::from_positional_path(path)
         {
             return location;
         }
 
-        #[cfg(windows)]
         if let Some(directory) = crate::sketchbook::directory() {
             if let Err(error) = std::fs::create_dir_all(&directory) {
                 // Keep this destination so the ordinary project-open error is
@@ -488,7 +486,6 @@ impl ProjectLocation {
     }
 
     fn from_project_path(path: PathBuf) -> Self {
-        #[cfg(windows)]
         if crate::sketchbook::is_managed_recovery(&path) {
             return Self::UntitledRecovery(path);
         }
@@ -644,7 +641,6 @@ impl SharedGpuCanvas {
 
     pub(crate) fn new(live_ink: LiveInkBridge) -> Self {
         let project_location = ProjectLocation::from_environment_or_args();
-        #[cfg(windows)]
         match &project_location {
             ProjectLocation::Explicit { path, .. } | ProjectLocation::UntitledRecovery(path) => {
                 crate::updates::set_project_path(path.clone());
@@ -666,7 +662,7 @@ impl SharedGpuCanvas {
     ///
     /// The caller owns the instance, adapter, device, queue, and surface. This
     /// keeps the editor/durability runtime independent from a particular UI
-    /// compositor, including Dioxus Native's former custom-paint callback.
+    /// compositor.
     pub(crate) fn resume(
         &mut self,
         adapter: &wgpu::Adapter,
@@ -947,7 +943,6 @@ impl SharedGpuCanvas {
             self.live_ink
                 .restore_export_failure_after_reopen(previous_export);
         }
-        #[cfg(windows)]
         if let ProjectLocation::Explicit { path, .. } = &self.project_location {
             crate::updates::set_project_path(path.clone());
         }
@@ -1029,7 +1024,6 @@ impl SharedGpuCanvas {
         match ActiveCanvas::new(device, queue, &self.live_ink, &self.project_location) {
             Ok(canvas) => {
                 self.state = CanvasState::Active(Box::new(canvas));
-                #[cfg(windows)]
                 if let ProjectLocation::Explicit { path, .. } = &self.project_location {
                     crate::updates::set_project_path(path.clone());
                 }
@@ -1069,7 +1063,7 @@ impl SharedGpuCanvas {
     ///
     /// A child-HWND host presents the returned texture to its own surface. The
     /// origin is intentionally `(0, 0)`: Win32 input delivered to that child is
-    /// relative to the child, not to the `WebView` parent.
+    /// relative to the child, not to the GPUI parent.
     pub(crate) fn mask_render_trace_authorized(&self) -> bool {
         matches!(&self.state, CanvasState::Active(canvas) if canvas.mask_trace.present || canvas.mask_trace.remaining > 0)
     }
@@ -1082,7 +1076,6 @@ impl SharedGpuCanvas {
             .then_some([canvas.canvas_spec.width_px, canvas.canvas_spec.height_px])
     }
 
-    #[cfg(all(windows, feature = "gpui"))]
     pub(crate) fn overlay_viewport(
         &mut self,
         size: [u32; 2],
@@ -1096,7 +1089,9 @@ impl SharedGpuCanvas {
         canvas
             .render(size[0], size[1], scale, self.geometry_epoch)
             .ok_or("캔버스 보기를 그리지 못했습니다.")?;
-        canvas.scene.readback_display()
+        canvas
+            .scene
+            .readback_display()
             .map_err(|error| format!("캔버스 보기를 읽지 못했습니다: {error:?}"))?
             .ok_or_else(|| "캔버스 보기가 준비되지 않았습니다.".into())
     }
@@ -1310,7 +1305,7 @@ impl ActiveCanvas {
         } else {
             // Project activation clears semantic document fields but preserves
             // this process's monotonic revision. Start the incoming document
-            // from that baseline so Dioxus never observes a revision rollback.
+            // from that baseline so the UI never observes a revision rollback.
             projection.install_authoritative(authoritative);
             projection.stage_history(initial_history);
             let session_dock = projection.current().dock.clone();
@@ -1423,12 +1418,9 @@ impl ActiveCanvas {
             canvas.enqueue_initial_commands(live_ink);
         }
         live_ink.set_admission_layer(active_layer);
-        #[cfg(windows)]
-        {
-            let (ProjectLocation::Explicit { path, .. } | ProjectLocation::UntitledRecovery(path)) =
-                project_location;
-            canvas.stroke.materializer.remember_project(path.clone());
-        }
+        let (ProjectLocation::Explicit { path, .. } | ProjectLocation::UntitledRecovery(path)) =
+            project_location;
+        canvas.stroke.materializer.remember_project(path.clone());
         Ok(canvas)
     }
 
@@ -1946,7 +1938,7 @@ impl ActiveCanvas {
         // Native samples already carry the renderer-published document
         // coordinates from their admission moment. Consume their End and put
         // its closed stroke in the writer FIFO before accepting same-frame UI
-        // commands, especially Save. This never feeds samples through Dioxus.
+        // commands, especially Save.
         self.stroke.selected_layer_locked = self
             .scene
             .tree()
@@ -5688,7 +5680,6 @@ enum WorkerRequest {
         reply: SyncSender<Result<ArtworkOutcome, EditFailure>>,
     },
     FlushToolState,
-    #[cfg(windows)]
     RememberProject(PathBuf),
     PickerPreview {
         request: picker_preview::PickerRead,
@@ -6119,7 +6110,6 @@ impl MaterializationWorker {
         }
     }
 
-    #[cfg(windows)]
     fn remember_project(&self, path: PathBuf) {
         if let Some(sender) = &self.sender
             && sender
@@ -6371,7 +6361,7 @@ fn materialization_loop(
     let mut last_export: Option<export_receipt::ExportReceipt> = None;
     // This is intentionally independent of the project snapshot id: undo can
     // select an older durable snapshot while still needing a newer mailbox
-    // publication than the frame currently visible in Dioxus.
+    // publication than the frame currently visible in the editor.
     let mut thumbnail_generation = 1_u64;
     let mut exit = WorkerExit::Drained;
     let mut selection = None;
@@ -6511,7 +6501,6 @@ fn materialization_loop(
                 continue;
             }
             WorkerRequest::FlushToolState => continue,
-            #[cfg(windows)]
             WorkerRequest::RememberProject(path) => {
                 if let Err(error) = crate::recent_projects::record_opened(path) {
                     live_ink
@@ -7557,7 +7546,6 @@ fn export_probe_boundary(path: &std::path::Path, stage: &str) {
     }
 }
 
-#[cfg(windows)]
 fn replace_file(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows::{
@@ -7583,11 +7571,6 @@ fn replace_file(source: &std::path::Path, destination: &std::path::Path) -> std:
         )
         .map_err(std::io::Error::other)
     }
-}
-
-#[cfg(not(windows))]
-fn replace_file(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(source, destination)
 }
 
 #[allow(clippy::cast_possible_truncation)]

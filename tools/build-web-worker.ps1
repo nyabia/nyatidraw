@@ -6,7 +6,7 @@ Set-StrictMode -Version Latest
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $public = [IO.Path]::GetFullPath($PublicDirectory)
 $relative = [IO.Path]::GetRelativePath($repositoryRoot, $public).Replace('\', '/')
-if ($relative -notmatch '^target/(?:dx/nyatidraw-web/(?:release|debug)/web/public|gpui-web/(?:release|debug)/(?:public|stage-[0-9a-f]{32}))$') {
+if ($relative -notmatch '^target/gpui-web/(?:release|debug)/(?:public|stage-[0-9a-f]{32})$') {
     throw 'Worker output must be inside the generated web build.'
 }
 $version = '0.2.127'

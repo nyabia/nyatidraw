@@ -21,6 +21,7 @@ use windows::Win32::{
 
 use super::pointer_id;
 
+#[derive(Clone, Copy)]
 pub(super) enum TouchTarget {
     Canvas,
     Editor(HWND),
@@ -94,7 +95,11 @@ impl PalmRejection {
                         }
                     };
                 if message == WM_POINTERACTIVATE {
-                    return reject.then_some(LRESULT(PA_NOACTIVATE as isize));
+                    return reject.then(|| {
+                        LRESULT(
+                            isize::try_from(PA_NOACTIVATE).expect("PA_NOACTIVATE fits in isize"),
+                        )
+                    });
                 }
                 self.record_touch_start(
                     pointer,
@@ -135,7 +140,8 @@ mod tests {
     #[test]
     fn protected_panel_hits_follow_current_parent_client_bounds() {
         let palm = PalmRejection::default();
-        palm.set_protected_panel_bounds(vec![[20, 40, 80, 100], [240, 80, 380, 126]]);
+        palm.protected_panel_bounds
+            .replace(vec![[20, 40, 80, 100], [240, 80, 380, 126]]);
         for (x, y, blocked) in [
             (20, 40, true),
             (79, 99, true),
@@ -147,20 +153,20 @@ mod tests {
         ] {
             assert_eq!(palm.protected_panel_at(POINT { x, y }), blocked);
         }
-        palm.set_protected_panel_bounds(vec![]);
+        palm.protected_panel_bounds.replace(Vec::new());
         assert!(!palm.protected_panel_at(POINT { x: 20, y: 40 }));
     }
 
     #[test]
     fn rejected_palm_cannot_reappear_as_a_click_but_next_tool_touch_can_click() {
         let palm = PalmRejection::default();
-        let target = || TouchTarget::Canvas;
+        let target = TouchTarget::Canvas;
         let primary = WPARAM(1);
         palm.pen_near.set(true);
         palm.record_touch_start(1, true, true);
         palm.pen_near.set(false);
-        assert!(palm.filter(target(), WM_POINTERUPDATE, primary).is_some());
-        assert!(palm.filter(target(), WM_POINTERUP, primary).is_some());
+        assert!(palm.filter(target, WM_POINTERUPDATE, primary).is_some());
+        assert!(palm.filter(target, WM_POINTERUP, primary).is_some());
         assert!(palm.rejects_promoted_mouse(0xff51_5780));
         assert!(!palm.rejects_promoted_mouse(0xff51_5700));
         assert!(!palm.rejects_promoted_mouse(0));
@@ -168,8 +174,8 @@ mod tests {
         palm.pen_near.set(true);
         palm.record_touch_start(2, true, false);
         palm.record_touch_start(3, false, true);
-        assert!(palm.filter(target(), WM_POINTERUPDATE, WPARAM(3)).is_some());
-        assert!(palm.filter(target(), WM_POINTERUPDATE, WPARAM(2)).is_none());
+        assert!(palm.filter(target, WM_POINTERUPDATE, WPARAM(3)).is_some());
+        assert!(palm.filter(target, WM_POINTERUPDATE, WPARAM(2)).is_none());
         assert!(!palm.rejects_promoted_mouse(0xff51_5780));
     }
 }

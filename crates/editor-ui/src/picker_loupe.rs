@@ -1,5 +1,3 @@
-#[cfg(feature = "chrome")]
-use dioxus::prelude::*;
 use std::sync::Arc;
 const PATCH_SIZE: u16 = 13;
 
@@ -16,7 +14,7 @@ pub struct PickerFrame {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PickerSnapshot {
-    /// `WebView` client CSS pixels, including the native canvas layout origin.
+    /// Cursor position in client CSS pixels, including the canvas layout origin.
     pub cursor_css: [f64; 2],
     pub frame: Option<Arc<PickerFrame>>,
     pub pending: bool,
@@ -65,44 +63,4 @@ pub fn sample_frame(
         data_uri: crate::preview::png_data_uri(&png, 4096, "picker")?,
         linear_pixels: surface.pixels.into(),
     })
-}
-
-/// Read-only feedback; gesture ownership stays with the host.
-/// # Errors
-/// Propagates Dioxus rendering errors.
-#[cfg(feature = "chrome")]
-pub fn picker_loupe(snapshot: PickerSnapshot) -> Element {
-    let [x, y] = snapshot.cursor_css;
-    let top = if y >= 190.0 { y - 180.0 } else { y + 26.0 };
-    let position = format!(
-        "left:clamp(6px,{}px,calc(100vw - 138px));top:clamp(6px,{top}px,calc(100vh - 160px))",
-        x - 66.0
-    );
-    let candidate = snapshot.frame.as_ref().and_then(|frame| frame.candidate);
-    let swatch = candidate.map_or_else(String::new, |[r, g, b, _]| {
-        format!("background:rgb({r} {g} {b})")
-    });
-    let status = if snapshot.pending {
-        "…"
-    } else if snapshot.error.is_some() && snapshot.frame.is_none() {
-        "채취 실패"
-    } else if candidate.is_none() {
-        "투명"
-    } else {
-        ""
-    };
-    rsx! {
-        aside { class: "picker-loupe", style: position, aria_label: "스포이트 확대 미리보기",
-            div { class: "picker-pixels",
-                if let Some(frame) = snapshot.frame {
-                    img { src: frame.data_uri.to_string(), alt: "커서 주변 픽셀", draggable: "false", "data-pixel-size": "{frame.size}" }
-                }
-                span { class: "picker-center" }
-            }
-            div { class: "picker-candidate",
-                span { class: "picker-swatch", style: swatch }
-                span { "{status}" }
-            }
-        }
-    }
 }

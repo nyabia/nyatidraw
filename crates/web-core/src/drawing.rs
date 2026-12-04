@@ -637,7 +637,7 @@ mod tests {
     }
 
     fn grid_document() -> WebDocument {
-        let mut doc = WebDocument::import_rgba8(352, 80, &[0; 352 * 80 * 4]).unwrap();
+        let mut doc = WebDocument::import_rgba8(352, 80, &vec![0; 352 * 80 * 4]).unwrap();
         doc.select_tool(WebTool::Pen).unwrap();
         doc.set_brush_settings(crate::BrushSettings {
             smoothing: 0,
@@ -836,7 +836,8 @@ mod tests {
     fn coarse_curves_commit_closer_to_the_fractional_raster_without_extremum_shelves() {
         const WIDTH: u16 = 1120;
         const HEIGHT: u16 = 360;
-        let draw = |curve: fn(f64) -> f64, reverse: bool, coarse: bool, refine: bool| {
+        type Curve = fn(f64) -> f64;
+        let draw = |curve: Curve, reverse: bool, coarse: bool, refine: bool| {
             let mut doc = WebDocument::new(crate::CanvasSpec {
                 width_px: u32::from(WIDTH),
                 height_px: u32::from(HEIGHT),
@@ -905,7 +906,7 @@ mod tests {
             }
             max
         };
-        let cases: [(fn(f64) -> f64, bool); 3] = [
+        let cases: [(Curve, bool); 3] = [
             (
                 |t| {
                     4.0 * (std::f64::consts::TAU * t).sin() + 2.0 * (std::f64::consts::PI * t).sin()

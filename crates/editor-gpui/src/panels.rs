@@ -61,11 +61,9 @@ fn commit_field(view: &mut EditorView, label: &'static str, cx: &mut Context<Edi
     let commit = field.commit.clone();
     let error = commit(view, &text, cx).err().map(str::to_owned);
     let ok = error.is_none() && view.notice.is_none();
-    if ok {
-        if let Some(field) = view.panels.fields.get_mut(label) {
-            field.dirty = false;
-            field.authority.clear();
-        }
+    if ok && let Some(field) = view.panels.fields.get_mut(label) {
+        field.dirty = false;
+        field.authority.clear();
     }
     view.panels.input_error = error;
     cx.notify();
@@ -150,11 +148,11 @@ pub(crate) fn reconcile_preview(view: &mut EditorView, cx: &mut Context<EditorVi
                 view.panels.pending_preview = None;
                 return;
             };
-            (commit && t.can_commit && t.transform == value).then(|| {
-                EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Commit {
+            (commit && t.can_commit && t.transform == value).then_some(EditorCommand::Edit(
+                EditCommand::FreeTransform(TransformCommand::Commit {
                     generation: t.generation,
-                }))
-            })
+                }),
+            ))
         }
         PendingPreview::Correction {
             epoch: expected,
@@ -171,13 +169,11 @@ pub(crate) fn reconcile_preview(view: &mut EditorView, cx: &mut Context<EditorVi
                 view.panels.pending_preview = None;
                 return;
             };
-            (commit && a.can_commit && a.adjustment == value).then(|| {
-                EditorCommand::Edit(EditCommand::ColorAdjustment(
-                    ColorAdjustmentCommand::Commit {
-                        generation: a.generation,
-                    },
-                ))
-            })
+            (commit && a.can_commit && a.adjustment == value).then_some(EditorCommand::Edit(
+                EditCommand::ColorAdjustment(ColorAdjustmentCommand::Commit {
+                    generation: a.generation,
+                }),
+            ))
         }
     };
     if acknowledged && !view.panels.has_unapplied_preview() {
@@ -237,19 +233,19 @@ fn apply_preview(
     }
     let p = view.host.snapshot();
     let command = if let Some(t) = &p.edit.transform {
-        t.can_commit.then(|| {
-            EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Commit {
-                generation: t.generation,
-            }))
-        })
+        t.can_commit
+            .then_some(EditorCommand::Edit(EditCommand::FreeTransform(
+                TransformCommand::Commit {
+                    generation: t.generation,
+                },
+            )))
     } else if let Some(a) = &p.edit.color_adjustment {
-        a.can_commit.then(|| {
-            EditorCommand::Edit(EditCommand::ColorAdjustment(
+        a.can_commit
+            .then_some(EditorCommand::Edit(EditCommand::ColorAdjustment(
                 ColorAdjustmentCommand::Commit {
                     generation: a.generation,
                 },
-            ))
-        })
+            )))
     } else {
         None
     };
@@ -685,14 +681,12 @@ impl PanelUi<'_, '_> {
                     if matches!(event, InputEvent::Change) {
                         field.dirty = input.read(cx).value().as_str() != field.authority;
                         if field.preview {
-                            if field.dirty {
-                                if let Some(pending) = &mut view.panels.pending_preview {
-                                    match pending {
-                                        PendingPreview::Transform { commit, .. }
-                                        | PendingPreview::Correction { commit, .. } => {
-                                            *commit = false
-                                        }
-                                    }
+                            if field.dirty
+                                && let Some(pending) = &mut view.panels.pending_preview
+                            {
+                                match pending {
+                                    PendingPreview::Transform { commit, .. }
+                                    | PendingPreview::Correction { commit, .. } => *commit = false,
                                 }
                             }
                             cx.notify();
@@ -704,11 +698,9 @@ impl PanelUi<'_, '_> {
                         let text = input.read(cx).value();
                         let error = on_commit(view, text.as_str(), cx).err().map(str::to_owned);
                         let ok = error.is_none() && view.notice.is_none();
-                        if ok {
-                            if let Some(field) = view.panels.fields.get_mut(label) {
-                                field.authority.clear();
-                                field.dirty = false;
-                            }
+                        if ok && let Some(field) = view.panels.fields.get_mut(label) {
+                            field.authority.clear();
+                            field.dirty = false;
                         }
                         if enter && ok {
                             window.focus(&view.focus, cx);

@@ -39,9 +39,9 @@
 | [전체 아키텍처](architecture.md) | 입력·드로잉·문서·렌더·저장은 어떻게 분리되는가? |
 | [성능 계약](performance.md) | “빠르다”를 무엇으로 측정하고 언제 실패로 판정하는가? |
 | [프로젝트 및 저장](project-format.md) | 빈 파일 초기화, 저장, export, 종료는 어떻게 안전하게 연결되는가? |
-| [구현 시작점](implementation.md) | 현재 workspace는 무엇을 고정하며 첫 PR은 어떤 순서인가? |
+| [초기 구현 기록](implementation.md) | 초기 Windows 프로토타입에서 무엇을 검증했는가? |
 | [편집기 UI 목표](editor-ui-target.md) | 현재 화면의 각 도구·패널·캔버스가 무엇을 의미하며 무엇이 아직 장식인가? |
-| [Windows 개발판 설치](development-install.md) | DX 개발 빌드를 어떻게 설치하고 `.ntdr` 더블클릭과 안전한 제거를 연결하는가? |
+| [Windows 개발판 설치](development-install.md) | GPUI 개발 빌드를 어떻게 설치하고 `.ntdr` 더블클릭과 안전한 제거를 연결하는가? |
 | [Godot 작업 폴더와 PNG 연결](godot-integration.md) | PNG를 NyatiDraw로 열 때 sibling `.ntdr`을 어떻게 찾고 안전하게 생성하는가? |
 | [스프린트 계획](sprints/README.md) | 어떤 순서와 통과 조건으로 구현하는가? |
 | [결정 기록](decisions/README.md) | 무엇을 확정했고 무엇을 기술 스파이크에 남겼는가? |

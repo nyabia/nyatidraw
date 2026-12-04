@@ -19,11 +19,10 @@ use crate::preview::{
 
 mod frame_previews;
 
-/// Canvas geometry shared between the compositor callback and native input.
+/// Canvas geometry shared between the render actor and native input.
 ///
-/// The custom-paint callback owns the physical surface metrics. The app-owned
-/// Blitz shell publishes the matching renderer layout origin only after it has
-/// resolved the DOM and cross-checked those metrics.
+/// The UI thread measures the child window; the render actor publishes the
+/// document mapping once it presents a frame for that geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CanvasViewportSnapshot {
     pub(crate) origin_client_px: Option<Point>,
@@ -307,13 +306,16 @@ pub(crate) struct AdmittedSample {
 
 impl LiveInkBridge {
     /// Called once by the primary shell before creating the canvas or UI.
-    pub(crate) fn enable_layout_persistence(&self) {
+    pub(crate) fn enable_layout_persistence(
+        &self,
+    ) -> Option<nyatidraw_editor_ui::layout_store::PanelHeights> {
         let weak = Arc::downgrade(&self.inner);
-        let (store, tree) = crate::layout_store::LayoutStore::open(Arc::new(move || {
-            if let Some(inner) = weak.upgrade() {
-                Self { inner }.notify_ui();
-            }
-        }));
+        let (store, tree, legacy_heights) =
+            crate::layout_store::LayoutStore::open(Arc::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    Self { inner }.notify_ui();
+                }
+            }));
         if self.inner.layout.set(store).is_ok() {
             *self
                 .inner
@@ -327,6 +329,9 @@ impl LiveInkBridge {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .projection
                 .dock = tree;
+            legacy_heights
+        } else {
+            None
         }
     }
 
@@ -341,24 +346,6 @@ impl LiveInkBridge {
             .layout
             .get()
             .and_then(crate::layout_store::LayoutStore::notice)
-    }
-
-    #[cfg(feature = "gpui")]
-    pub(crate) fn take_legacy_panel_heights(
-        &self,
-    ) -> Option<nyatidraw_editor_ui::layout_store::PanelHeights> {
-        self.inner.layout.get()?.take_legacy_panel_heights()
-    }
-
-    #[cfg(feature = "legacy-ui")]
-    #[cfg_attr(
-        feature = "gpui",
-        allow(dead_code, reason = "Only the legacy shell uses this adapter.")
-    )]
-    pub(crate) fn submit_panel_heights(&self, heights: &crate::layout_store::PanelHeights) {
-        if let Some(store) = self.inner.layout.get() {
-            store.submit_heights(heights);
-        }
     }
 
     pub(crate) fn workspace_appearance(&self) -> crate::workspace_appearance::WorkspaceAppearance {
@@ -640,7 +627,7 @@ impl LiveInkBridge {
     }
 
     /// Enqueues one versioned semantic command. This bounded lane cannot carry
-    /// raw input samples and is never touched per stylus sample by Dioxus.
+    /// raw input samples and is never touched by UI per stylus sample.
     pub(crate) fn push_editor_command(
         &self,
         based_on: Revision,
@@ -649,11 +636,6 @@ impl LiveInkBridge {
         self.push_editor_command_inner(based_on, command, false)
     }
 
-    #[cfg(any(test, feature = "gpui"))]
-    #[cfg_attr(
-        feature = "legacy-ui",
-        allow(dead_code, reason = "The GPUI canvas dialog awaits command receipts.")
-    )]
     pub(crate) fn push_tracked_command(
         &self,
         based_on: Revision,
@@ -715,7 +697,10 @@ impl LiveInkBridge {
             }
         }
         if track {
-            let mut protocol = self.inner.protocol.lock()
+            let mut protocol = self
+                .inner
+                .protocol
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if protocol.tracked_receipt.is_some() {
                 return Err(CanvasCommandQueueFull);
@@ -733,8 +718,7 @@ impl LiveInkBridge {
     }
 
     /// Enqueues a UI command against the authoritative projection observed at
-    /// the instant the event handler runs. Dioxus callbacks must not carry a
-    /// rendered projection revision across later semantic updates.
+    /// the instant the event handler runs, not against a captured revision.
     pub(crate) fn push_ui_editor_command(
         &self,
         command: EditorCommand,
@@ -807,7 +791,7 @@ impl LiveInkBridge {
     }
 
     /// Publishes the renderer/editor authority's response and immutable UI
-    /// projection, then schedules the root Dioxus component exactly once.
+    /// projection, then wakes the UI.
     pub(crate) fn publish_editor_event(
         &self,
         event: EditorEvent,
@@ -845,8 +829,7 @@ impl LiveInkBridge {
                 )
             {
                 *receipt = Some(event.clone());
-            }
-            else if let EditorEvent::CommandRejected { reason, .. } = &event {
+            } else if let EditorEvent::CommandRejected { reason, .. } = &event {
                 protocol.last_rejection = Some(*reason);
             }
             let sequence = protocol.next_event_sequence;
@@ -865,9 +848,12 @@ impl LiveInkBridge {
         (protocol.projection.clone(), protocol.latest_event.clone())
     }
 
-    #[cfg(feature = "gpui")]
     pub(crate) fn view_update(&self) -> (UiProjection, Option<nyatidraw_api::CommandRejectReason>) {
-        let mut protocol = self.inner.protocol.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut protocol = self
+            .inner
+            .protocol
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (protocol.projection.clone(), protocol.last_rejection.take())
     }
 
@@ -909,13 +895,11 @@ impl LiveInkBridge {
         .then_some((point, f64::from(p.brush_size_tenths) / 10.0))
     }
 
-    #[cfg(any(test, feature = "gpui"))]
-    #[cfg_attr(
-        feature = "legacy-ui",
-        allow(dead_code, reason = "The GPUI canvas dialog awaits command receipts.")
-    )]
     pub(crate) fn take_command_receipt(&self, id: u128) -> Option<Result<(), String>> {
-        let mut protocol = self.inner.protocol.lock()
+        let mut protocol = self
+            .inner
+            .protocol
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (tracked, event) = protocol.tracked_receipt.as_ref()?;
         if tracked.0 != id {
@@ -935,11 +919,17 @@ impl LiveInkBridge {
         Some(result)
     }
 
-    #[cfg(feature = "gpui")]
     pub(crate) fn abandon_command_receipt(&self, id: u128) {
-        let mut protocol = self.inner.protocol.lock()
+        let mut protocol = self
+            .inner
+            .protocol
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if protocol.tracked_receipt.as_ref().is_some_and(|(tracked, _)| tracked.0 == id) {
+        if protocol
+            .tracked_receipt
+            .as_ref()
+            .is_some_and(|(tracked, _)| tracked.0 == id)
+        {
             protocol.tracked_receipt = None;
         }
     }
@@ -1153,7 +1143,7 @@ impl LiveInkBridge {
     }
 
     /// The native child's input mapping stays child-local. Only disposable UI
-    /// feedback adds its measured position in the composition `WebView` client.
+    /// feedback adds the child's measured position in the parent client area.
     pub(crate) fn set_canvas_client_css_origin(&self, origin: Option<[f64; 2]>) {
         let changed = {
             let mut current = self
@@ -1199,7 +1189,6 @@ impl LiveInkBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
-
 
     pub(crate) fn publish_picker_snapshot(&self, snapshot: Option<PickerSnapshot>) {
         let changed = {

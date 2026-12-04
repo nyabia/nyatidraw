@@ -31,7 +31,7 @@
 | 펜으로 작업하다가 색상환 가운데에서 색을 고르고 즉시 E를 누른다. | 기존판은 지우개가 선택됐다. GPUI는 펜에 머물렀다. 같은 GPUI에서 펜 버튼을 누른 직후 E를 누르면 지우개로 전환됐다. | 색을 선택하고 키 하나로 지우개로 바꿀 수 있다. 색상 축의 방향키 조작도 유지한다. |
 | 그림 일부 또는 전체를 선택한 뒤 펜으로 작업한다. | 기존판은 캔버스 위에 ‘선택 영역 안에 그리는 중’과 변형·복사·해제를 표시했다. GPUI에는 이 줄이 없다. 선택과 단축키는 남아 있다. | 도구를 바꿔도 현재 선택을 확인하고 펜으로 바로 해제할 수 있다. 변형 중에는 같은 위치에서 적용·취소를 찾을 수 있다. |
 
-레이어 대상은 [GPUI의 행 메뉴](../../crates/editor-gpui/src/panels/layers.rs), [웹 보정 시작](../../crates/web-core/src/color_adjustment.rs), [Windows 보정 시작](../../apps/desktop/src/native_canvas/color_adjustment.rs)에서 확인할 수 있다. 도킹은 [GPUI 분할 핸들](../../crates/editor-gpui/src/dock.rs)과 [웹 명령 수신](../../apps/web/src/adapter.rs), 색상환은 [축의 포커스 처리](../../crates/editor-gpui/src/color_wheel.rs)와 [편집기 단축키](../../crates/editor-gpui/src/lib.rs), 선택 도구는 [기존 캔버스 조작부](../../crates/editor-ui/src/selection_context.rs)가 비교 지점이다.
+레이어 대상은 [GPUI의 행 메뉴](../../crates/editor-gpui/src/panels/layers.rs), [웹 보정 시작](../../crates/web-core/src/color_adjustment.rs), [Windows 보정 시작](../../apps/desktop/src/native_canvas/color_adjustment.rs)에서 확인할 수 있다. 도킹은 [GPUI 분할 핸들](../../crates/editor-gpui/src/dock.rs)과 [웹 명령 수신](../../apps/web/src/adapter.rs), 색상환은 [축의 포커스 처리](../../crates/editor-gpui/src/color_wheel.rs)와 [편집기 단축키](../../crates/editor-gpui/src/lib.rs), 선택 도구는 [기존 캔버스 조작부](https://github.com/nyabia/nyatidraw/blob/ff23dcba45b6228f9b12b54ad37e2fd96615d870/crates/editor-ui/src/selection_context.rs)가 비교 지점이다.
 
 ## 코드에서 찾은 후속 검증 항목
 
@@ -50,6 +50,6 @@
 | 애니메이션 프레임 넘기기 | 기존 프레임 목록은 좌우 방향키와 Home/End로 앞뒤·처음·끝 프레임을 선택하고 스크롤을 따라갔다. GPUI의 프레임 버튼에는 이 키 처리 경로가 없다. ‘앞으로·뒤로’ 버튼은 프레임 순서를 바꾸는 동작이다. | 프레임을 확인하려고 키를 연타해도 순서와 작품 데이터가 바뀌지 않고 현재 프레임이 보인다. |
 | 참조 이미지에서 색 채취 | 기존은 패널의 가용 높이를 활용하고 누르고 있는 동안 후보 색을 색 견본으로 보여줬다. GPUI의 이미지 영역은 높이 170px로 고정되고 채취 미리보기는 HEX 텍스트만 남았다. | 패널을 키운 만큼 그림이 커지고, 놓기 전에 실제 색을 눈으로 확인할 수 있다. |
 
-캔버스 적용은 [기존 처리](../../crates/editor-ui/src/page_panel.rs)와 [GPUI 처리](../../crates/editor-gpui/src/canvas_dialog.rs), 상태 표시는 [기존 상단 바](../../crates/editor-ui/src/chrome.rs), [Windows 호스트](../../apps/desktop/src/gpui_host.rs), [웹 호스트 표시](../../apps/gpui-web/src/platform.js)를 비교했다. 브러시·채우기·색 보정은 [공유 도구 패널](../../crates/editor-gpui/src/panels/artwork.rs), [기존 채우기](../../crates/editor-ui/src/fill_panel.rs), [기존 색 보정](../../crates/editor-ui/src/color_adjustment_dialog.rs)이 기준이다.
+캔버스 적용은 [기존 처리](https://github.com/nyabia/nyatidraw/blob/ff23dcba45b6228f9b12b54ad37e2fd96615d870/crates/editor-ui/src/page_panel.rs)와 [GPUI 처리](../../crates/editor-gpui/src/canvas_dialog.rs), 상태 표시는 [기존 상단 바](https://github.com/nyabia/nyatidraw/blob/ff23dcba45b6228f9b12b54ad37e2fd96615d870/crates/editor-ui/src/chrome.rs), [Windows 호스트](../../apps/desktop/src/gpui_host.rs), [웹 호스트 표시](../../apps/gpui-web/src/platform.js)를 비교했다. 브러시·채우기·색 보정은 [공유 도구 패널](../../crates/editor-gpui/src/panels/artwork.rs), [기존 채우기](https://github.com/nyabia/nyatidraw/blob/ff23dcba45b6228f9b12b54ad37e2fd96615d870/crates/editor-ui/src/fill_panel.rs), [기존 색 보정](https://github.com/nyabia/nyatidraw/blob/ff23dcba45b6228f9b12b54ad37e2fd96615d870/crates/editor-ui/src/color_adjustment_dialog.rs)이 기준이다.
 
 브러시 크기의 기본 12칸과 최근 4칸, 크기·불투명도 직접 입력, 접힌 필압 옵션은 전환 시 유지됐다. 내비게이터의 중심 이동·확대·맞춤, 히스토리의 실행 취소·다시 실행·분기, 참조 이미지의 열기·이동·확대·색 채취 경로도 코드 대조에서 확인했다. iPad와 물리 펜 조작은 별도 검증 대상이다.

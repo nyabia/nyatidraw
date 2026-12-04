@@ -194,9 +194,8 @@ impl ActivationInbox {
         Ok(())
     }
 
-    /// Binds the transport to the UI-thread-owned windows after Dioxus has
-    /// created them. Earlier messages remain queued and are posted once the
-    /// child canvas exists.
+    /// Binds the transport to the UI-thread-owned windows. Earlier messages
+    /// remain queued and are posted once the child canvas exists.
     pub(crate) fn attach_windows(&self, parent: HWND, child: HWND) {
         *self
             .inner
@@ -261,7 +260,7 @@ impl ActivationInbox {
             // These are best-effort foreground requests. Windows foreground
             // policy may decline SetForegroundWindow; the project activation
             // still reaches the primary through its own child message.
-            // SAFETY: `parent` is recorded only from the live Dioxus window.
+            // SAFETY: `parent` is recorded only from the live editor window.
             let _ = unsafe { ShowWindow(parent, SW_RESTORE) };
             // SAFETY: foregrounding is advisory and has no pointer contract.
             let _ = unsafe { SetForegroundWindow(parent) };

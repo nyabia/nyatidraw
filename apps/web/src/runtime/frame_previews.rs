@@ -1,4 +1,3 @@
-use crate::model_state::ReadableExt;
 use nyatidraw_api::FrameId;
 use nyatidraw_editor_ui::preview::{
     FrameThumbnailCache, FrameThumbnailRequest, FrameThumbnailSnapshot, frame_thumbnail_frame,
@@ -14,12 +13,12 @@ pub(super) struct State {
 }
 
 impl Editor {
-    pub fn frame_thumbnail_snapshot(self) -> FrameThumbnailSnapshot {
+    pub fn frame_thumbnail_snapshot(&self) -> FrameThumbnailSnapshot {
         self.read(|runtime| runtime.frame_previews.cache.snapshot())
             .unwrap_or_default()
     }
 
-    pub fn request_frame_thumbnails(self, frames: &[FrameId]) {
+    pub fn request_frame_thumbnails(&self, frames: &[FrameId]) {
         let cell = self.runtime.peek().clone();
         if let Some(runtime) = cell.borrow_mut().as_mut() {
             runtime
@@ -30,7 +29,7 @@ impl Editor {
         self.queue_frame_previews();
     }
 
-    pub(super) fn queue_frame_previews(self) {
+    pub(super) fn queue_frame_previews(&self) {
         let cell = self.runtime.peek().clone();
         let request = {
             let mut borrow = cell.borrow_mut();
@@ -46,8 +45,12 @@ impl Editor {
             runtime.frame_previews.running = true;
             request
         };
+        let editor = std::rc::Rc::downgrade(&self.0);
         spawn_local(async move {
             let _ = JsFuture::from(browser::background_turn(16.0)).await;
+            let Some(editor) = editor.upgrade().map(Editor) else {
+                return;
+            };
             let changed = {
                 let mut borrow = cell.borrow_mut();
                 let Some(runtime) = borrow.as_mut() else {
@@ -68,9 +71,9 @@ impl Editor {
                 }
             };
             if changed {
-                self.refresh();
+                editor.refresh();
             }
-            self.queue_frame_previews();
+            editor.queue_frame_previews();
         });
     }
 }

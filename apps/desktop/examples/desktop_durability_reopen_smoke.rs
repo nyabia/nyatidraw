@@ -499,10 +499,8 @@ mod windows {
                 output.push_str(&line);
                 output.push('\n');
                 if !close_posted && line.contains(close_after) {
-                    // Dioxus can publish the canvas marker while its top-level
-                    // window is still completing creation. Posting WM_CLOSE in
-                    // that narrow interval is accepted by Win32 but can be
-                    // superseded by the remaining framework initialization.
+                    // The native canvas can publish before GPUI completes its
+                    // top-level window creation.
                     thread::sleep(Duration::from_millis(500));
                     post_close_to_pid(pid)?;
                     close_posted = true;
@@ -578,7 +576,7 @@ mod windows {
             .parent()
             .and_then(Path::parent)
             .ok_or("smoke executable has no target profile directory")?;
-        let desktop = profile.join("nyatidraw-desktop.exe");
+        let desktop = profile.join("nyatidraw-gpui-desktop.exe");
         if !desktop.is_file() {
             return Err(format!(
                 "{} is missing; run `cargo build -p nyatidraw-desktop --release` first",

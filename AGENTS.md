@@ -12,7 +12,7 @@ later features merely to make an earlier spike look complete.
 
 ## Architectural boundaries
 
-- `crates/document`, `crates/input`, `crates/brush`, `crates/tiles`, and `crates/history` must not depend on GPUI, Dioxus, wgpu, Vello, redb, Win32, AppKit, or Wayland types.
+- `crates/document`, `crates/input`, `crates/brush`, `crates/tiles`, and `crates/history` must not depend on UI frameworks, wgpu, Vello, redb, Win32, AppKit, or Wayland types.
 - UI commands never carry raw stylus samples. The native input path bypasses editor UI state.
 - Hot-path queues are bounded. Within the configured primary and retry
   capacities, stroke phase transitions are preserved. Exhausting both lanes
