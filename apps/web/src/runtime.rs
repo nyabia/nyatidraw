@@ -329,9 +329,9 @@ impl Editor {
         runtime.resize();
         runtime.fit();
         *self.runtime.peek().borrow_mut() = Some(runtime);
-        let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, bool)>::new(
-            move |phase: String, x, y, pressure, time, is_pen| {
-                self.input(&phase, x, y, pressure, time, is_pen);
+        let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, bool, Option<bool>)>::new(
+            move |phase: String, x, y, pressure, time, is_pen, mouse_grid: Option<bool>| {
+                self.input(&phase, x, y, pressure, time, is_pen, mouse_grid.unwrap_or(false));
             },
         );
         browser::bind_canvas(&canvas, callback.as_ref().unchecked_ref());
@@ -481,15 +481,25 @@ impl Editor {
     }
 
     pub(crate) fn cancel_gesture(self) {
-        self.input("cancel", 0.0, 0.0, 0.0, 0.0, false);
+        self.input("cancel", 0.0, 0.0, 0.0, 0.0, false, false);
     }
 
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
+        clippy::too_many_arguments,
         clippy::too_many_lines
     )]
-    fn input(mut self, phase: &str, x: f64, y: f64, pressure: f64, time_ms: f64, is_pen: bool) {
+    fn input(
+        mut self,
+        phase: &str,
+        x: f64,
+        y: f64,
+        pressure: f64,
+        time_ms: f64,
+        is_pen: bool,
+        mouse_grid: bool,
+    ) {
         if *self.integration_busy.peek() || *self.integration_closed.peek() {
             return;
         }
@@ -879,7 +889,13 @@ impl Editor {
                 is_pen,
                 runtime.pressure_preset,
             );
+            if matches!(phase, "move" | "end") {
+                runtime
+                    .document
+                    .retain_mouse_grid_view(mouse_grid.then_some(runtime.viewport));
+            }
             let update = match phase {
+                "begin" if mouse_grid => runtime.document.begin_mouse_stroke(sample, runtime.viewport),
                 "begin" => runtime
                     .document
                     .begin_stroke_at_scale(sample, runtime.viewport.zoom),
