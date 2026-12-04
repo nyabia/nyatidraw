@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use nyatidraw_brush::{
     BrushDab, BrushEvaluator, LiveDabLimits, RoundBrushStroke, begin_round_stroke,
 };
-use nyatidraw_input::{PenButtons, Point, PointerPhase, StrokePath, StrokePathError, StylusSample};
+use nyatidraw_input::{
+    PenButtons, Point, PointerPhase, StrokePath, StrokePathError, StylusSample, ViewportTransform,
+};
 use nyatidraw_paint_cpu::{CpuCanvas, PremultipliedRgba8};
 
 use crate::{
@@ -12,25 +14,85 @@ use crate::{
     srgb8_to_linear_premultiplied,
 };
 
+mod mouse_grid;
+
 const MAX_DABS_PER_UPDATE: u32 = 2048;
 const MAX_SAMPLES_PER_STROKE: u64 = 65_536;
 const MAX_DABS_PER_STROKE: usize = 262_144;
 const MAX_UPDATE_RASTER_WORK: f64 = 8_388_608.0;
 const MAX_UPDATE_TILES: usize = 128;
+const MAX_GRID_SAMPLES: usize = 4096;
+// Memory bound for staging: covers a full-size diagonal at the minimum dab spacing.
+// `paint_dabs` also bounds raster work and tiles, independently of the dab count.
+const MAX_GRID_REPLAY_DABS: u64 = 32_768;
 
 pub(super) struct ActiveStroke {
     pub(super) before: Artwork,
-    token: Option<RoundBrushStroke>,
-    path: StrokePath,
-    last: StylusSample,
-    evaluated_samples: usize,
+    evaluation: StrokeEvaluation,
+    grid: Option<GridReplay>,
     color: PremultipliedRgba8,
     erase: bool,
     alpha_locked: bool,
     mask: Option<nyatidraw_document::LayerMask>,
     mask_work: nyatidraw_paint_cpu::MaskStrokeBudget,
     selection: Option<std::sync::Arc<nyatidraw_paint_cpu::SelectionMask>>,
-    dabs: usize,
+}
+
+#[derive(Clone)]
+struct StrokeEvaluation {
+    token: Option<RoundBrushStroke>,
+    path: StrokePath,
+    last: StylusSample,
+    evaluated_samples: usize,
+}
+
+struct GridReplay {
+    view: ViewportTransform,
+    initial: StrokeEvaluation,
+    first_dab: BrushDab,
+    first: StrokePoint,
+    anchor: Option<[f64; 2]>,
+    moves: Vec<StrokePoint>,
+}
+
+impl GridReplay {
+    fn logical(&self, point: StrokePoint) -> Option<[f64; 2]> {
+        let Point { x, y } = self.view.document_to_logical(Point { x: point.x, y: point.y })?;
+        Some([x, y])
+    }
+
+    fn record(&mut self, point: StrokePoint) -> Option<()> {
+        if self.moves.len() >= MAX_GRID_SAMPLES {
+            return None;
+        }
+        let logical = self.logical(point)?;
+        let anchor = *self.anchor.get_or_insert(logical);
+        if !mouse_grid::same_grid(anchor, logical) {
+            return None;
+        }
+        self.moves.push(point);
+        Some(())
+    }
+
+    fn reconstruct(&mut self, end: StrokePoint) -> Option<()> {
+        if self.moves.is_empty() {
+            return None;
+        }
+        let mut geometry: Vec<_> = std::iter::once(self.first)
+            .chain(self.moves.iter().copied())
+            .chain(std::iter::once(end))
+            .map(|point| self.logical(point))
+            .collect::<Option<_>>()?;
+        if !mouse_grid::reconstruct(&mut geometry) {
+            return None;
+        }
+        for (sample, &[x, y]) in self.moves.iter_mut().zip(&geometry[1..]) {
+            let point = self.view.logical_to_document(Point { x, y })?;
+            sample.x = point.x;
+            sample.y = point.y;
+        }
+        Some(())
+    }
 }
 
 impl WebDocument {
@@ -64,6 +126,37 @@ impl WebDocument {
         &mut self,
         point: StrokePoint,
         scale: f64,
+    ) -> Result<CanvasUpdate, WebError> {
+        self.start_stroke(point, scale, None)
+    }
+
+    /// Previews with the supplied samples and permits bounded CSS-grid refinement at End.
+    /// The host must verify any subsequent sample still uses this view and canvas origin.
+    /// # Errors
+    /// The normal stroke-start input, layer, and paint errors apply.
+    pub fn begin_mouse_stroke(
+        &mut self,
+        point: StrokePoint,
+        view: ViewportTransform,
+    ) -> Result<CanvasUpdate, WebError> {
+        self.start_stroke(point, view.zoom, (view.zoom < 1.0 - 1e-9).then_some(view))
+    }
+
+    /// Stops collecting optional refinement when the coordinate mapping changes.
+    /// `None` means the host can no longer prove the same canvas origin.
+    pub fn retain_mouse_grid_view(&mut self, view: Option<ViewportTransform>) {
+        if let Some(stroke) = &mut self.stroke
+            && stroke.grid.as_ref().is_some_and(|grid| Some(grid.view) != view)
+        {
+            stroke.grid = None;
+        }
+    }
+
+    fn start_stroke(
+        &mut self,
+        point: StrokePoint,
+        scale: f64,
+        grid_view: Option<ViewportTransform>,
     ) -> Result<CanvasUpdate, WebError> {
         if self.stroke.is_some() {
             self.cancel_stroke();
@@ -104,19 +197,30 @@ impl WebDocument {
         let sample = evaluated.as_slice()[0];
         let mut dabs = Vec::with_capacity(1);
         let token = begin_round_stroke(&mut self.evaluator, &preset, sample, &mut dabs);
-        self.stroke = Some(ActiveStroke {
-            before: self.artwork.clone(),
+        let evaluation = StrokeEvaluation {
             token: Some(token),
             path,
             last: sample,
             evaluated_samples: 1,
+        };
+        let grid = grid_view.map(|view| GridReplay {
+            view,
+            initial: evaluation.clone(),
+            first_dab: dabs[0],
+            first: point,
+            anchor: None,
+            moves: Vec::new(),
+        });
+        self.stroke = Some(ActiveStroke {
+            before: self.artwork.clone(),
+            evaluation,
+            grid,
             color: PremultipliedRgba8(srgb8_to_linear_premultiplied(self.foreground)),
             erase: sample.eraser,
             alpha_locked,
             mask,
             mask_work: nyatidraw_paint_cpu::MaskStrokeBudget::default(),
             selection: self.selection.clone(),
-            dabs: 1,
         });
         self.paint_or_cancel(&dabs)
     }
@@ -132,25 +236,68 @@ impl WebDocument {
     /// # Errors
     /// Invalid input or exhausted work bounds cancel the stroke. No-op paint is not an error.
     pub fn end_stroke(&mut self, point: StrokePoint) -> Result<CanvasUpdate, WebError> {
+        if let Some(update) = self.finish_grid_stroke(point) {
+            return Ok(update);
+        }
         self.advance_stroke(point, PointerPhase::End)?;
         let token = self
             .stroke
             .as_mut()
-            .and_then(|stroke| stroke.token.take())
+            .and_then(|stroke| stroke.evaluation.token.take())
             .ok_or(WebError::NoStroke)?;
         let mut dabs = Vec::new();
         self.evaluator.end(token, &mut dabs);
         if !dabs.is_empty() {
             self.paint_or_cancel(&dabs)?;
         }
+        self.end_active_stroke(None)
+    }
+
+    fn end_active_stroke(&mut self, preview: Option<&Artwork>) -> Result<CanvasUpdate, WebError> {
         let stroke = self.stroke.take().ok_or(WebError::NoStroke)?;
-        let update = difference(&stroke.before, &self.artwork, true);
-        if update.changed {
+        let update = if let Some(preview) = preview {
+            // Replay starts from `before`; only its raster tiles can change.
+            let mut display = difference(preview, &self.artwork, false);
+            display.committed = stroke.before.tiles.root() != self.artwork.tiles.root();
+            display.changed |= display.committed;
+            display
+        } else {
+            difference(&stroke.before, &self.artwork, true)
+        };
+        if update.committed {
             self.redo.clear();
             self.undo.push_back(stroke.before);
             self.trim_history();
         }
         Ok(update)
+    }
+
+    fn finish_grid_stroke(&mut self, end: StrokePoint) -> Option<CanvasUpdate> {
+        let mut grid = self.stroke.as_mut()?.grid.take()?;
+        grid.reconstruct(end)?;
+        let mut dabs = vec![grid.first_dab];
+        for point in grid.moves {
+            grid.initial.append(
+                &mut self.evaluator, point, PointerPhase::Move, &mut dabs, MAX_GRID_REPLAY_DABS,
+            ).ok()?;
+        }
+        grid.initial.append(
+            &mut self.evaluator, end, PointerPhase::End, &mut dabs, MAX_GRID_REPLAY_DABS,
+        ).ok()?;
+        self.evaluator.end(grid.initial.token.take()?, &mut dabs);
+
+        // Stage the rerasterization against the original artwork. If optional work
+        // exceeds paint limits, the already-validated live stroke can still finish.
+        let stroke = self.stroke.as_mut()?;
+        let before = stroke.before.clone();
+        let mask_work = std::mem::take(&mut stroke.mask_work);
+        let preview = std::mem::replace(&mut self.artwork, before);
+        if self.paint_dabs(&dabs).is_err() {
+            self.artwork = preview;
+            self.stroke.as_mut()?.mask_work = mask_work;
+            return None;
+        }
+        self.end_active_stroke(Some(&preview)).ok()
     }
 
     /// Restores the pre-stroke snapshot without changing history/tool preferences.
@@ -201,38 +348,15 @@ impl WebDocument {
         phase: PointerPhase,
     ) -> Result<Vec<BrushDab>, WebError> {
         let stroke = self.stroke.as_mut().ok_or(WebError::NoStroke)?;
-        if stroke.last.sequence >= MAX_SAMPLES_PER_STROKE {
-            return Err(WebError::LimitExceeded);
-        }
-        let mut sample = make_sample(point, stroke.last.sequence + 1, phase)?;
-        sample.eraser = stroke.erase;
-        let evaluated = stroke.path.process(sample).map_err(path_error)?;
-        stroke.evaluated_samples += evaluated.as_slice().len();
-        if stroke.evaluated_samples as u64 > MAX_SAMPLES_PER_STROKE {
-            return Err(WebError::LimitExceeded);
-        }
         let mut dabs = Vec::new();
-        let token = stroke.token.as_mut().ok_or(WebError::NoStroke)?;
-        for evaluated in evaluated.as_slice() {
-            let remaining = u64::from(MAX_DABS_PER_UPDATE).saturating_sub(dabs.len() as u64);
-            self.evaluator.push_live(
-                token,
-                &[*evaluated],
-                &mut dabs,
-                LiveDabLimits {
-                    per_segment: remaining,
-                    per_stroke: MAX_DABS_PER_STROKE as u64,
-                },
-            );
-            if token.is_discontinuous() {
-                return Err(WebError::LimitExceeded);
-            }
+        stroke.evaluation.append(
+            &mut self.evaluator, point, phase, &mut dabs, MAX_DABS_PER_STROKE as u64,
+        )?;
+        if phase == PointerPhase::Move
+            && stroke.grid.as_mut().is_some_and(|grid| grid.record(point).is_none())
+        {
+            stroke.grid = None;
         }
-        stroke.dabs += dabs.len();
-        if token.is_discontinuous() || stroke.dabs > MAX_DABS_PER_STROKE {
-            return Err(WebError::LimitExceeded);
-        }
-        stroke.last = sample;
         Ok(dabs)
     }
 
@@ -344,6 +468,47 @@ impl WebDocument {
     }
 }
 
+impl StrokeEvaluation {
+    fn append(
+        &mut self,
+        evaluator: &mut nyatidraw_brush::RoundBrushEvaluator,
+        point: StrokePoint,
+        phase: PointerPhase,
+        dabs: &mut Vec<BrushDab>,
+        dab_limit: u64,
+    ) -> Result<(), WebError> {
+        if self.last.sequence >= MAX_SAMPLES_PER_STROKE {
+            return Err(WebError::LimitExceeded);
+        }
+        let mut sample = make_sample(point, self.last.sequence + 1, phase)?;
+        sample.eraser = self.last.eraser;
+        let evaluated = self.path.process(sample).map_err(path_error)?;
+        self.evaluated_samples += evaluated.as_slice().len();
+        if self.evaluated_samples as u64 > MAX_SAMPLES_PER_STROKE {
+            return Err(WebError::LimitExceeded);
+        }
+        let start = dabs.len();
+        let token = self.token.as_mut().ok_or(WebError::NoStroke)?;
+        for evaluated in evaluated.as_slice() {
+            let remaining = u64::from(MAX_DABS_PER_UPDATE).saturating_sub((dabs.len() - start) as u64);
+            evaluator.push_live(
+                token,
+                &[*evaluated],
+                dabs,
+                LiveDabLimits {
+                    per_segment: remaining,
+                    per_stroke: dab_limit,
+                },
+            );
+            if token.is_discontinuous() {
+                return Err(WebError::LimitExceeded);
+            }
+        }
+        self.last = sample;
+        Ok(())
+    }
+}
+
 fn path_error(error: StrokePathError) -> WebError {
     match error {
         StrokePathError::SampleBudgetExceeded => WebError::LimitExceeded,
@@ -418,6 +583,302 @@ fn make_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grid_view(zoom: f64) -> ViewportTransform {
+        ViewportTransform {
+            revision: 1,
+            window_origin_physical: Point { x: 0.0, y: 0.0 },
+            physical_size: [640, 480],
+            dpi_scale: 1.25,
+            pan: Point { x: 0.375, y: 0.625 },
+            zoom,
+            rotation_radians: 0.0,
+            mirrored_horizontal: false,
+        }
+    }
+
+    fn grid_samples(fine: bool) -> impl Iterator<Item = StrokePoint> {
+        (0..=40).map(move |i| StrokePoint {
+            x: 16.0 + 8.0 * f64::from(i),
+            y: if fine && i == 23 {
+                40.25
+            } else {
+                (2.0 + f64::from(i) / 8.0).round() * 8.0
+            },
+            pressure: 1.0,
+            time_ms: f64::from(i),
+        })
+    }
+
+    fn grid_document() -> WebDocument {
+        let mut doc = WebDocument::import_rgba8(352, 80, &[0; 352 * 80 * 4]).unwrap();
+        doc.select_tool(WebTool::Pen).unwrap();
+        doc.set_brush_settings(crate::BrushSettings {
+            smoothing: 0,
+            size_px: 3.0,
+            ..doc.brush_settings()
+        })
+        .unwrap();
+        doc
+    }
+
+    fn stroke_error(bytes: &[u8]) -> f64 {
+        (32_u16..320)
+            .map(|x| {
+                let mut weighted = 0.0;
+                let mut sum = 0.0;
+                for y in 0_u16..80 {
+                    let alpha = f64::from(bytes[(usize::from(y) * 352 + usize::from(x)) * 4 + 3]);
+                    let row = f64::from(y) + 0.5;
+                    weighted += row * alpha;
+                    sum += alpha;
+                }
+                let col = f64::from(x) + 0.5;
+                assert!(sum > 0.0);
+                (weighted / sum - (16.0 + (col - 16.0) / 8.0)).powi(2)
+            })
+            .sum()
+    }
+
+    #[test]
+    fn coarse_mouse_replay_commits_one_cleaner_stroke_and_replaces_the_preview_tiles() {
+        let mut doc = grid_document();
+        let before = doc.snapshot().clone();
+        let mut samples = grid_samples(false);
+        let begin = samples.next().unwrap();
+        let end = grid_samples(false).last().unwrap();
+        doc.begin_mouse_stroke(begin, grid_view(0.125)).unwrap();
+        for sample in samples.take(39) {
+            doc.move_stroke(sample).unwrap();
+        }
+        assert_ne!(doc.snapshot(), &before);
+        let preview = doc.snapshot().clone();
+        let old_pixels = nyatidraw_paint_cpu::flatten_layer_tree_rgba8(
+            doc.snapshot(),
+            doc.render_layers(),
+            doc.canvas(),
+        )
+        .unwrap()
+        .pixels;
+        let update = doc.end_stroke(end).unwrap();
+        assert!(update.committed);
+        assert_eq!(
+            update.dirty_tiles,
+            crate::tile_difference(&preview, doc.snapshot(), false).dirty_tiles
+        );
+        assert_eq!(doc.history_len(), 1);
+        let committed = doc.export_rgba8().unwrap();
+        assert!(stroke_error(&committed) < 0.2 * stroke_error(&old_pixels));
+        let file = doc.encode_portable().unwrap();
+        let reopened = WebDocument::decode_portable(&file).unwrap();
+        assert_eq!(reopened.export_rgba8().unwrap(), committed);
+        doc.undo().unwrap();
+        assert_eq!(doc.snapshot(), &before);
+        doc.redo().unwrap();
+        assert_eq!(doc.export_rgba8().unwrap(), committed);
+        doc.begin_mouse_stroke(begin, grid_view(0.125)).unwrap();
+        doc.move_stroke(grid_samples(false).nth(3).unwrap()).unwrap();
+        doc.cancel_stroke();
+        assert_eq!(doc.export_rgba8().unwrap(), committed);
+        assert_eq!(doc.history_len(), 1);
+    }
+
+    #[test]
+    fn a_tile_only_touched_by_the_coarse_preview_is_removed_on_commit() {
+        let mut doc = grid_document();
+        let point = |i| StrokePoint {
+            x: 16.0 + 8.0 * f64::from(i),
+            y: f64::from(TILE_EDGE) - 8.0 + 5.5 * f64::from(i) / 40.0,
+            pressure: 1.0,
+            time_ms: f64::from(i),
+        };
+        doc.begin_mouse_stroke(point(0), grid_view(0.125)).unwrap();
+        for i in 1..40 {
+            let sample = point(i);
+            doc.move_stroke(StrokePoint {
+                y: (sample.y / 8.0).round() * 8.0,
+                ..sample
+            })
+            .unwrap();
+        }
+        let preview_only: Vec<_> = doc
+            .snapshot()
+            .iter()
+            .filter_map(|(key, _)| (key.y == 1).then_some(key))
+            .collect();
+        assert!(!preview_only.is_empty());
+        let update = doc.end_stroke(point(40)).unwrap();
+        for key in preview_only {
+            assert!(doc.snapshot().get(key).is_none());
+            assert!(update.dirty_tiles.contains(&key));
+        }
+    }
+
+    #[test]
+    fn a_view_change_discards_only_refinement_not_the_live_stroke() {
+        let mut doc = grid_document();
+        let mut normal = grid_document();
+        let mut samples = grid_samples(false);
+        let begin = samples.next().unwrap();
+        doc.begin_mouse_stroke(begin, grid_view(0.125)).unwrap();
+        normal.begin_stroke_at_scale(begin, 0.125).unwrap();
+        for (i, point) in samples.take(39).enumerate() {
+            if i == 20 {
+                doc.retain_mouse_grid_view(Some(ViewportTransform {
+                    revision: 2,
+                    ..grid_view(0.125)
+                }));
+            }
+            doc.move_stroke(point).unwrap();
+            normal.move_stroke(point).unwrap();
+        }
+        let end = grid_samples(false).last().unwrap();
+        assert!(doc.end_stroke(end).unwrap().committed);
+        normal.end_stroke(end).unwrap();
+        assert_eq!(doc.snapshot(), normal.snapshot());
+    }
+
+    #[test]
+    fn a_richer_sample_or_unit_zoom_never_replaces_the_raw_stroke() {
+        for (zoom, fine) in [(0.125, true), (1.0 - 1e-10, false), (1.0, false), (1.25, false)] {
+            let mut normal = grid_document();
+            let mut candidate = grid_document();
+            let mut samples = grid_samples(fine);
+            let begin = samples.next().unwrap();
+            normal.begin_stroke_at_scale(begin, zoom).unwrap();
+            candidate.begin_mouse_stroke(begin, grid_view(zoom)).unwrap();
+            for sample in samples.take(39) {
+                normal.move_stroke(sample).unwrap();
+                candidate.move_stroke(sample).unwrap();
+            }
+            let end = grid_samples(fine).last().unwrap();
+            normal.end_stroke(end).unwrap();
+            candidate.end_stroke(end).unwrap();
+            assert_eq!(candidate.snapshot(), normal.snapshot(), "zoom={zoom}, fine={fine}");
+        }
+    }
+
+    #[test]
+    fn a_one_pixel_pen_can_refine_a_canvas_width_stroke() {
+        let mut doc = WebDocument::new(crate::CanvasSpec {
+            width_px: 1920,
+            height_px: 240,
+            pixels_per_inch: 96,
+        })
+        .unwrap();
+        doc.select_tool(WebTool::Pen).unwrap();
+        doc.set_brush_settings(crate::BrushSettings {
+            smoothing: 0,
+            size_px: 1.0,
+            ..doc.brush_settings()
+        })
+        .unwrap();
+        let point = |i| {
+            let t = f64::from(i);
+            StrokePoint {
+                x: (2.0 + 0.4 * t).round() * 20.0,
+                y: (2.0 + 0.04 * t).round() * 20.0,
+                pressure: 1.0,
+                time_ms: t,
+            }
+        };
+        doc.begin_mouse_stroke(point(0), grid_view(0.05)).unwrap();
+        for i in 1..200 {
+            doc.move_stroke(point(i)).unwrap();
+        }
+        assert!(doc.sample_rgba8(100, 40).unwrap()[3] > 0);
+        assert!(doc.end_stroke(point(200)).unwrap().committed);
+        for (x, y) in [(100, 46), (1500, 186)] {
+            assert!(doc.sample_rgba8(x, y).unwrap()[3] > 0);
+        }
+        assert_eq!(doc.sample_rgba8(100, 40).unwrap()[3], 0);
+    }
+
+    #[test]
+    fn coarse_curves_commit_closer_to_the_fractional_raster_without_extremum_shelves() {
+        const WIDTH: u16 = 1120;
+        const HEIGHT: u16 = 360;
+        let draw = |curve: fn(f64) -> f64, reverse: bool, coarse: bool, refine: bool| {
+            let mut doc = WebDocument::new(crate::CanvasSpec {
+                width_px: u32::from(WIDTH),
+                height_px: u32::from(HEIGHT),
+                pixels_per_inch: 96,
+            })
+            .unwrap();
+            doc.select_tool(WebTool::Pen).unwrap();
+            doc.set_brush_settings(crate::BrushSettings {
+                size_px: 1.0,
+                smoothing: 0,
+                ..doc.brush_settings()
+            })
+            .unwrap();
+            for i in 0..=100 {
+                let t = f64::from(i) / 100.0;
+                let x = 50.0 * if reverse { 1.0 - t } else { t };
+                let y = curve(t);
+                let (x, y) = if coarse && (1..100).contains(&i) {
+                    (x.round_ties_even(), y.round_ties_even())
+                } else {
+                    (x, y)
+                };
+                let point = StrokePoint {
+                    x: 60.0 + 20.0 * x,
+                    y: 180.0 + 20.0 * y,
+                    pressure: 1.0,
+                    time_ms: f64::from(i),
+                };
+                match i {
+                    0 if refine => doc.begin_mouse_stroke(point, grid_view(0.05)).unwrap(),
+                    0 => doc.begin_stroke_at_scale(point, 0.05).unwrap(),
+                    100 => doc.end_stroke(point).unwrap(),
+                    _ => doc.move_stroke(point).unwrap(),
+                };
+            }
+            let pixels = doc.export_rgba8().unwrap();
+            (80_u16..1040)
+                .map(|x| {
+                    let mut alpha = 0.0;
+                    let mut weighted = 0.0;
+                    for y in 0..HEIGHT {
+                        let index = usize::from(y) * usize::from(WIDTH) + usize::from(x);
+                        let value = f64::from(pixels[index * 4 + 3]);
+                        alpha += value;
+                        weighted += (f64::from(y) + 0.5) * value;
+                    }
+                    assert!(alpha > 0.0, "no stroke at {x}");
+                    weighted / alpha
+                })
+                .collect::<Vec<_>>()
+        };
+        let error = |path: &[f64], reference: &[f64]| {
+            path.iter().zip(reference).map(|(a, b)| (a - b).powi(2)).sum::<f64>()
+        };
+        let shelf = |path: &[f64]| {
+            let mut start = 0;
+            let mut max = 0;
+            for (i, &y) in path.iter().enumerate() {
+                if (y - path[start]).abs() > 0.25 {
+                    start = i;
+                }
+                max = max.max(i - start);
+            }
+            max
+        };
+        let cases: [(fn(f64) -> f64, bool); 3] = [
+            (|t| 4.0 * (std::f64::consts::TAU * t).sin() + 2.0 * (std::f64::consts::PI * t).sin(), false),
+            (|t| -2.5 * (std::f64::consts::PI * t).sin(), true),
+            (|t| 1.8 * (1.0 - (std::f64::consts::TAU * t).cos()), false),
+        ];
+        for (i, (curve, reverse)) in cases.into_iter().enumerate() {
+            let reference = draw(curve, reverse, false, false);
+            let raw = draw(curve, reverse, true, false);
+            let fitted = draw(curve, reverse, true, true);
+            let raw_error = error(&raw, &reference);
+            let fitted_error = error(&fitted, &reference);
+            assert!(fitted_error < 0.7 * raw_error, "{i}: {raw_error} → {fitted_error}");
+            assert!(shelf(&fitted) < shelf(&raw) / 2, "{i}: {} → {}", shelf(&raw), shelf(&fitted));
+        }
+    }
 
     #[test]
     fn corrected_curves_keep_atomic_cancel_undo_and_portable_pixels() {

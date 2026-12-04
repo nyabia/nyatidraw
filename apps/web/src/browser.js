@@ -692,6 +692,7 @@ export function bindCanvas(canvas, callback) {
   const penTouchGuardMs = 700;
   let mode = null;
   let strokeMoveSource = null;
+  let mouseGridOrigin = null;
   const canvasTouches = new Map();
   let pendingTouch = null;
   let touchView = null;
@@ -753,9 +754,15 @@ export function bindCanvas(canvas, callback) {
     event.clientX - rect.left,
     event.clientY - rect.top,
   ];
-  const send = (phase, event, rect) => {
+  const send = (phase, event, rect = canvas.getBoundingClientRect()) => {
     const [x, y] = local(event, rect);
     const pen = event.pointerType === "pen";
+    if (phase === "begin" && canvasTool === "stroke" && event.pointerType === "mouse") {
+      mouseGridOrigin = rect;
+    }
+    const mouseGrid = mouseGridOrigin !== null && mouseGridOrigin.left === rect.left &&
+      mouseGridOrigin.top === rect.top;
+    if (!mouseGrid || phase === "end") mouseGridOrigin = null;
     callback(
       phase,
       x,
@@ -763,6 +770,7 @@ export function bindCanvas(canvas, callback) {
       pen ? event.pressure : 1,
       event.timeStamp,
       pen,
+      mouseGrid,
     );
   };
   const releaseActivePointer = (
@@ -770,6 +778,7 @@ export function bindCanvas(canvas, callback) {
     timeStamp = 0,
   ) => {
     clearPicker();
+    mouseGridOrigin = null;
     const captured = active;
     active = null;
     activePointerType = null;
@@ -1117,6 +1126,7 @@ export function bindCanvas(canvas, callback) {
     updateBrushCursor();
   });
   const resize = new ResizeObserver(() => {
+    mouseGridOrigin = null;
     callback("resize", 0, 0, 0, 0, false);
     updateBrushCursor();
   });
