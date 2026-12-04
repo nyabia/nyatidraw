@@ -213,6 +213,7 @@ type Notifier = Arc<dyn Fn() + Send + Sync + 'static>;
 struct ProtocolMailbox {
     projection: UiProjection,
     latest_event: Option<EventEnvelope>,
+    last_rejection: Option<nyatidraw_api::CommandRejectReason>,
     tracked_receipt: Option<(CommandId, Option<EditorEvent>)>,
     next_event_sequence: u64,
 }
@@ -342,6 +343,13 @@ impl LiveInkBridge {
             .and_then(crate::layout_store::LayoutStore::notice)
     }
 
+    #[cfg(feature = "gpui")]
+    pub(crate) fn take_legacy_panel_heights(
+        &self,
+    ) -> Option<nyatidraw_editor_ui::layout_store::PanelHeights> {
+        self.inner.layout.get()?.take_legacy_panel_heights()
+    }
+
     #[cfg(feature = "legacy-ui")]
     #[cfg_attr(
         feature = "gpui",
@@ -423,6 +431,7 @@ impl LiveInkBridge {
                 protocol: Mutex::new(ProtocolMailbox {
                     projection: UiProjection::empty(),
                     latest_event: None,
+                    last_rejection: None,
                     tracked_receipt: None,
                     next_event_sequence: 1,
                 }),
@@ -837,6 +846,9 @@ impl LiveInkBridge {
             {
                 *receipt = Some(event.clone());
             }
+            else if let EditorEvent::CommandRejected { reason, .. } = &event {
+                protocol.last_rejection = Some(*reason);
+            }
             let sequence = protocol.next_event_sequence;
             protocol.next_event_sequence = protocol.next_event_sequence.saturating_add(1);
             protocol.latest_event = Some(EventEnvelope { sequence, event });
@@ -851,6 +863,12 @@ impl LiveInkBridge {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (protocol.projection.clone(), protocol.latest_event.clone())
+    }
+
+    #[cfg(feature = "gpui")]
+    pub(crate) fn view_update(&self) -> (UiProjection, Option<nyatidraw_api::CommandRejectReason>) {
+        let mut protocol = self.inner.protocol.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (protocol.projection.clone(), protocol.last_rejection.take())
     }
 
     pub(crate) fn set_brush_hover(&self, point: Option<[i32; 2]>) {
@@ -917,6 +935,15 @@ impl LiveInkBridge {
         Some(result)
     }
 
+    #[cfg(feature = "gpui")]
+    pub(crate) fn abandon_command_receipt(&self, id: u128) {
+        let mut protocol = self.inner.protocol.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if protocol.tracked_receipt.as_ref().is_some_and(|(tracked, _)| tracked.0 == id) {
+            protocol.tracked_receipt = None;
+        }
+    }
+
     pub(crate) fn project_epoch(&self) -> u64 {
         self.inner.project_epoch.load(Ordering::Acquire)
     }
@@ -977,6 +1004,7 @@ impl LiveInkBridge {
             next.recent_colors = previous.recent_colors;
             protocol.projection = next;
             protocol.latest_event = None;
+            protocol.last_rejection = None;
             protocol.tracked_receipt = None;
         }
         self.inner
@@ -1171,6 +1199,7 @@ impl LiveInkBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+
 
     pub(crate) fn publish_picker_snapshot(&self, snapshot: Option<PickerSnapshot>) {
         let changed = {

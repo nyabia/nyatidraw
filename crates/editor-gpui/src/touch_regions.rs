@@ -60,6 +60,7 @@ enum Role {
     },
     Protected,
     Notice,
+    Menu(Rc<dyn EditorHost>),
 }
 
 // Forward the child's own layout and hitboxes. Recording during paint gets the
@@ -71,6 +72,19 @@ pub(super) struct TouchGeometry {
 }
 
 impl EditorView {
+    pub(super) fn measure_menu_surface(&self, child: impl IntoElement) -> AnyElement {
+        let child = child.into_any_element();
+        if !self.host.menus_over_live_canvas() {
+            return child;
+        }
+        TouchGeometry {
+            child,
+            regions: self.touch_regions.clone(),
+            role: Role::Menu(self.host.clone()),
+        }
+        .into_any_element()
+    }
+
     pub(super) fn protect_panel_touch(
         &self,
         kind: PanelKind,
@@ -103,7 +117,7 @@ impl EditorView {
             regions: self.touch_regions.clone(),
             role: Role::Workspace {
                 host: self.host.clone(),
-                enabled: self.page.is_none() && self.settings.is_none(),
+                enabled: !self.blocking_overlay(),
             },
         }
     }
@@ -171,6 +185,10 @@ impl Element for TouchGeometry {
                 }
                 self.child.paint(window, cx);
                 self.regions.borrow_mut().publish(host.as_ref(), window);
+            }
+            Role::Menu(host) => {
+                host.paint_menu_bounds(bounds.intersect(&window.content_mask().bounds));
+                self.child.paint(window, cx);
             }
             role => {
                 {

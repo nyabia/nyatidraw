@@ -70,13 +70,23 @@ impl EditorView {
                     .mb(px(10.))
                     .text_size(px(10.))
                     .line_height(px(15.))
-                    .child("왼쪽 위 기준으로 출력 영역만 변경합니다. 그림과 바깥쪽 내용은 유지됩니다."),
+                    .child(
+                        "왼쪽 위 기준으로 출력 영역만 변경합니다. 그림과 바깥쪽 내용은 유지됩니다.",
+                    ),
             )
-            .children(controls.error.map(|error| status("resize-error", error, cx.theme().danger)))
+            .children(
+                controls
+                    .error
+                    .map(|error| status("resize-error", error, cx.theme().danger)),
+            )
             .children(self.resize_appearance_controls(cx))
             .child(footer)
             .when(page.pending.is_some(), |d| {
-                d.child(status("resize-pending", "캔버스 변경 적용 중…", cx.theme().muted_foreground))
+                d.child(status(
+                    "resize-pending",
+                    "캔버스 변경 적용 중…",
+                    cx.theme().muted_foreground,
+                ))
             });
 
         let dialog = dialog::surface("canvas-resize-dialog", "캔버스")
@@ -91,36 +101,71 @@ impl EditorView {
             .focus_trap("canvas-resize-trap", &focus);
 
         dialog::overlay()
-            .child(div().id("canvas-resize-backdrop").absolute().inset_0().occlude()
-                .on_click(cx.listener(|view, _, window, cx| view.close_page(window, cx))))
+            .child(
+                div()
+                    .id("canvas-resize-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_click(cx.listener(|view, _, window, cx| view.close_page(window, cx))),
+            )
             .child(dialog)
             .into_any_element()
     }
 
-    fn resize_presets(&self, controls: &CanvasDialog<'_>, width: Pixels, cx: &Context<Self>) -> Div {
+    fn resize_presets(
+        &self,
+        controls: &CanvasDialog<'_>,
+        width: Pixels,
+        cx: &Context<Self>,
+    ) -> Div {
         let cards = div().flex().gap(px(6.)).mb(px(8.)).children(
-            COMMON_PRESETS.into_iter().enumerate().map(|(index, preset)| {
-                let selected = controls.selected_preset == Some(preset.name);
-                let [width, height] = preset.size;
-                let label = preset_label(preset);
-                resize_choice(("canvas-preset", index), 68., !controls.busy, selected)
-                    .flex_1()
-                    .min_w_0()
-                    .accessibility_label(label.clone())
-                    .tooltip(label)
-                    .child(div().flex().flex_col().items_center().gap(px(3.))
-                        .child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).child(preset.name))
-                        .child(div().text_size(px(12.)).child(preset.ratio))
-                        .when(width != height, |card| {
-                            card.child(div().text_size(px(11.)).child(format!("{width} × {height}")))
+            COMMON_PRESETS
+                .into_iter()
+                .enumerate()
+                .map(|(index, preset)| {
+                    let selected = controls.selected_preset == Some(preset.name);
+                    let [width, height] = preset.size;
+                    let label = preset_label(preset);
+                    resize_choice(("canvas-preset", index), 68., !controls.busy, selected)
+                        .flex_1()
+                        .min_w_0()
+                        .accessibility_label(label.clone())
+                        .tooltip(label)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(preset.name),
+                                )
+                                .child(div().text_size(px(12.)).child(preset.ratio))
+                                .when(width != height, |card| {
+                                    card.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .child(format!("{width} × {height}")),
+                                    )
+                                }),
+                        )
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.canvas_dialog_action(
+                                CanvasDialogAction::Preset(index),
+                                window,
+                                cx,
+                            );
                         }))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.canvas_dialog_action(CanvasDialogAction::Preset(index), window, cx);
-                    }))
-            }),
+                }),
         );
         let selected = controls.selected_preset;
-        let current = MORE_PRESETS.into_iter().find(|preset| Some(preset.name) == selected);
+        let current = MORE_PRESETS
+            .into_iter()
+            .find(|preset| Some(preset.name) == selected);
         let label = current.map_or_else(|| "더보기…".into(), preset_label);
         let view = cx.weak_entity();
         let dropdown = resize_button("canvas-more-presets", ROW_HEIGHT, !controls.busy)
@@ -134,22 +179,35 @@ impl EditorView {
                     window.dispatch_action(Box::new(Confirm { secondary: false }), cx);
                 }
             })
-            .child(div().flex().w_full().items_center().justify_between().gap_2()
-                .child(div().min_w_0().text_size(px(12.)).truncate().child(label))
-                .children(resize_icon(IconName::ChevronDown, 12., cx)))
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().min_w_0().text_size(px(12.)).truncate().child(label))
+                    .children(resize_icon(IconName::ChevronDown, 12., cx)),
+            )
             .dropdown_menu(move |menu, _, _| {
                 MORE_PRESETS.into_iter().enumerate().fold(
                     menu.min_w(width).max_w(width).scrollable(true),
                     |menu, (index, preset)| {
                         let view = view.clone();
-                        menu.item(PopupMenuItem::new(preset_label(preset))
-                            .checked(selected == Some(preset.name))
-                            .on_click(move |_, window, cx| {
-                                let _ = view.update(cx, |view, cx| {
-                                    let index = COMMON_PRESETS.len() + index;
-                                    view.canvas_dialog_action(CanvasDialogAction::Preset(index), window, cx);
-                                });
-                            }))
+                        menu.item(
+                            PopupMenuItem::new(preset_label(preset))
+                                .checked(selected == Some(preset.name))
+                                .on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |view, cx| {
+                                        let index = COMMON_PRESETS.len() + index;
+                                        view.canvas_dialog_action(
+                                            CanvasDialogAction::Preset(index),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
                     },
                 )
             });
@@ -158,20 +216,32 @@ impl EditorView {
 
     fn resize_scale_row(&self, controls: &CanvasDialog<'_>, cx: &Context<Self>) -> Div {
         let undo = resize_button("canvas-undo", ROW_HEIGHT, controls.can_undo)
-            .flex_1().flex_grow(1.7).min_w_0()
+            .flex_1()
+            .flex_grow(1.7)
+            .min_w_0()
             .accessibility_label("되돌리기")
             .tooltip(UNDO_HELP)
-            .child(div().flex().items_center().gap_1().text_size(px(12.))
-                .children(resize_icon(IconName::Undo2, 15., cx))
-                .child("되돌리기"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(12.))
+                    .children(resize_icon(IconName::Undo2, 15., cx))
+                    .child("되돌리기"),
+            )
             .on_click(cx.listener(|view, _, window, cx| {
                 view.canvas_dialog_action(CanvasDialogAction::Undo, window, cx);
             }));
         div().flex().gap(px(6.)).mb(px(10.)).child(undo).children(
-            SCALE_CONTROLS.into_iter().zip(MULTIPLIERS).zip(controls.can_scale).map(
-                |(((label, a11y_label), factor), enabled)| {
+            SCALE_CONTROLS
+                .into_iter()
+                .zip(MULTIPLIERS)
+                .zip(controls.can_scale)
+                .map(|(((label, a11y_label), factor), enabled)| {
                     resize_button(label, ROW_HEIGHT, enabled)
-                        .flex_1().min_w_0()
+                        .flex_1()
+                        .min_w_0()
                         .label(label)
                         .accessibility_label(a11y_label)
                         .tooltip(if !enabled && !controls.busy {
@@ -180,51 +250,98 @@ impl EditorView {
                             "현재 가로·세로에 곱합니다. 여러 번 누르면 누적됩니다."
                         })
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.canvas_dialog_action(CanvasDialogAction::Scale(factor), window, cx);
+                            view.canvas_dialog_action(
+                                CanvasDialogAction::Scale(factor),
+                                window,
+                                cx,
+                            );
                         }))
-                },
-            ),
+                }),
         )
     }
 
-    fn resize_dimensions(
-        &self,
-        native: &NativeInputs,
-        busy: bool,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn resize_dimensions(&self, native: &NativeInputs, busy: bool, cx: &Context<Self>) -> Div {
         let field = |axis: usize, label: &'static str, a11y_label: &'static str| {
             let entity = &native.dimensions[axis];
-            div().flex().flex_col().flex_1().min_w_0().gap_1()
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
                 .child(label)
-                .child(Input::new(entity)
-                    .small().aria_label(a11y_label).disabled(busy)
-                    .text_right().text_size(px(12.))
-                    .w_full().refine_style(&StyleRefinement::default().h(px(FIELD_HEIGHT)))
-                    .px(px(5.)).py_0().line_height(px(15.)))
+                .child(
+                    Input::new(entity)
+                        .small()
+                        .aria_label(a11y_label)
+                        .disabled(busy)
+                        .text_right()
+                        .text_size(px(12.))
+                        .w_full()
+                        .refine_style(&StyleRefinement::default().h(px(FIELD_HEIGHT)))
+                        .px(px(5.))
+                        .py_0()
+                        .line_height(px(15.)),
+                )
         };
-        div().flex().gap_2().items_end().mt(px(4.)).mb(px(14.))
+        div()
+            .flex()
+            .gap_2()
+            .items_end()
+            .mt(px(4.))
+            .mb(px(14.))
             .child(field(0usize, "가로 (px)", "캔버스 가로"))
-            .child(resize_button("canvas-swap-axes", FIELD_HEIGHT, !busy)
-                .w(px(32.)).px_0().accessibility_label(SWAP_LABEL).tooltip(SWAP_HELP)
-                .children(resize_icon(IconName::ArrowLeftRight, 20., cx))
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.canvas_dialog_action(CanvasDialogAction::Swap, window, cx);
-                })))
+            .child(
+                resize_button("canvas-swap-axes", FIELD_HEIGHT, !busy)
+                    .w(px(32.))
+                    .px_0()
+                    .accessibility_label(SWAP_LABEL)
+                    .tooltip(SWAP_HELP)
+                    .children(resize_icon(IconName::ArrowLeftRight, 20., cx))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.canvas_dialog_action(CanvasDialogAction::Swap, window, cx);
+                    })),
+            )
             .child(field(1usize, "세로 (px)", "캔버스 세로"))
     }
 
-    fn resize_footer(&self, controls: &CanvasDialog<'_>, can_close: bool, cx: &Context<Self>) -> Div {
-        div().flex().mt(px(8.)).py(px(4.)).gap_1()
-            .child(resize_button("resize-apply", 27., controls.can_apply)
-                .flex_1().min_w_0().label("적용")
-                .on_click(cx.listener(|view, _, window, cx| view.commit_page(false, window, cx))))
-            .child(resize_button("resize-crop", 27., controls.can_crop)
-                .flex_1().min_w_0().label("선택에 맞추기").tooltip(CROP_HELP)
-                .on_click(cx.listener(|view, _, window, cx| view.commit_page(true, window, cx))))
-            .child(resize_button("resize-close", 27., can_close)
-                .flex_1().min_w_0().label("닫기")
-                .on_click(cx.listener(|view, _, window, cx| view.close_page(window, cx))))
+    fn resize_footer(
+        &self,
+        controls: &CanvasDialog<'_>,
+        can_close: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .mt(px(8.))
+            .py(px(4.))
+            .gap_1()
+            .child(
+                resize_button("resize-apply", 27., controls.can_apply)
+                    .flex_1()
+                    .min_w_0()
+                    .label("적용")
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.commit_page(false, window, cx)),
+                    ),
+            )
+            .child(
+                resize_button("resize-crop", 27., controls.can_crop)
+                    .flex_1()
+                    .min_w_0()
+                    .label("선택에 맞추기")
+                    .tooltip(CROP_HELP)
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.commit_page(true, window, cx)),
+                    ),
+            )
+            .child(
+                resize_button("resize-close", 27., can_close)
+                    .flex_1()
+                    .min_w_0()
+                    .label("닫기")
+                    .on_click(cx.listener(|view, _, window, cx| view.close_page(window, cx))),
+            )
     }
 }
 
@@ -241,19 +358,34 @@ fn resize_button(id: impl Into<ElementId>, height: f32, enabled: bool) -> Button
 }
 
 pub(super) fn resize_choice(
-    id: impl Into<ElementId>, height: f32, enabled: bool, selected: bool,
+    id: impl Into<ElementId>,
+    height: f32,
+    enabled: bool,
+    selected: bool,
 ) -> Button {
     resize_button(id, height, enabled)
         .selected(selected)
         .toggled(selected)
-        .when(selected, |button| button.bg(rgb(crate::theme::ACTIVE_PANEL)).border_color(rgb(crate::theme::DIALOG_CHOICE_BORDER)))
+        .when(selected, |button| {
+            button
+                .bg(rgb(crate::theme::ACTIVE_PANEL))
+                .border_color(rgb(crate::theme::DIALOG_CHOICE_BORDER))
+        })
 }
 
 fn resize_icon(name: IconName, size: f32, cx: &App) -> Option<Svg> {
-    crate::controls::editor_icon(name)
-        .map(|icon| icon.size(px(size)).flex_shrink_0().text_color(cx.theme().foreground))
+    crate::controls::editor_icon(name).map(|icon| {
+        icon.size(px(size))
+            .flex_shrink_0()
+            .text_color(cx.theme().foreground)
+    })
 }
 
 fn status(id: &'static str, message: &str, color: Hsla) -> Stateful<Div> {
-    div().id(id).role(Role::Status).text_size(px(11.)).text_color(color).child(message.to_owned())
+    div()
+        .id(id)
+        .role(Role::Status)
+        .text_size(px(11.))
+        .text_color(color)
+        .child(message.to_owned())
 }

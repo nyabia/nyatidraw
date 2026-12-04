@@ -1,6 +1,30 @@
 use super::*;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 
+mod appearance;
+mod menu;
+
+#[derive(Default)]
+pub(super) struct LayerInteraction {
+    rows: BTreeMap<LayerTreeNodeId, LayerRow>,
+    menu: Option<menu::LayerMenu>,
+    rename: Option<LayerRename>,
+    correction: Option<LayerId>,
+}
+
+#[derive(Clone)]
+struct LayerRow {
+    focus: FocusHandle,
+    options: FocusHandle,
+    rendered: bool,
+}
+
+struct LayerRename {
+    node: LayerTreeNodeId,
+    input: Entity<InputState>,
+    _events: Subscription,
+}
+
 // The row has its own hit target. Child controls, including disabled controls,
 // consume presses before the row starts tracking a click.
 fn row_control(id: &'static str, control: impl IntoElement) -> Stateful<Div> {
@@ -9,19 +33,19 @@ fn row_control(id: &'static str, control: impl IntoElement) -> Stateful<Div> {
         .flex_shrink_0()
         .child(control)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
 }
 
 fn select_row(
     v: &mut EditorView,
     id: LayerTreeNodeId,
+    focus: &FocusHandle,
     active_raster: bool,
     revision: Revision,
     window: &mut Window,
     cx: &mut Context<EditorView>,
 ) {
-    window.focus(&v.focus, cx);
+    window.focus(focus, cx);
     match id {
         LayerTreeNodeId::Raster(layer) if !active_raster => {
             v.send_at(
@@ -53,6 +77,16 @@ pub(super) fn target_button(
     layer: &LayerProjection,
     target: RasterEditTarget,
 ) -> Button {
+    target_button_with_focus(ui, p, layer, target, ui.view.focus.clone())
+}
+
+fn target_button_with_focus(
+    ui: &PanelUi,
+    p: &UiProjection,
+    layer: &LayerProjection,
+    target: RasterEditTarget,
+    focus: FocusHandle,
+) -> Button {
     let (label, command) = match target {
         RasterEditTarget::Image(id) => (
             "이미지 편집",
@@ -68,9 +102,19 @@ pub(super) fn target_button(
         ),
     };
     let active = p.raster_target == Some(target);
+    let disabled_mask = matches!(target, RasterEditTarget::Mask { .. })
+        && layer.mask.is_some_and(|mask| !mask.enabled);
     compact_ghost_button(label)
-        .accessibility_label(format!("{} {label}", layer.name))
-        .tooltip(label)
+        .accessibility_label(if disabled_mask {
+            format!("{} {label} · 사용 중지", layer.name)
+        } else {
+            format!("{} {label}", layer.name)
+        })
+        .tooltip(if disabled_mask {
+            "마스크 사용 중지"
+        } else {
+            label
+        })
         .toggled(active)
         .disabled(
             busy(p)
@@ -81,7 +125,7 @@ pub(super) fn target_button(
             let revision = p.revision;
             move |v, _, window, cx| {
                 cx.stop_propagation();
-                window.focus(&v.focus, cx);
+                window.focus(&focus, cx);
                 if !active {
                     v.send_at(revision, command.clone(), cx);
                     if v.notice.is_some() {
@@ -101,6 +145,7 @@ fn edit_target(
     layer: &LayerProjection,
     target: RasterEditTarget,
     image: Option<Img>,
+    row_focus: FocusHandle,
 ) -> Stateful<Div> {
     let mask = matches!(target, RasterEditTarget::Mask { .. });
     let active = p.raster_target == Some(target);
@@ -110,7 +155,7 @@ fn edit_target(
     } else {
         backdrop.child(checkerboard())
     };
-    let button = target_button(ui, p, layer, target)
+    let button = target_button_with_focus(ui, p, layer, target, row_focus)
         .w(px(if mask { 36. } else { 50. }))
         .h(px(50.))
         .p_0()
@@ -137,6 +182,9 @@ fn edit_target(
                             .child("마스크"),
                     )
                 })
+                .when(mask && layer.mask.is_some_and(|mask| !mask.enabled), |d| {
+                    d.child(disabled_mask_mark())
+                })
                 .child(
                     div()
                         .absolute()
@@ -162,6 +210,22 @@ fn edit_target(
         },
         button,
     )
+}
+
+fn disabled_mask_mark() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |bounds, (), window, _| {
+            let mut slash = PathBuilder::stroke(px(2.));
+            slash.move_to(point(bounds.left() + px(2.), bounds.top() + px(2.)));
+            slash.line_to(point(bounds.right() - px(2.), bounds.bottom() - px(2.)));
+            if let Ok(path) = slash.build() {
+                window.paint_path(path, rgb(0xf27575));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -235,6 +299,38 @@ fn reorder(
     })
 }
 
+fn action_face(button: Button) -> Button {
+    use gpui_kit::component::button::ButtonVariants;
+    button
+        .secondary()
+        .outline()
+        .h(px(26.))
+        .border_color(rgb(theme::DIALOG_BUTTON_BORDER))
+}
+
+fn check_mark(checked: bool) -> Div {
+    div()
+        .size(px(14.))
+        .flex_shrink_0()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(rgb(if checked {
+            theme::ACTIVE_TAB_LINE
+        } else {
+            theme::DIALOG_BUTTON_BORDER
+        }))
+        .bg(rgb(if checked {
+            theme::ACTIVE_PANEL
+        } else {
+            theme::DIALOG_SURFACE
+        }))
+        .text_center()
+        .text_color(rgb(theme::FOREGROUND))
+        .text_size(px(12.))
+        .line_height(px(12.))
+        .when(checked, |d| d.child("✓"))
+}
+
 pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let enabled = !busy(p);
     if ui.view.panels.last_active_layer != p.active_layer {
@@ -256,16 +352,17 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
     });
     let selected = selected_layer(ui.view, p);
     let compact = ui.view.compact_workspace;
-    let mut panel = column().child(
-        row().when(compact, |d| d.flex_wrap()).children(
+    let mut panel = column().size_full().min_h_0().gap_1().child(
+        row().children(
             [
                 ("레이어 추가", LayerCommand::AddRaster),
                 ("그룹 추가", LayerCommand::AddGroup),
                 ("흰 배경", LayerCommand::AddWhiteBackground),
             ]
             .map(|(label, cmd)| {
-                ui.button(label, EditorCommand::Layer(cmd), false, enabled)
-                    .when(compact, |button| button.min_h(px(44.)))
+                action_face(ui.button(label, EditorCommand::Layer(cmd), false, enabled))
+                    .flex_grow(1.)
+                    .when(compact, |button| button.min_h(px(36.)))
             }),
         ),
     );
@@ -274,13 +371,28 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
     if let Some(layer) = p.layers.iter().find(|l| Some(l.id) == selected) {
         panel = panel.child(style_controls(ui, p, layer));
     }
+    let rows = &mut ui.view.panels.layer_interaction.rows;
+    rows.values_mut().for_each(|row| row.rendered = false);
+    let mut list = column().gap_1();
     for layer in &p.layers {
         if hidden_below.is_some_and(|depth| layer.depth > depth) {
             continue;
         }
         hidden_below = None;
         let id = layer.id;
-        let name = layer.name.clone();
+        let focus = ui
+            .view
+            .panels
+            .layer_interaction
+            .rows
+            .entry(id)
+            .or_insert_with(|| LayerRow {
+                focus: ui.cx.focus_handle(),
+                options: ui.cx.focus_handle(),
+                rendered: false,
+            });
+        focus.rendered = true;
+        let focus = focus.clone();
         let can_select = match id {
             LayerTreeNodeId::Raster(r) => {
                 enabled
@@ -293,21 +405,49 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
         };
         let active_raster = matches!(id, LayerTreeNodeId::Raster(r) if p.active_layer == Some(r));
         let selected_group = matches!(id, LayerTreeNodeId::Group(_)) && selected == Some(id);
-        let select = compact_ghost_button("layer-name")
-            .min_w_0()
-            .max_w_full()
-            .p_0()
-            .accessibility_label(name.clone())
-            .toggled(selected == Some(id))
-            .disabled(!can_select)
-            .child(div().min_w_0().truncate().child(name))
-            .on_click(ui.cx.listener(move |v, _, window, cx| {
-                cx.stop_propagation();
-                select_row(v, id, active_raster, based_on, window, cx);
-            }));
+        let name = if let Some(rename) = ui
+            .view
+            .panels
+            .layer_interaction
+            .rename
+            .as_ref()
+            .filter(|rename| rename.node == id)
+        {
+            row_control(
+                "layer-rename-control",
+                Input::new(&rename.input)
+                    .small()
+                    .w_full()
+                    .h(px(24.))
+                    .aria_label(format!("{} 이름 변경", layer.name)),
+            )
+            .w_full()
+            .into_any_element()
+        } else {
+            let name_focus = focus.focus.clone();
+            compact_ghost_button("layer-name")
+                .min_w_0()
+                .max_w_full()
+                .p_0()
+                .h(px(24.))
+                .accessibility_label(layer.name.clone())
+                .toggled(selected == Some(id))
+                .disabled(!can_select)
+                .child(div().min_w_0().truncate().child(layer.name.clone()))
+                .on_click(ui.cx.listener(move |v, event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count() == 2 {
+                        v.begin_layer_rename(id, window, cx);
+                    } else {
+                        select_row(v, id, &name_focus, active_raster, based_on, window, cx);
+                    }
+                }))
+                .into_any_element()
+        };
         let mut line = row()
             .id(format!("layer-{id:?}"))
             .w_full()
+            .track_focus(&focus.focus)
             .min_w_0()
             .flex_nowrap()
             .gap(px(2.))
@@ -327,21 +467,27 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
             .when(selected_group, |d| {
                 d.bg(rgb(0x5b6368)).border_color(rgb(0xaec6d2))
             })
+            .focus_visible(|s| s.border_color(rgb(theme::ACTIVE_TAB_LINE)))
             .when(!active_raster && !selected_group, |d| {
                 d.hover(|s| s.bg(rgb(0x797979)))
             })
             .when(can_select, |d| {
-                d.cursor_pointer()
-                    .on_click(ui.cx.listener(move |v, _, window, cx| {
-                        select_row(v, id, active_raster, based_on, window, cx);
-                    }))
+                d.cursor_pointer().on_click(ui.cx.listener({
+                    let focus = focus.focus.clone();
+                    move |v, _, window, cx| {
+                        select_row(v, id, &focus, active_raster, based_on, window, cx);
+                    }
+                }))
             })
-            .on_mouse_down(
+            .on_mouse_down(MouseButton::Right, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_mouse_up(
                 MouseButton::Right,
-                ui.cx.listener(move |v, _, _, cx| {
+                ui.cx.listener(move |v, _, window, cx| {
                     cx.stop_propagation();
-                    v.panels.layer_options = Some(id);
-                    cx.notify();
+                    v.open_layer_menu(id, window, cx);
                 }),
             );
         let visibility = EditorCommand::Layer(LayerCommand::SetVisibility {
@@ -368,10 +514,13 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 })
                 .size(px(16.)),
             )
-            .on_click(ui.cx.listener(move |v, _, window, cx| {
-                cx.stop_propagation();
-                window.focus(&v.focus, cx);
-                v.send_at(based_on, visibility.clone(), cx);
+            .on_click(ui.cx.listener({
+                let focus = focus.focus.clone();
+                move |v, _, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&focus, cx);
+                    v.send_at(based_on, visibility.clone(), cx);
+                }
             }));
         line = line.child(row_control("visibility-control", eye));
         match id {
@@ -394,12 +543,16 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     } else {
                         IconName::ChevronDown
                     }))
-                    .on_click(ui.cx.listener(move |v, _, _, cx| {
-                        cx.stop_propagation();
-                        if !v.panels.collapsed_groups.remove(&group) {
-                            v.panels.collapsed_groups.insert(group);
+                    .on_click(ui.cx.listener({
+                        let focus = focus.focus.clone();
+                        move |v, _, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&focus, cx);
+                            if !v.panels.collapsed_groups.remove(&group) {
+                                v.panels.collapsed_groups.insert(group);
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
                     }));
                 line = line
                     .child(row_control("expand-control", expander))
@@ -418,6 +571,7 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     layer,
                     RasterEditTarget::Image(layer_id),
                     image,
+                    focus.focus.clone(),
                 ));
                 if let Some(mask) = layer.mask {
                     let mask_key = Thumbnail::Mask(mask.id);
@@ -436,19 +590,12 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                             mask: mask.id,
                         },
                         image,
+                        focus.focus.clone(),
                     ));
                 }
             }
         }
-        let detail = if matches!(id, LayerTreeNodeId::Group(_)) {
-            if selected_group {
-                "그룹 설정".to_owned()
-            } else {
-                "그룹".to_owned()
-            }
-        } else {
-            format!("{}%", artwork::percent(layer.opacity_u16))
-        };
+        let detail = appearance::layer_status(p, layer, selected_group);
         line = line.child(
             div()
                 .flex_1()
@@ -457,30 +604,37 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 .flex()
                 .flex_col()
                 .items_start()
-                .child(select)
+                .child(name)
                 .child(
                     div()
-                        .truncate()
+                        .w_full()
                         .text_xs()
+                        .whitespace_normal()
+                        .line_height(px(13.))
                         .text_color(rgb(0xe0e0e0))
                         .child(detail),
                 ),
         );
-        let show = ui.view.panels.layer_options == Some(id);
+        let show = ui.view.layer_menu_target() == Some(id);
         let menu = compact_ghost_button("layer-options")
             .p_0()
             .w(px(20.))
             .h(px(26.))
+            .track_focus(&focus.options)
             .selected(show)
             .accessibility_label(format!("{} 옵션", layer.name))
-            .tooltip("레이어 옵션")
+            .tooltip("레이어 옵션 · Shift+F10")
             .child(icon(IconName::Ellipsis))
-            .on_click(ui.cx.listener(move |v, _, _, cx| {
+            .on_click(ui.cx.listener(move |v, _, window, cx| {
                 cx.stop_propagation();
-                v.panels.layer_options = (!show).then_some(id);
-                cx.notify();
+                v.open_layer_menu(id, window, cx);
             }));
-        line = line.child(row_control("options-control", menu));
+        let popup = show.then(|| menu::popup(ui, p, layer));
+        line = line.child(
+            row_control("options-control", menu)
+                .relative()
+                .children(popup.map(|popup| div().absolute().right_0().top_0().child(popup))),
+        );
         let enable_drag = enabled
             && ui
                 .view
@@ -567,28 +721,28 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     }
                 }));
         }
-        panel = panel.child(line);
-        if show {
-            panel = panel.child(properties(ui, p, layer));
-        }
+        list = list.child(line);
     }
-    panel
+    ui.view
+        .panels
+        .layer_interaction
+        .rows
+        .retain(|_, row| row.rendered);
+    panel.child(
+        div()
+            .id("layer-list")
+            .flex_1()
+            .min_h(px(42.))
+            .overflow_y_scroll()
+            .child(list),
+    )
 }
 
 fn style_controls(ui: &mut PanelUi, p: &UiProjection, l: &LayerProjection) -> Div {
     let id = l.id;
-    let modes = [
-        ("일반", LayerBlendMode::Normal),
-        ("곱하기", LayerBlendMode::Multiply),
-        ("스크린", LayerBlendMode::Screen),
-        ("더하기", LayerBlendMode::Add),
-        ("오버레이", LayerBlendMode::Overlay),
-    ];
+    let modes = appearance::BLEND_MODES;
     let selected = l.blend_mode;
-    let name = modes
-        .iter()
-        .find(|(_, m)| *m == selected)
-        .map_or("일반", |(n, _)| *n);
+    let name = appearance::blend_name(selected);
     let host = ui.view.host.clone();
     let view = ui.cx.weak_entity();
     let revision = p.revision;
@@ -638,7 +792,24 @@ fn style_controls(ui: &mut PanelUi, p: &UiProjection, l: &LayerProjection) -> Di
                 })
             },
         ))
-        .child(row().child(blend))
+        .child(
+            row()
+                .gap(px(8.))
+                .child(blend)
+                .child(appearance::editing_buttons(ui, p, l))
+                .when(matches!(id, LayerTreeNodeId::Group(_)), |d| {
+                    d.child(
+                        action_face(compact_button("return-to-raster"))
+                            .label("그리는 레이어 설정")
+                            .on_click(ui.cx.listener(|v, _, window, cx| {
+                                v.panels.group = None;
+                                window.focus(&v.focus, cx);
+                                cx.notify();
+                            })),
+                    )
+                }),
+        )
+        .child(appearance::style_actions(ui, p, l))
 }
 
 pub(super) fn selected_layer(view: &EditorView, p: &UiProjection) -> Option<LayerTreeNodeId> {
@@ -650,286 +821,133 @@ pub(super) fn selected_layer(view: &EditorView, p: &UiProjection) -> Option<Laye
         .or_else(|| p.active_layer.map(LayerTreeNodeId::Raster))
 }
 
-fn properties(ui: &mut PanelUi, p: &UiProjection, l: &LayerProjection) -> Div {
-    let enabled = !busy(p);
-    let id = l.id;
-    let duplicate = match id {
-        LayerTreeNodeId::Raster(r) => LayerCommand::DuplicateRaster(r),
-        LayerTreeNodeId::Group(g) => LayerCommand::DuplicateGroup(g),
-    };
-    let sibling_count = p
-        .layers
-        .iter()
-        .filter(|node| node.parent == l.parent)
-        .count();
-    let mut panel = column()
-        .child(ui.heading(l.name.clone()))
-        .child(
-            ui.field(
-                "레이어 이름 · Enter",
-                format!("{id:?}"),
-                l.name.clone(),
-                enabled
-                    && ui
-                        .view
-                        .host
-                        .supports_command(&EditorCommand::Layer(LayerCommand::Rename {
-                            node: id,
-                            name: l.name.clone(),
-                        })),
-                move |v, name, cx| {
-                    if name.trim().is_empty() {
-                        return Err("레이어 이름을 입력하세요.");
-                    }
-                    v.send(
-                        EditorCommand::Layer(LayerCommand::Rename {
-                            node: id,
-                            name: name.trim().to_owned(),
-                        }),
-                        cx,
-                    );
-                    Ok(())
-                },
-            ),
-        )
-        .child(
-            row()
-                .child(ui.button(
-                    "단독 표시",
-                    EditorCommand::Layer(LayerCommand::ToggleSolo(id)),
-                    p.solo_node == Some(id),
-                    enabled,
-                ))
-                .child(ui.button(
-                    "아래로 클리핑",
-                    EditorCommand::Layer(LayerCommand::SetClipToBelow {
-                        node: id,
-                        clip_to_below: !l.clip_to_below,
-                    }),
-                    l.clip_to_below,
-                    enabled,
-                ))
-                .child(ui.button("복제", EditorCommand::Layer(duplicate), false, enabled))
-                .child(ui.button(
-                    "삭제",
-                    EditorCommand::Layer(LayerCommand::Delete(id)),
-                    false,
-                    enabled && !l.locked,
-                )),
-        )
-        .child(
-            row()
-                .child(ui.button(
-                    "위로",
-                    EditorCommand::Layer(LayerCommand::Reorder {
-                        node: id,
-                        new_parent: l.parent,
-                        index: l.index.saturating_add(1),
-                    }),
-                    false,
-                    enabled && l.index + 1 < sibling_count,
-                ))
-                .child(ui.button(
-                    "아래로",
-                    EditorCommand::Layer(LayerCommand::Reorder {
-                        node: id,
-                        new_parent: l.parent,
-                        index: l.index.saturating_sub(1),
-                    }),
-                    false,
-                    enabled && l.index > 0,
-                )),
-        );
-    let mut group_moves = row();
-    if let Some(parent) = p
-        .layers
-        .iter()
-        .find(|n| n.id == LayerTreeNodeId::Group(l.parent))
-    {
-        group_moves = group_moves.child(ui.button(
-            "그룹 밖으로",
-            EditorCommand::Layer(LayerCommand::Reorder {
-                node: id,
-                new_parent: parent.parent,
-                index: parent.index + 1,
-            }),
-            false,
-            enabled,
-        ));
+impl EditorView {
+    pub(crate) fn layer_row_has_focus(&self, window: &Window) -> bool {
+        self.panels
+            .layer_interaction
+            .rows
+            .values()
+            .any(|row| row.focus.is_focused(window))
     }
-    for group in p
-        .layers
-        .iter()
-        .filter(|n| matches!(n.id, LayerTreeNodeId::Group(_)))
-    {
-        let LayerTreeNodeId::Group(gid) = group.id else {
-            continue;
+
+    fn begin_layer_rename(
+        &mut self,
+        node: LayerTreeNodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = self.host.snapshot();
+        let Some(layer) = p
+            .layers
+            .iter()
+            .find(|layer| layer.id == node)
+            .filter(|_| !busy(&p))
+        else {
+            return;
         };
-        let mut ancestor = Some(group);
-        let mut descendant = false;
-        while let Some(node) = ancestor {
-            if node.id == id {
-                descendant = true;
-                break;
-            }
-            ancestor = p
-                .layers
-                .iter()
-                .find(|n| n.id == LayerTreeNodeId::Group(node.parent));
+        let command = EditorCommand::Layer(LayerCommand::Rename {
+            node,
+            name: layer.name.clone(),
+        });
+        if !self.host.supports_command(&command) {
+            return;
         }
-        if !descendant && gid != l.parent {
-            let index = p.layers.iter().filter(|n| n.parent == gid).count();
-            group_moves = group_moves.child(ui.button(
-                format!("{} 안으로", group.name),
-                EditorCommand::Layer(LayerCommand::Reorder {
-                    node: id,
-                    new_parent: gid,
-                    index,
-                }),
-                false,
-                enabled,
-            ));
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).default_value(layer.name.clone());
+            input.select_all(window, cx);
+            input
+        });
+        let events = cx.subscribe_in(&input, window, move |view, input, event, window, cx| {
+            if view
+                .panels
+                .layer_interaction
+                .rename
+                .as_ref()
+                .is_none_or(|rename| rename.input.entity_id() != input.entity_id())
+            {
+                return;
+            }
+            let enter = matches!(event, InputEvent::PressEnter { .. });
+            if enter || matches!(event, InputEvent::Blur) {
+                let value = input.read(cx).value();
+                view.commit_layer_name(value.as_str(), enter, window, cx);
+            }
+        });
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        self.panels.layer_interaction.rename = Some(LayerRename {
+            node,
+            input,
+            _events: events,
+        });
+        self.panels.input_error = None;
+        cx.notify();
+    }
+
+    fn cancel_layer_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rename) = self.panels.layer_interaction.rename.take() {
+            self.panels.input_error = None;
+            self.focus_renamed_row(rename.node, window, cx);
+            cx.notify();
         }
     }
-    panel = panel.child(group_moves);
-    match id {
-        LayerTreeNodeId::Group(g) => panel.child(ui.button(
-            "그룹 변형",
-            EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::BeginGroup(g))),
-            false,
-            enabled,
-        )),
-        LayerTreeNodeId::Raster(layer) => {
-            let effect = l.color_effect.unwrap_or_default();
-            let effect_on = l.color_effect.is_some_and(|e| e.enabled);
-            panel = panel.child(
-                row()
-                    .child(ui.button(
-                        "레이어 잠금",
-                        EditorCommand::Layer(LayerCommand::SetLocked {
-                            layer,
-                            locked: !l.locked,
-                        }),
-                        l.locked,
-                        enabled,
-                    ))
-                    .child(ui.button(
-                        "투명도 잠금",
-                        EditorCommand::Layer(LayerCommand::SetAlphaLocked {
-                            layer,
-                            alpha_locked: !l.alpha_locked,
-                        }),
-                        l.alpha_locked,
-                        enabled,
-                    ))
-                    .child(ui.button(
-                        "참조 레이어",
-                        EditorCommand::Layer(LayerCommand::SetReference {
-                            layer,
-                            reference: !l.reference,
-                        }),
-                        l.reference,
-                        enabled,
-                    ))
-                    .child(ui.button(
-                        "레이어 색상화",
-                        EditorCommand::Layer(LayerCommand::SetColorEffect {
-                            layer,
-                            effect: Some(LayerColorEffect {
-                                enabled: !effect_on,
-                                ..effect
-                            }),
-                        }),
-                        effect_on,
-                        enabled,
-                    ))
-                    .child(ui.button(
-                        "색 조정",
-                        EditorCommand::Edit(EditCommand::ColorAdjustment(
-                            ColorAdjustmentCommand::BeginLayer(layer),
-                        )),
-                        false,
-                        enabled && !l.locked,
-                    )),
-            );
-            if effect_on {
-                let [r, g, b, _] = p.brush_color;
-                panel = panel.child(
-                    row()
-                        .child(ui.button(
-                            "어두운 색에 전경색",
-                            EditorCommand::Layer(LayerCommand::SetColorEffect {
-                                layer,
-                                effect: Some(LayerColorEffect {
-                                    dark_rgb: [r, g, b],
-                                    ..effect
-                                }),
-                            }),
-                            false,
-                            enabled,
-                        ))
-                        .child(ui.button(
-                            "밝은 색에 전경색",
-                            EditorCommand::Layer(LayerCommand::SetColorEffect {
-                                layer,
-                                effect: Some(LayerColorEffect {
-                                    light_rgb: [r, g, b],
-                                    ..effect
-                                }),
-                            }),
-                            false,
-                            enabled,
-                        )),
-                );
-            }
-            let mask = if let Some(mask) = l.mask {
-                let image_target = RasterEditTarget::Image(layer);
-                let mask_target = RasterEditTarget::Mask {
-                    layer,
-                    mask: mask.id,
-                };
-                row()
-                    .child(
-                        target_button(ui, p, l, image_target)
-                            .selected(p.raster_target == Some(image_target))
-                            .label("이미지 편집"),
-                    )
-                    .child(
-                        target_button(ui, p, l, mask_target)
-                            .selected(p.raster_target == Some(mask_target))
-                            .label("마스크 편집"),
-                    )
-                    .child(ui.button(
-                        "마스크 사용",
-                        EditorCommand::Mask(MaskCommand::SetEnabled {
-                            layer,
-                            enabled: !mask.enabled,
-                        }),
-                        mask.enabled,
-                        enabled && !l.locked,
-                    ))
-                    .child(ui.button(
-                        "마스크 제거",
-                        EditorCommand::Mask(MaskCommand::Remove(layer)),
-                        false,
-                        enabled && !l.locked,
-                    ))
-            } else {
-                row()
-                    .child(ui.button(
-                        "마스크 추가",
-                        EditorCommand::Mask(MaskCommand::AddRevealAll(layer)),
-                        false,
-                        enabled && !l.locked,
-                    ))
-                    .child(ui.button(
-                        "선택에서 마스크",
-                        EditorCommand::Mask(MaskCommand::AddFromSelection(layer)),
-                        false,
-                        enabled && !l.locked && p.edit.has_selection,
-                    ))
-            };
-            panel.child(mask)
+
+    fn commit_layer_name(
+        &mut self,
+        text: &str,
+        enter: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = self
+            .panels
+            .layer_interaction
+            .rename
+            .as_ref()
+            .map(|rename| rename.node)
+        else {
+            return;
+        };
+        let name = text.trim();
+        if name.is_empty() && enter {
+            self.panels.input_error = Some("레이어 이름을 입력하세요.".into());
+            cx.notify();
+            return;
         }
+        if !name.is_empty() {
+            let p = self.host.snapshot();
+            if !busy(&p)
+                && p.layers
+                    .iter()
+                    .any(|layer| layer.id == node && layer.name != name)
+            {
+                self.send_at(
+                    p.revision,
+                    EditorCommand::Layer(LayerCommand::Rename {
+                        node,
+                        name: name.to_owned(),
+                    }),
+                    cx,
+                );
+                if enter && self.notice.is_some() {
+                    return;
+                }
+            }
+        }
+        self.panels.layer_interaction.rename = None;
+        self.panels.input_error = None;
+        if enter {
+            self.focus_renamed_row(node, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn focus_renamed_row(&self, node: LayerTreeNodeId, window: &mut Window, cx: &mut App) {
+        let focus = self
+            .panels
+            .layer_interaction
+            .rows
+            .get(&node)
+            .map_or(&self.focus, |row| &row.focus);
+        window.focus(focus, cx);
     }
 }

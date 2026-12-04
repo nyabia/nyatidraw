@@ -266,6 +266,7 @@ impl DesktopCanvasHandle {
         // SAFETY: the child HWND is owned by this desktop window.
         let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNA) };
         if let Some(state) = unsafe { canvas_state(self.hwnd) } {
+            state.overlay_hidden = false;
             state.resize(self.hwnd);
         }
     }
@@ -276,6 +277,38 @@ impl DesktopCanvasHandle {
         if let Some(state) = unsafe { canvas_state(self.hwnd) } {
             state.palm.set_protected_panel_bounds(bounds);
         }
+    }
+
+    #[cfg(feature = "gpui")]
+    pub(crate) fn request_backdrop(&self, request: crate::render_host::BackdropRequest) {
+        self.lifetime.0.request_backdrop(request);
+    }
+
+    #[cfg(feature = "gpui")]
+    pub(crate) fn hide_for_overlay(&self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+
+        // SAFETY: only the UI thread owns the child and changes its input routing.
+        if let Some(state) = unsafe { canvas_state(self.hwnd) } {
+            state.overlay_hidden = true;
+        }
+        // A second input device or keyboard can open chrome mid-gesture.
+        // End native capture before hiding; no HWND state borrow spans reentry.
+        if !self.live_ink.is_closing() {
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    self.hwnd, WM_NAYATI_CANCEL_INPUT, None, None,
+                );
+            }
+        }
+        // Hiding the HWND alone need not transfer keyboard focus to GPUI.
+        // Do not take focus from another window or another application.
+        unsafe {
+            if GetFocus() == self.hwnd && let Ok(parent) = GetParent(self.hwnd) {
+                let _ = SetFocus(Some(parent));
+            }
+        }
+        self.hide();
     }
 
     pub(crate) fn hide(&self) {
@@ -535,6 +568,7 @@ fn register_canvas_class() -> Result<(), String> {
 struct CanvasWindowState {
     #[cfg(feature = "gpui")]
     dock_drag: bool,
+    overlay_hidden: bool,
     raw_mouse_hook: Option<nyatidraw_input_platform::WindowsRawMouseHook>,
     live_ink: LiveInkBridge,
     // The HWND owns the single-instance guard for its full lifetime. Dioxus
@@ -559,6 +593,7 @@ impl CanvasWindowState {
         Self {
             #[cfg(feature = "gpui")]
             dock_drag: false,
+            overlay_hidden: false,
             raw_mouse_hook: None,
             viewport: WindowsViewportInput::new(live_ink.clone()),
             mouse: WindowsMouseInput::new(live_ink.clone()),
@@ -670,7 +705,9 @@ impl CanvasWindowState {
     fn poll_close(&mut self, hwnd: HWND) {
         if self.reopening && !self.live_ink.is_closing() {
             self.reopening = false;
-            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+            if !crate::GPUI_SHELL {
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+            }
             return;
         }
         match self.live_ink.close_status() {
@@ -1026,7 +1063,7 @@ unsafe extern "system" fn canvas_wnd_proc(
             | WM_MOUSEHWHEEL
             | WM_KEYDOWN
             | WM_CAPTURECHANGED => {
-                if state.live_ink.is_closing() {
+                if state.overlay_hidden || state.live_ink.is_closing() {
                     return LRESULT(0);
                 }
                 let msg = current_message(hwnd, message, wparam, lparam);
@@ -1696,7 +1733,8 @@ fn observe_raw_mouse(
                 "desktop-input event=raw-mouse-decode-failed action=cancel-active-raw-stroke"
             );
         }
-        let blocked = !foreground
+        let blocked = state.overlay_hidden
+            || !foreground
             || !origin_valid
             || state.live_ink.is_closing()
             || state.touch_pointer.is_some()

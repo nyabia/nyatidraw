@@ -1082,6 +1082,25 @@ impl SharedGpuCanvas {
             .then_some([canvas.canvas_spec.width_px, canvas.canvas_spec.height_px])
     }
 
+    #[cfg(all(windows, feature = "gpui"))]
+    pub(crate) fn overlay_viewport(
+        &mut self,
+        size: [u32; 2],
+        scale: f64,
+    ) -> Result<nyatidraw_paint_gpu::Rgba8Readback, String> {
+        let CanvasState::Active(canvas) = &mut self.state else {
+            return Err("캔버스를 표시할 수 없습니다.".into());
+        };
+        // Draw exactly the measured viewport, including transient artwork and
+        // outside-page tiles, without presenting or publishing an input mapping.
+        canvas
+            .render(size[0], size[1], scale, self.geometry_epoch)
+            .ok_or("캔버스 보기를 그리지 못했습니다.")?;
+        canvas.scene.readback_display()
+            .map_err(|error| format!("캔버스 보기를 읽지 못했습니다: {error:?}"))?
+            .ok_or_else(|| "캔버스 보기가 준비되지 않았습니다.".into())
+    }
+
     pub(crate) fn apply_hidden_commands(&mut self, width: u32, height: u32, scale: f64) {
         if let CanvasState::Active(canvas) = &mut self.state {
             let _ = canvas.render(width, height, scale, self.geometry_epoch);

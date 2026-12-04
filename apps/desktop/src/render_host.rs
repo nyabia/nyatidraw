@@ -48,6 +48,8 @@ struct Pending {
     controls: Controls,
     retire: bool,
     activations: VecDeque<PathBuf>,
+    #[cfg(feature = "gpui")]
+    backdrop: Option<BackdropRequest>,
 }
 
 #[derive(Default)]
@@ -55,6 +57,45 @@ struct Controls {
     close: bool,
     reopen: bool,
     save_as: bool,
+}
+
+#[cfg(feature = "gpui")]
+pub(crate) struct BackdropRequest {
+    pub size: [u32; 2],
+    pub scale: f64,
+    pub epoch: u64,
+    pub reply: async_channel::Sender<Result<image::Frame, String>>,
+}
+
+#[cfg(feature = "gpui")]
+impl BackdropRequest {
+    fn capture(&self, renderer: &mut CanvasSurfaceRenderer) -> Result<image::Frame, String> {
+        let mut frame = renderer.canvas.overlay_viewport(self.size, self.scale)?;
+        // The native present shader samples an opaque linear RGBA8 viewport;
+        // sRGB surfaces encode RGB on write. GPUI wants those display bytes in BGRA.
+        if renderer.config.format.is_srgb() {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            static ENCODE: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| {
+                std::array::from_fn(|i| {
+                    (nyatidraw_tiles::color::linear_to_srgb(f64::from(i as u8) / 255.) * 255.)
+                        .round() as u8
+                })
+            });
+            let encode = &*ENCODE;
+            for pixel in frame.pixels.chunks_exact_mut(4) {
+                let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(|c| encode[usize::from(c)]);
+                pixel[..3].copy_from_slice(&[b, g, r]);
+            }
+        } else {
+            for pixel in frame.pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+        Ok(image::Frame::new(
+            image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
+                .expect("GPU readback supplies tightly packed four-channel pixels"),
+        ))
+    }
 }
 
 impl Pending {
@@ -208,6 +249,10 @@ impl RenderHost {
     }
     pub(crate) fn geometry(&self, geometry: Geometry) {
         self.update(|pending| pending.geometry = geometry);
+    }
+    #[cfg(feature = "gpui")]
+    pub(crate) fn request_backdrop(&self, request: BackdropRequest) {
+        self.update(|pending| pending.backdrop = Some(request));
     }
     pub(crate) fn close(&self) {
         self.update(|pending| pending.controls.close = true);
@@ -391,8 +436,23 @@ fn run(inner: &Inner) {
             {
                 inner.live_ink.publish_workspace_error(error);
             }
-        } else if let Err(error) = renderer.render() {
-            inner.live_ink.publish_workspace_error(error);
+        } else {
+            #[cfg(feature = "gpui")]
+            if let Some(request) = work.backdrop
+                && !work.geometry.visible
+                && request.epoch == inner.live_ink.project_epoch()
+                && !request.reply.is_closed()
+            {
+                renderer.canvas.poll_save_as(&renderer.device, &renderer.queue);
+                let result = request.capture(&mut renderer);
+                if request.reply.try_send(result).is_ok() {
+                    inner.live_ink.notify_ui();
+                }
+                continue;
+            }
+            if let Err(error) = renderer.render() {
+                inner.live_ink.publish_workspace_error(error);
+            }
         }
     }
     // Explicit retirement ordering is part of the raw surface safety contract.

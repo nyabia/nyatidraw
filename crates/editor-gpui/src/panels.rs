@@ -46,7 +46,216 @@ struct TextControl {
     state: Entity<InputState>,
     _subscription: Subscription,
     preview: bool,
+    commit: FieldCommit,
     dirty: bool,
+}
+type FieldCommit = std::rc::Rc<
+    dyn Fn(&mut EditorView, &str, &mut Context<EditorView>) -> Result<(), &'static str>,
+>;
+
+fn commit_field(view: &mut EditorView, label: &'static str, cx: &mut Context<EditorView>) -> bool {
+    let Some(field) = view.panels.fields.get(label) else {
+        return false;
+    };
+    let text = field.state.read(cx).value().to_string();
+    let commit = field.commit.clone();
+    let error = commit(view, &text, cx).err().map(str::to_owned);
+    let ok = error.is_none() && view.notice.is_none();
+    if ok {
+        if let Some(field) = view.panels.fields.get_mut(label) {
+            field.dirty = false;
+            field.authority.clear();
+        }
+    }
+    view.panels.input_error = error;
+    cx.notify();
+    ok
+}
+#[derive(Clone, Copy)]
+enum PendingPreview {
+    Transform {
+        epoch: u64,
+        layer: Option<LayerId>,
+        value: AffineTransform,
+        commit: bool,
+    },
+    Correction {
+        epoch: u64,
+        target: LayerId,
+        value: ColorAdjustment,
+        commit: bool,
+    },
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewSession {
+    Transform(u64, Option<LayerId>),
+    Correction(u64, LayerId),
+}
+
+pub(crate) fn cancel_pending_preview(view: &mut EditorView) {
+    view.panels.pending_preview = None;
+    view.panels.pending_correction = None;
+    view.panels.failed_preview = view.panels.preview_session.is_some();
+}
+
+pub(crate) fn reconcile_preview(view: &mut EditorView, cx: &mut Context<EditorView>) {
+    let p = view.projection.clone();
+    let epoch = view.host.project_epoch();
+    let session = if let Some(a) = &p.edit.color_adjustment {
+        Some(PreviewSession::Correction(epoch, a.target))
+    } else if p.edit.transform.is_some() {
+        Some(PreviewSession::Transform(epoch, p.active_layer))
+    } else {
+        None
+    };
+    if view.panels.preview_session != session {
+        view.panels.preview_session = session;
+        view.panels.pending_preview = None;
+        view.panels.pending_correction = None;
+        view.panels.failed_preview = false;
+        view.panels.fields.retain(|_, field| !field.preview);
+    }
+    let Some(pending) = view.panels.pending_preview else {
+        return;
+    };
+    if p.edit.error.is_some() {
+        cancel_pending_preview(view);
+        return;
+    }
+    let acknowledged = match pending {
+        PendingPreview::Transform { value, .. } => p
+            .edit
+            .transform
+            .as_ref()
+            .is_some_and(|t| t.transform == value && t.can_commit),
+        PendingPreview::Correction { value, .. } => p
+            .edit
+            .color_adjustment
+            .as_ref()
+            .is_some_and(|a| a.adjustment == value && a.can_commit),
+    };
+    let command = match pending {
+        PendingPreview::Transform {
+            epoch: expected,
+            layer,
+            value,
+            commit,
+        } => {
+            let Some(t) = p
+                .edit
+                .transform
+                .as_ref()
+                .filter(|_| epoch == expected && p.active_layer == layer)
+            else {
+                view.panels.pending_preview = None;
+                return;
+            };
+            (commit && t.can_commit && t.transform == value).then(|| {
+                EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Commit {
+                    generation: t.generation,
+                }))
+            })
+        }
+        PendingPreview::Correction {
+            epoch: expected,
+            target,
+            value,
+            commit,
+        } => {
+            let Some(a) = p
+                .edit
+                .color_adjustment
+                .as_ref()
+                .filter(|a| epoch == expected && a.target == target)
+            else {
+                view.panels.pending_preview = None;
+                return;
+            };
+            (commit && a.can_commit && a.adjustment == value).then(|| {
+                EditorCommand::Edit(EditCommand::ColorAdjustment(
+                    ColorAdjustmentCommand::Commit {
+                        generation: a.generation,
+                    },
+                ))
+            })
+        }
+    };
+    if acknowledged && !view.panels.has_unapplied_preview() {
+        view.panels.pending_preview = None;
+        if let Some(command) = command {
+            view.send_at(p.revision, command, cx);
+        }
+    }
+}
+
+fn apply_preview(
+    view: &mut EditorView,
+    epoch: u64,
+    layer: Option<LayerId>,
+    correction: Option<LayerId>,
+    cx: &mut Context<EditorView>,
+) {
+    let current = view.host.snapshot();
+    if view.host.project_epoch() != epoch
+        || match correction {
+            Some(target) => current
+                .edit
+                .color_adjustment
+                .as_ref()
+                .is_none_or(|a| a.target != target),
+            None => current.active_layer != layer || current.edit.transform.is_none(),
+        }
+    {
+        view.panels.input_error = Some("편집 대상이 변경되었습니다.".into());
+        cx.notify();
+        return;
+    }
+    let labels: Vec<_> = view
+        .panels
+        .fields
+        .iter()
+        .filter_map(|(label, field)| (field.preview && field.dirty).then_some(*label))
+        .collect();
+    for label in labels {
+        if !commit_field(view, label, cx) {
+            return;
+        }
+    }
+    if let Some(pending) = &mut view.panels.pending_preview {
+        match pending {
+            PendingPreview::Transform { commit, .. }
+            | PendingPreview::Correction { commit, .. } => *commit = true,
+        }
+        reconcile_preview(view, cx);
+        return;
+    }
+    if view.panels.failed_preview {
+        view.panels.input_error =
+            Some("미리보기가 거절되었습니다. 값을 다시 변경하거나 취소하세요.".into());
+        cx.notify();
+        return;
+    }
+    let p = view.host.snapshot();
+    let command = if let Some(t) = &p.edit.transform {
+        t.can_commit.then(|| {
+            EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Commit {
+                generation: t.generation,
+            }))
+        })
+    } else if let Some(a) = &p.edit.color_adjustment {
+        a.can_commit.then(|| {
+            EditorCommand::Edit(EditCommand::ColorAdjustment(
+                ColorAdjustmentCommand::Commit {
+                    generation: a.generation,
+                },
+            ))
+        })
+    } else {
+        None
+    };
+    if let Some(command) = command {
+        view.send_at(p.revision, command, cx);
+    }
 }
 
 #[derive(Default)]
@@ -59,18 +268,24 @@ pub(crate) struct PanelState {
     palette: Option<nyatidraw_editor_ui::palette::Palette>,
     group: Option<GroupId>,
     last_active_layer: Option<LayerId>,
-    layer_options: Option<LayerTreeNodeId>,
+    layer_interaction: layers::LayerInteraction,
     collapsed_groups: std::collections::BTreeSet<GroupId>,
     layer_drop: Option<(LayerTreeNodeId, layers::DropPosition)>,
     managed_preset: Option<BrushPresetName>,
     selected_brush_preset: Option<BrushPresetName>,
     pending_correction: Option<(LayerId, ColorAdjustment)>,
+    pending_preview: Option<PendingPreview>,
+    preview_session: Option<PreviewSession>,
+    failed_preview: bool,
     preset_management: bool,
     brush_options_open: bool,
     confirm_preset: Option<(BrushPresetName, bool)>,
     selection_radius: Option<u8>,
-    input_error: Option<String>,
+    pub(super) input_error: Option<String>,
     thumbnails: BTreeMap<Thumbnail, (Arc<str>, Arc<RenderImage>)>,
+    frames_collapsed: bool,
+    timeline_play_requested: bool,
+    timeline_close_receipt: Option<(u128, bool)>,
     frames_page: usize,
     frames_scroll: ScrollHandle,
     frames_focus: Option<FocusHandle>,
@@ -81,9 +296,11 @@ pub(crate) struct PanelState {
 
 impl PanelState {
     pub(crate) fn frames_have_focus(&self, window: &Window) -> bool {
-        self.frames_focus
-            .as_ref()
-            .is_some_and(|f| f.is_focused(window))
+        !self.frames_collapsed
+            && self
+                .frames_focus
+                .as_ref()
+                .is_some_and(|f| f.is_focused(window))
     }
 
     pub(crate) fn cancel_reference_contact(&mut self) -> bool {
@@ -93,6 +310,9 @@ impl PanelState {
         self.fields
             .values()
             .any(|field| field.preview && field.dirty)
+    }
+    pub(crate) fn preview_not_ready(&self) -> bool {
+        self.has_unapplied_preview() || self.pending_preview.is_some() || self.failed_preview
     }
 
     pub(crate) fn reset_document(&mut self, window: &mut Window, cx: &mut App) {
@@ -145,6 +365,43 @@ fn busy(p: &UiProjection) -> bool {
 }
 
 impl PanelUi<'_, '_> {
+    fn integer_slider(
+        &mut self,
+        label: &'static str,
+        value: i32,
+        range: RangeInclusive<i32>,
+        unit: &'static str,
+        enabled: bool,
+        command: impl Fn(i32) -> EditorCommand + Copy + 'static,
+    ) -> Div {
+        let tool = self.view.host.snapshot().drawing_tool;
+        let limits = range.clone();
+        let input = self.field_input(
+            label,
+            format!("{tool:?}"),
+            value.to_string(),
+            enabled,
+            true,
+            move |view, text, cx| {
+                if view.host.snapshot().drawing_tool != tool {
+                    return Err("도구가 변경되었습니다.");
+                }
+                let number = text
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|_| "숫자를 입력하세요.")?
+                    .clamp(*limits.start(), *limits.end());
+                view.send(command(number), cx);
+                Ok(())
+            },
+        );
+        let display = row()
+            .flex_nowrap()
+            .child(input.w(px(52.)).text_right())
+            .child(unit);
+        self.slider(label, value, range, display, enabled, command)
+    }
+
     fn number_slider(
         &mut self,
         label: &'static str,
@@ -413,6 +670,8 @@ impl PanelUi<'_, '_> {
                     .placeholder(label)
                     .default_value(value.clone())
             });
+            let commit: FieldCommit = std::rc::Rc::new(commit);
+            let on_commit = commit.clone();
             let subscription = self.cx.subscribe_in(
                 &state,
                 self.window,
@@ -426,6 +685,16 @@ impl PanelUi<'_, '_> {
                     if matches!(event, InputEvent::Change) {
                         field.dirty = input.read(cx).value().as_str() != field.authority;
                         if field.preview {
+                            if field.dirty {
+                                if let Some(pending) = &mut view.panels.pending_preview {
+                                    match pending {
+                                        PendingPreview::Transform { commit, .. }
+                                        | PendingPreview::Correction { commit, .. } => {
+                                            *commit = false
+                                        }
+                                    }
+                                }
+                            }
                             cx.notify();
                         }
                     }
@@ -433,17 +702,15 @@ impl PanelUi<'_, '_> {
                     if enter || (commit_on_blur && field.dirty && matches!(event, InputEvent::Blur))
                     {
                         let text = input.read(cx).value();
-                        let error = commit(view, text.as_str(), cx).err().map(str::to_owned);
-                        if let Some(field) = view.panels.fields.get_mut(label) {
-                            if commit_on_blur {
-                                // Restore the authoritative, rounded value after the edit.
+                        let error = on_commit(view, text.as_str(), cx).err().map(str::to_owned);
+                        let ok = error.is_none() && view.notice.is_none();
+                        if ok {
+                            if let Some(field) = view.panels.fields.get_mut(label) {
                                 field.authority.clear();
-                                field.dirty = false;
-                            } else if error.is_none() && view.notice.is_none() {
                                 field.dirty = false;
                             }
                         }
-                        if enter && error.is_none() && view.notice.is_none() {
+                        if enter && ok {
                             window.focus(&view.focus, cx);
                         }
                         view.panels.input_error = error;
@@ -458,13 +725,14 @@ impl PanelUi<'_, '_> {
                     authority: value.clone(),
                     state,
                     _subscription: subscription,
+                    commit,
                     preview: self.preview_fields,
                     dirty: false,
                 },
             );
         }
         let control = fields.get_mut(label).expect("field was installed");
-        if control.authority != value {
+        if control.authority != value && !control.dirty {
             control.authority.clone_from(&value);
             control
                 .state
@@ -532,14 +800,7 @@ pub(crate) fn panel(
         .overflow_y_scroll()
         .p_2()
         .text_sm()
-        .child(content)
-        .when_some(ui.view.panels.input_error.as_ref(), |d, message| {
-            d.child(
-                div()
-                    .text_color(ui.cx.theme().danger)
-                    .child(message.clone()),
-            )
-        });
+        .child(content);
     ui.view.protect_panel_touch(kind, panel)
 }
 
@@ -833,15 +1094,10 @@ fn navigator(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 page_x_10k: 5000,
                 page_y_10k: 5000,
             });
-            div()
+            let frame = div()
                 .id("navigator-image")
                 .relative()
-                .w(px(160. * ratio.min(1.)))
-                .max_w_full()
-                .aspect_ratio(ratio)
                 .overflow_hidden()
-                .border_1()
-                .border_color(rgb(0x242424))
                 .child(checkerboard())
                 .child(image)
                 .child(
@@ -873,6 +1129,13 @@ fn navigator(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     .absolute()
                     .inset_0()
                     .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_1()
+                        .border_color(rgb(0x242424)),
                 )
                 .when(ui.view.host.supports_command(&center), |frame| {
                     frame
@@ -923,9 +1186,24 @@ fn navigator(ui: &mut PanelUi, p: &UiProjection) -> Div {
                                 v.panels.pending_center = None;
                             }),
                         )
-                })
+                });
+            container_query(move |available, _, _| {
+                let width = available.width.min(available.height * ratio);
+                let height = width / ratio;
+                div()
+                    .w(available.width)
+                    .h(available.height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(width > px(0.) && height > px(0.), |slot| {
+                        slot.child(frame.w(width).h(height).flex_shrink_0())
+                    })
+            })
+            .flex_1()
+            .min_h_0()
         });
-    let mut controls = row().flex_nowrap().gap_0();
+    let mut controls = row().flex_shrink_0().gap_0();
     for (label, command) in [
         ("1:1", ViewportCommand::ActualPixels),
         ("맞춤", ViewportCommand::FitDocument),
@@ -944,8 +1222,10 @@ fn navigator(ui: &mut PanelUi, p: &UiProjection) -> Div {
         ));
     }
     column()
+        .size_full()
+        .min_h_0()
         .gap_1()
-        .child(reference_tabs)
+        .child(reference_tabs.flex_shrink_0())
         .children(preview)
         .child(controls)
 }

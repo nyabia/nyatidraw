@@ -180,9 +180,9 @@ impl GpuWorkingTile {
 
     /// Copies this persistent texture to CPU memory and waits for completion.
     ///
-    /// This is intentionally synchronous and allocates one staging buffer per
-    /// call. Use it only for a closed-stroke/golden comparison boundary, never
-    /// from the per-dab or present path.
+    /// This is synchronous and allocates a staging buffer per call. Use only
+    /// at explicit readback boundaries such as closed strokes, overlay viewport
+    /// captures, or golden comparisons; never in the per-dab or present path.
     ///
     /// # Errors
     ///
