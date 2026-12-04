@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod animated_webp;
+pub use animated_webp::export_animated_webp;
+
 use nyatidraw_project_web::RecoveryWriter;
 use wasm_bindgen::prelude::*;
 
@@ -23,6 +26,24 @@ pub fn export_reduced_png(
     };
     nyatidraw_png_io::encode_png_reduced_bytes(&surface, [output_width, output_height])
         .map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
+/// Encodes the same straight-alpha sRGB page as the hosted PNG exporter.
+/// # Errors
+/// Rejects invalid page dimensions, buffer length, or WebP encoding errors.
+#[wasm_bindgen]
+pub fn export_webp(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, JsValue> {
+    if !(1..=4096).contains(&width)
+        || !(1..=4096).contains(&height)
+        || pixels.len() != (width * height * 4) as usize
+    {
+        return Err(JsValue::from_str("WebP 페이지 크기가 올바르지 않습니다."));
+    }
+    let mut bytes = Vec::new();
+    image_webp::WebPEncoder::new(&mut bytes)
+        .encode(pixels, width, height, image_webp::ColorType::Rgba8)
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    Ok(bytes)
 }
 
 #[wasm_bindgen]

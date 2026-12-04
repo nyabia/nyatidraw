@@ -24,6 +24,27 @@ fn failure(error: impl std::fmt::Debug) -> String {
     format!("애니메이션: {error:?}")
 }
 
+/// Restores a valid recorded edit frame, or the first exposure of the
+/// recorded layer's cel for projects without an exact frame selection.
+#[must_use]
+pub fn restore_edit_frame(
+    timeline: &AnimationTimeline,
+    tree: &LayerTree,
+    layer: Option<LayerId>,
+    frame: Option<FrameId>,
+) -> FrameId {
+    if let Some(frame) = frame.filter(|frame| timeline.cel_for_frame(*frame).is_some()) {
+        return frame;
+    }
+    let cel = layer
+        .and_then(|layer| tree.ancestors(LayerTreeNodeId::Raster(layer)))
+        .and_then(|groups| groups.into_iter().rev().nth(1))
+        .and_then(|group| timeline.cels().iter().find(|cel| cel.root_group == group));
+    cel.and_then(|cel| timeline.frames().iter().find(|frame| frame.cel == cel.id))
+        .unwrap_or(&timeline.frames()[0])
+        .id
+}
+
 /// # Errors
 /// Rejects missing cels instead of exposing another frame's artwork for editing.
 pub fn active_edit_tree(

@@ -54,7 +54,7 @@ Web Locks를 지원하는 최신 브라우저가 필요합니다. 데스크톱 �
 
 구조·제한·실행 방법과 실제 검증 범위는 [웹 지원 문서](docs/web-support.md)에 있습니다.
 
-호출 페이지에 PNG를 돌려주는 새 창/탭과 iframe 연동은 [웹 임베딩 문서](docs/web-embedding.md)를
+호출 페이지에 PNG(기본) 또는 무손실 WebP를 돌려주는 새 창/탭과 iframe 연동은 [웹 임베딩 문서](docs/web-embedding.md)를
 참고하세요. SDK와 정적 예제는 `web-integration/`에 있으며 웹 빌드의 `integration/`에 포함됩니다.
 일반 웹판의 복구 그림과 연동 세션은 분리됩니다. 현재 작업 트리의 구현·검증 상태와 공개 배포 상태는 별개입니다.
 

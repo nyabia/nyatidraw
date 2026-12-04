@@ -8,6 +8,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+image-webp = "=0.2.4"
 nyatidraw-project-web.workspace = true
 nyatidraw-editor.workspace = true
 nyatidraw-png-io.workspace = true

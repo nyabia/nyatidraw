@@ -17,7 +17,7 @@ prev: false
 ## 다른 웹사이트에서 사용하기
 
 - [작성창 옆에 그리기 버튼](integration/userscript/): 유저스크립트로 사이트마다 버튼 위치를 지정합니다.
-- [웹 편집기 SDK](integration/embedding/): 자신이 만드는 사이트에서 iframe이나 팝업으로 PNG를 돌려받습니다.
+- [웹 편집기 SDK](integration/embedding/): 자신이 만드는 사이트에서 iframe이나 팝업으로 PNG 또는 무손실 WebP를 받습니다.
 
 :::caution[아직 알파입니다]
 중요한 그림은 NTDR 원본을 따로 보관하세요. 브라우저 복구 데이터만을 백업으로 믿지 마세요.

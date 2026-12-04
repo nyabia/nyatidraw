@@ -6261,6 +6261,7 @@ dependencies = [
 name = "nyatidraw-web-worker"
 version = "0.1.0"
 dependencies = [
+ "image-webp",
  "nyatidraw-editor",
  "nyatidraw-png-io",
  "nyatidraw-project-web",

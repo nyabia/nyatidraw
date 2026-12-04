@@ -11,6 +11,9 @@ pub(super) enum Page {
 
 impl EditorView {
     pub(super) fn compact_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if matches!(self.compact_page, Page::Panel(kind) if !self.enabled_panel(kind)) {
+            self.compact_page = Page::Canvas;
+        }
         let mut bar = div()
             .flex()
             .flex_wrap()
@@ -46,7 +49,7 @@ impl EditorView {
                         .bg(rgba(u32::from_be_bytes(self.projection.brush_color))),
                 );
             }
-            bar = bar.child(button);
+            bar = bar.child(self.protect_panel_touch(kind, button));
         }
         if self.host.panel_visible("toolbar") {
             let history = &self.projection.history;
@@ -111,6 +114,11 @@ impl EditorView {
     }
 
     fn compact_sheet(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let back = self.compact_tab("← 그림으로", Page::Canvas, false, cx);
+        let back = match page {
+            Page::Panel(kind) => self.protect_panel_touch(kind, back),
+            _ => back.into_any_element(),
+        };
         let mut header = div()
             .flex()
             .flex_wrap()
@@ -118,7 +126,7 @@ impl EditorView {
             .gap_1()
             .px_1()
             .bg(rgb(0x42474d))
-            .child(self.compact_tab("← 그림으로", Page::Canvas, false, cx));
+            .child(back);
         if matches!(
             page,
             Page::Panel(PanelKind::ToolProperties | PanelKind::Brush | PanelKind::BrushSizes)
@@ -168,7 +176,8 @@ impl EditorView {
             (PanelKind::Navigator, "내비게이터"),
         ] {
             if self.enabled_panel(kind) {
-                panels = panels.child(self.compact_tab(label, Page::Panel(kind), false, cx));
+                let tab = self.compact_tab(label, Page::Panel(kind), false, cx);
+                panels = panels.child(self.protect_panel_touch(kind, tab));
             }
         }
         let mut menu = div().flex().flex_col().gap_2().p_2().child(panels);
@@ -177,7 +186,7 @@ impl EditorView {
         }
         let mut files = div().flex().flex_wrap().gap_1();
         for (label, action) in [
-            ("새 그림", FileAction::New),
+            ("새 그림", FileAction::New(self.host.new_canvas_spec())),
             ("열기", FileAction::Open),
             ("작업 파일", FileAction::Save),
             ("PNG 내보내기", FileAction::ExportPng),
@@ -190,7 +199,9 @@ impl EditorView {
                 files.child(control(label, enabled).min_h(px(44.)).px_2().when(
                     enabled,
                     |button| {
-                        button.on_click(cx.listener(move |view, _, _, cx| view.file(action, cx)))
+                        button.on_click(cx.listener(move |view, _, window, cx| {
+                            view.file_button_action(action, window, cx)
+                        }))
                     },
                 ));
         }
@@ -218,10 +229,7 @@ impl EditorView {
                     control("PNG 크기 지정", true)
                         .min_h(px(44.))
                         .on_click(cx.listener(|view, _, window, cx| {
-                            view.open_page(window, cx);
-                            if let Some(draft) = view.page.as_mut() {
-                                draft.export = true;
-                            }
+                            view.open_export_page(window, cx);
                         })),
                 )
                 .child(control("설정", true).min_h(px(44.)).on_click(cx.listener(

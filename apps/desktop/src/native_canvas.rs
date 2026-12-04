@@ -2177,11 +2177,10 @@ impl ActiveCanvas {
             self.reject_command(command_id, CommandRejectReason::WorkspaceFailed);
             return;
         }
-        let save_queued_before_publication = matches!(
+        let save_current_project = matches!(
             &envelope.command,
             EditorCommand::Project(ProjectCommand::Save)
-        ) && self.async_publication_base_revision
-            == Some(envelope.based_on);
+        ) && envelope.based_on <= self.projection.current().revision;
         // Relative size intent can safely follow earlier size publications, but
         // must never be retargeted to a different brush after tool selection.
         let relative_size_for_current_tool = matches!(
@@ -2196,7 +2195,7 @@ impl ActiveCanvas {
             EditorCommand::Animation(nyatidraw_api::AnimationCommand::Stop)
         ) && envelope.based_on <= self.projection.current().revision;
         let revision_validation =
-            if save_queued_before_publication || relative_size_for_current_tool || playback_stop {
+            if save_current_project || relative_size_for_current_tool || playback_stop {
                 Ok(())
             } else {
                 self.projection.validate_command_revision(envelope.based_on)
@@ -2269,7 +2268,10 @@ impl ActiveCanvas {
         if self.animation.playing.is_some()
             && !matches!(
                 &command,
-                EditorCommand::Animation(_) | EditorCommand::Viewport(_) | EditorCommand::Dock(_)
+                EditorCommand::Animation(_)
+                    | EditorCommand::Viewport(_)
+                    | EditorCommand::Dock(_)
+                    | EditorCommand::Project(ProjectCommand::Save)
             )
         {
             return Err(CommandRejectReason::CommandQueueBusy);
@@ -6001,6 +6003,7 @@ impl MaterializationWorker {
                 .map_err(|error| format!("animation-load:{error}"))?,
             &initial_tree,
             initial_active_layer,
+            tool_preferences.active_frame(),
         );
         let initial_edit_tree = initial_animation.edit_tree(&initial_tree);
         let initial_active_layer = valid_active_layer(&initial_edit_tree, initial_active_layer);
@@ -6463,6 +6466,11 @@ fn materialization_loop(
                 if result.is_ok() {
                     selection = None;
                     last_export = None;
+                    tool_preferences.persist_active_frame(
+                        db,
+                        animation_state.editing_frame,
+                        live_ink,
+                    );
                     let edit_tree = animation_state.edit_tree(&preview_tree);
                     publish_navigator_frame(live_ink, session.tiles(), &edit_tree, preview_canvas);
                     thumbnail_generation = thumbnail_generation.saturating_add(1);
@@ -6911,6 +6919,12 @@ fn materialization_loop(
                             timeline,
                             &tree,
                             tool_preferences.active_layer().unwrap_or(LIVE_LAYER),
+                            animation_state.editing_frame,
+                        );
+                        tool_preferences.persist_active_frame(
+                            db,
+                            animation_state.editing_frame,
+                            live_ink,
                         );
                         preview_tree = tree.clone();
                         preview_canvas = canvas;

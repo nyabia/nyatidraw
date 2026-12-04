@@ -8,6 +8,7 @@ pub(super) struct Probe {
     step: u8,
     playback_started: Option<Instant>,
     saw_other_frame: bool,
+    playback_save: Option<u64>,
 }
 
 impl Probe {
@@ -48,6 +49,7 @@ impl Probe {
             step: 0,
             playback_started: None,
             saw_other_frame: false,
+            playback_save: None,
         }))
     }
 
@@ -122,18 +124,32 @@ impl Probe {
                 let started = *self.playback_started.get_or_insert_with(Instant::now);
                 self.saw_other_frame |=
                     canvas.animation.display_frame != canvas.animation.state.editing_frame;
-                if started.elapsed().as_millis() < 200 {
-                    return Ok(false);
-                }
                 if !self.saw_other_frame {
+                    if started.elapsed().as_millis() < 1_000 {
+                        return Ok(false);
+                    }
                     return Err("playback never displayed the other frame".into());
                 }
+                EditorCommand::Project(ProjectCommand::Save)
+            }
+            13 => {
+                match canvas.stroke.live_ink.export_status_snapshot() {
+                    ExportStatus::Current { generation } => self.playback_save = Some(generation),
+                    ExportStatus::Failed { .. } => {
+                        return Err("PNG save during playback failed".into());
+                    }
+                    _ => return Ok(false),
+                }
+                if canvas.animation.playing.is_none() {
+                    return Err("save stopped playback".into());
+                }
+                self.check_saved_still()?;
                 EditorCommand::Animation(Animation::Stop)
             }
-            13 => EditorCommand::Animation(Animation::Play),
-            14 => EditorCommand::Animation(Animation::Stop),
-            15 => EditorCommand::Animation(Animation::SetOnionSkin(true)),
-            16 => {
+            14 => EditorCommand::Animation(Animation::Play),
+            15 => EditorCommand::Animation(Animation::Stop),
+            16 => EditorCommand::Animation(Animation::SetOnionSkin(true)),
+            17 => {
                 let editable = canvas.animation.state.edit_tree(&canvas.authoritative_tree);
                 if super::raster_layer_ids(canvas.scene.tree()).len()
                     <= super::raster_layer_ids(&editable).len()
@@ -142,13 +158,15 @@ impl Probe {
                 }
                 EditorCommand::Animation(Animation::SetOnionSkin(false))
             }
-            17 => EditorCommand::Project(ProjectCommand::Save),
+            18 => EditorCommand::Project(ProjectCommand::Save),
             _ => {
                 match canvas.stroke.live_ink.export_status_snapshot() {
-                    ExportStatus::Current { .. } => {}
+                    ExportStatus::Current { generation }
+                        if Some(generation) != self.playback_save => {}
                     ExportStatus::Failed { .. } => return Err("PNG save failed".into()),
                     _ => return Ok(false),
                 }
+                self.check_saved_still()?;
                 let proof = Self::proof(canvas)?;
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
@@ -159,7 +177,7 @@ impl Probe {
                     .and_then(|()| file.sync_all())
                     .map_err(|error| error.to_string())?;
                 println!(
-                    "native-animation-probe event=write-complete frames=2 duration-undo-redo=true playback-stop-restart=true onion=true saved=true awaiting-fresh-process=true physical-input-proof=false"
+                    "native-animation-probe event=write-complete frames=2 duration-undo-redo=true playback-stop-restart=true onion=true saved-playing-and-stopped=true awaiting-fresh-process=true physical-input-proof=false"
                 );
                 return Ok(true);
             }
@@ -172,6 +190,27 @@ impl Probe {
         println!("native-animation-probe event=queued step={}", self.step);
         self.step += 1;
         Ok(false)
+    }
+
+    fn check_saved_still(&self) -> Result<(), String> {
+        let imported =
+            nyatidraw_png_io::decode_png(&self.path.with_extension("png"), super::LIVE_LAYER)
+                .map_err(|error| error.to_string())?;
+        let still = nyatidraw_paint_cpu::flatten_layer_tree_rgba8(
+            &imported.tiles,
+            &super::default_layer_tree(),
+            imported.canvas,
+        )
+        .map_err(|error| format!("saved still: {error:?}"))?;
+        if [still.width, still.height] != [32, 32]
+            || still
+                .pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel != [255, 0, 0, 255])
+        {
+            return Err("saved PNG was not the selected red edit frame".into());
+        }
+        Ok(())
     }
 
     fn proof(canvas: &ActiveCanvas) -> Result<String, String> {

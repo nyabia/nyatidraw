@@ -2,10 +2,9 @@ const CHANNEL = "nyatidraw";
 const VERSION = 1;
 const STARTUP_TIMEOUT_MS = 60000;
 const ACCEPTANCE_TIMEOUT_MS = 12000;
-const MAX_PNG_BYTES = 96 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 96 * 1024 * 1024;
 const UI_KEYS = ["toolbar", "tools", "brush", "colors", "layers", "history", "navigator"];
 const TOOLS = new Set(["pen", "pencil2h", "pencil2b", "brush", "eraser"]);
-const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 
 function editorUrl(value, mode, session) {
   const url = new URL(value ?? "../", import.meta.url);
@@ -50,34 +49,67 @@ function validateConfig(input = {}) {
   for (const key of Object.keys(ui)) {
     if (!UI_KEYS.includes(key) || typeof ui[key] !== "boolean") throw new TypeError(`Unsupported UI setting: ${key}`);
   }
+  if (input.exportFormat !== undefined && !["png", "webp"].includes(input.exportFormat)) throw new RangeError("exportFormat must be png or webp.");
+  if (input.animation !== undefined && (typeof input.animation !== "boolean" || (input.animation && input.exportFormat !== "webp"))) throw new RangeError("animation requires a WebP result.");
   return {
     canvas: { width, height, ...(background === undefined ? {} : { background }) },
     tool, size, color, opacity,
+    ...(input.exportFormat === "webp" ? { exportFormat: "webp" } : {}),
+    ...(input.animation === true ? { animation: true } : {}),
     ui: Object.fromEntries(UI_KEYS.map(key => [key, ui[key] ?? true])),
   };
 }
 
-function checkedPng(message) {
+function validWebP(view, width, height, animation) {
+  const size = view.byteLength;
+  const le = p => view.getUint32(p, true);
+  const u24 = p => le(p) & 0xffffff;
+  const tag = p => view.getUint32(p);
+  function lossless(p, end) {
+    if (end - p < 14 || tag(p) !== 0x5650384c) return false;
+    const n = le(p + 4), bits = le(p + 9);
+    return n >= 5 && p + 8 + n + n % 2 === end && view.getUint8(p + 8) === 0x2f &&
+      bits >>> 29 === 0 && (bits & 0x3fff) + 1 === width && ((bits >>> 14) & 0x3fff) + 1 === height;
+  }
+  if (tag(0) !== 0x52494646 || le(4) !== size - 8 || tag(8) !== 0x57454250) return false;
+  if (tag(12) === 0x5650384c) return lossless(12, size);
+  if (!animation || size < 44 || tag(12) !== 0x56503858 || le(16) !== 10 ||
+      le(20) !== 0x12 || u24(24) + 1 !== width || u24(27) + 1 !== height ||
+      tag(30) !== 0x414e494d || le(34) !== 6) return false;
+  let frames = 0;
+  for (let p = 44; p < size;) {
+    if (size - p < 38 || tag(p) !== 0x414e4d46) return false;
+    const end = p + 8 + le(p + 4);
+    if (end > size || u24(p + 8) !== 0 || u24(p + 11) !== 0 ||
+        u24(p + 14) + 1 !== width || u24(p + 17) + 1 !== height ||
+        !u24(p + 20) || view.getUint8(p + 23) !== 2 || !lossless(p + 24, end)) return false;
+    if (++frames > 256 || frames * width * height > 64000000) return false;
+    p = end;
+  }
+  return frames >= 2;
+}
+
+function checkedImage(message, format, animation) {
   const { bytes, width, height, mime, requestId } = message;
   if (typeof requestId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(requestId)
-      || mime !== "image/png" || !(bytes instanceof ArrayBuffer)
-      || bytes.byteLength < 33 || bytes.byteLength > MAX_PNG_BYTES
+      || mime !== `image/${format}` || !(bytes instanceof ArrayBuffer)
+      || bytes.byteLength < (format === "png" ? 33 : 25) || bytes.byteLength > MAX_IMAGE_BYTES
       || !Number.isInteger(width) || !Number.isInteger(height)
       || width < 1 || height < 1 || width > 4096 || height > 4096
       || width * height > 16777216) {
-    throw new Error("Invalid PNG result metadata.");
-  }
-  const data = new Uint8Array(bytes);
-  if (!PNG_SIGNATURE.every((value, index) => data[index] === value)
-      || data[8] !== 0 || data[9] !== 0 || data[10] !== 0 || data[11] !== 13
-      || data[12] !== 73 || data[13] !== 72 || data[14] !== 68 || data[15] !== 82) {
-    throw new Error("Result is not a PNG with an IHDR header.");
+    throw new Error(`Invalid ${format.toUpperCase()} result metadata.`);
   }
   const view = new DataView(bytes);
-  if (view.getUint32(16) !== width || view.getUint32(20) !== height) {
-    throw new Error("PNG dimensions do not match the result metadata.");
+  if (format === "webp") {
+    if (!validWebP(view, width, height, animation)) {
+      throw new Error("Invalid lossless WebP header or dimensions.");
+    }
+  } else if (view.getUint32(0) !== 0x89504e47 || view.getUint32(4) !== 0x0d0a1a0a
+      || view.getUint32(8) !== 13 || view.getUint32(12) !== 0x49484452
+      || view.getUint32(16) !== width || view.getUint32(20) !== height) {
+    throw new Error("Invalid PNG header or dimensions.");
   }
-  return { requestId, mime, width, height, bytes, blob: new Blob([bytes], { type: mime }) };
+  return { requestId, mime, filename: `drawing.${format}`, width, height, bytes, blob: new Blob([bytes], { type: mime }) };
 }
 
 function acceptBeforeDeadline(callback) {
@@ -94,7 +126,7 @@ function acceptBeforeDeadline(callback) {
 }
 
 function createSession({ mode, url, config, recoveryKey, onComplete, onCancel, onError, onClose, attach }) {
-  if (typeof onComplete !== "function") throw new TypeError("onComplete(result) is required to accept the PNG.");
+  if (typeof onComplete !== "function") throw new TypeError("onComplete(result) is required to accept the image.");
   if (onCancel != null && typeof onCancel !== "function") throw new TypeError("onCancel must be a function.");
   if (onError != null && typeof onError !== "function") throw new TypeError("onError must be a function.");
   if (onClose != null && typeof onClose !== "function") throw new TypeError("onClose must be a function.");
@@ -153,7 +185,7 @@ function createSession({ mode, url, config, recoveryKey, onComplete, onCancel, o
   async function acceptResult(message) {
     if (busy || state !== "active") return;
     let result;
-    try { result = checkedPng(message); }
+    try { result = checkedImage(message, initial.exportFormat ?? "png", initial.animation); }
     catch (error) {
       post({ type: "error", requestId: message.requestId, message: error.message });
       report(error);
@@ -175,7 +207,7 @@ function createSession({ mode, url, config, recoveryKey, onComplete, onCancel, o
       if (state !== "active") return;
       const reason = error instanceof Error ? error.message : String(error);
       post({ type: "error", requestId: result.requestId, message: reason.slice(0, 500) });
-      report(new Error(`Host did not accept the PNG: ${reason}`));
+      report(new Error(`Host did not accept the image: ${reason}`));
     } finally { busy = false; }
   }
 
@@ -186,6 +218,14 @@ function createSession({ mode, url, config, recoveryKey, onComplete, onCancel, o
         || message.version !== VERSION || message.session !== session
         || typeof message.type !== "string") return;
     if (message.type === "ready" && state === "starting") {
+      if (initial.exportFormat === "webp" && message.supportsWebP !== true) {
+        report(new Error("This editor does not support WebP results. Open a new session with PNG or update the editor."));
+        return;
+      }
+      if (initial.animation && message.supportsAnimatedWebP !== true) {
+        report(new Error("This editor does not support animated WebP. Open a new still-image session or update the editor."));
+        return;
+      }
       recoveryEnabled = recoveryKey !== undefined && message.supportsRecovery === true;
       const initialCanvas = message.supportsCanvasBackground === true && background !== undefined ? initial.canvas : canvas;
       post({ type: "init", config: { ...initial, canvas: initialCanvas }, ...(recoveryEnabled ? { recoveryKey } : {}) });

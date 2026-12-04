@@ -102,6 +102,7 @@ impl WebProject {
         let memory = MemoryProjectDb::open(bytes, MAX_NTDR_BYTES).map_err(message)?;
         let db = memory.db();
         let restored_active = db.load_active_layer();
+        let restored_frame = db.load_active_frame();
         let reopened = db.load_reopened().map_err(message)?;
         let (canvas, layers, tiles, timeline) = if let Some(reopened) = reopened {
             let parts = reopened.into_parts();
@@ -135,8 +136,15 @@ impl WebProject {
                         .copied()
                 })
                 .ok_or("The browser requires at least one raster layer")?;
-            WebDocument::from_animation_snapshot(canvas, tiles, layers, active, timeline, None)
-                .map_err(message)?
+            WebDocument::from_animation_snapshot(
+                canvas,
+                tiles,
+                layers,
+                active,
+                timeline,
+                restored_frame.as_ref().ok().copied().flatten(),
+            )
+            .map_err(message)?
         } else if tiles.is_empty() {
             WebDocument::new(canvas).map_err(message)?
         } else {
@@ -156,6 +164,10 @@ impl WebProject {
         } else if restored_active.is_err() {
             Some(
                 "마지막 레이어 정보를 읽지 못해 첫 레이어를 선택했습니다. 기존 정보와 그림은 보존했습니다.",
+            )
+        } else if restored_frame.is_err() {
+            Some(
+                "마지막 프레임 정보를 읽지 못해 저장된 레이어에 해당하는 프레임을 열었습니다. 기존 정보와 그림은 보존했습니다.",
             )
         } else {
             None
@@ -320,6 +332,10 @@ impl WebProject {
         }
         if db.load_active_layer().is_ok() {
             db.persist_active_layer(self.document.active_layer())
+                .map_err(message)?;
+        }
+        if db.load_active_frame().is_ok() {
+            db.persist_active_frame(self.document.active_frame())
                 .map_err(message)?;
         }
         let bytes = memory.into_bytes().map_err(message)?;

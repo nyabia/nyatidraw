@@ -6,7 +6,10 @@ use nyatidraw_api::{AnimationCommand, FrameId, HistoryNodeId, SnapshotId};
 use nyatidraw_document::AnimationTimeline;
 use nyatidraw_editor::{
     HeadlessStrokeSession,
-    animation::{active_edit_tree, animation_projection, playback_frame, prepare_animation_edit},
+    animation::{
+        active_edit_tree, animation_projection, playback_frame, prepare_animation_edit,
+        restore_edit_frame,
+    },
 };
 use nyatidraw_tiles::TileSnapshot;
 use std::time::Instant;
@@ -22,18 +25,11 @@ impl State {
         timeline: Option<AnimationTimeline>,
         tree: &LayerTree,
         layer: LayerId,
+        frame: Option<FrameId>,
     ) -> Self {
-        let editing_frame = timeline.as_ref().and_then(|timeline| {
-            timeline
-                .frames()
-                .iter()
-                .find(|frame| {
-                    active_edit_tree(tree, Some(timeline), Some(frame.id))
-                        .is_ok_and(|tree| tree.raster(layer).is_some())
-                })
-                .or_else(|| timeline.frames().first())
-                .map(|frame| frame.id)
-        });
+        let editing_frame = timeline
+            .as_ref()
+            .map(|timeline| restore_edit_frame(timeline, tree, Some(layer), frame));
         Self {
             timeline,
             editing_frame,

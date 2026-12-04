@@ -95,8 +95,28 @@ pub(crate) fn copy_closed_project(source: &Path, target: &Path) -> Result<(), St
                 crate::native_canvas::default_layer_tree()
             }
         });
-    let surface = nyatidraw_paint_cpu::flatten_layer_tree_rgba8(&tiles, &tree, canvas)
-        .map_err(|error| format!("PNG 합성: {error:?}"))?;
+    let timeline = database
+        .load_animation_timeline()
+        .map_err(|error| error.to_string())?;
+    let frame_tree = timeline
+        .as_ref()
+        .map(|timeline| {
+            let layer = database.load_active_layer().ok().flatten();
+            let frame = nyatidraw_editor::animation::restore_edit_frame(
+                timeline,
+                &tree,
+                layer,
+                database.load_active_frame().ok().flatten(),
+            );
+            nyatidraw_editor::animation::active_edit_tree(&tree, Some(timeline), Some(frame))
+        })
+        .transpose()?;
+    let surface = nyatidraw_paint_cpu::flatten_layer_tree_rgba8(
+        &tiles,
+        frame_tree.as_ref().unwrap_or(&tree),
+        canvas,
+    )
+    .map_err(|error| format!("PNG 합성: {error:?}"))?;
     drop(database);
     nyatidraw_png_io::encode_png(&png, &surface).map_err(|error| format!("PNG 생성: {error}"))?;
     OpenOptions::new()

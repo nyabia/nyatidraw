@@ -43,6 +43,24 @@ impl std::fmt::Display for AnimationExportError {
 
 impl std::error::Error for AnimationExportError {}
 
+/// Composites one untrimmed edit frame from the committed project planes.
+/// The result is premultiplied linear RGBA8, with transparent undrawn pixels.
+/// # Errors
+/// Rejects an unknown frame, invalid timeline, or invalid composite data.
+pub fn render_frame_rgba8(
+    tiles: &TileSnapshot,
+    tree: &LayerTree,
+    timeline: &AnimationTimeline,
+    frame: FrameId,
+    canvas: CanvasSpec,
+) -> Result<FlattenedRgba8, AnimationExportError> {
+    let frame_tree = timeline
+        .resolve_frame_tree(tree, frame)
+        .map_err(AnimationExportError::Timeline)?;
+    nyatidraw_paint_cpu::flatten_layer_tree_rgba8(tiles, &frame_tree, canvas)
+        .map_err(AnimationExportError::Composite)
+}
+
 /// Builds a row-major sheet of complete, untrimmed pages in timeline order.
 /// Only one frame composite is staged alongside the bounded output image.
 /// # Errors
@@ -104,11 +122,7 @@ pub fn export_sprite_sheet(
         let index = u32::try_from(index).map_err(|_| AnimationExportError::SizeLimit)?;
         let x = index % columns * canvas.width_px;
         let y = index / columns * canvas.height_px;
-        let frame_tree = timeline
-            .resolve_frame_tree(tree, frame.id)
-            .map_err(AnimationExportError::Timeline)?;
-        let rendered = nyatidraw_paint_cpu::flatten_layer_tree_rgba8(tiles, &frame_tree, canvas)
-            .map_err(AnimationExportError::Composite)?;
+        let rendered = render_frame_rgba8(tiles, tree, timeline, frame.id, canvas)?;
         for (row, pixels) in rendered.pixels.chunks_exact(row_bytes).enumerate() {
             let destination = ((y as usize + row) * width as usize + x as usize) * 4;
             surface.pixels[destination..destination + row_bytes].copy_from_slice(pixels);
@@ -249,17 +263,20 @@ mod tests {
             &tree,
             &timeline,
             CanvasSpec {
-                width_px: 1,
+                width_px: 2,
                 height_px: 1,
                 pixels_per_inch: 96,
             },
             Some(2),
         )
         .unwrap();
-        assert_eq!([sheet.surface.width, sheet.surface.height], [2, 2]);
+        assert_eq!([sheet.surface.width, sheet.surface.height], [4, 2]);
         assert_eq!(
             sheet.surface.pixels,
-            [0, 0, 255, 255, 128, 0, 0, 128, 0, 0, 255, 255, 0, 0, 0, 0]
+            [
+                0, 0, 255, 255, 0, 0, 0, 0, 128, 0, 0, 128, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0,
+            ]
         );
         assert_eq!(
             sheet
@@ -268,9 +285,9 @@ mod tests {
                 .map(|frame| (frame.frame_id.0, frame.duration_ms, frame.rect))
                 .collect::<Vec<_>>(),
             vec![
-                (3, 120, [0, 0, 1, 1]),
-                (1, 80, [1, 0, 1, 1]),
-                (2, 200, [0, 1, 1, 1])
+                (3, 120, [0, 0, 2, 1]),
+                (1, 80, [2, 0, 2, 1]),
+                (2, 200, [0, 1, 2, 1])
             ]
         );
         assert_eq!(tiles, source);

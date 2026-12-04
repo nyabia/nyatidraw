@@ -2,6 +2,19 @@ const slot = document.getElementById("drawing-canvas-slot");
 const status = document.getElementById("startup-status");
 const dialog = document.getElementById("project-dialog");
 const bar = document.getElementById("integration");
+const canvasDialog = document.getElementById("canvas-dimensions-dialog");
+const dimensions = [...canvasDialog.querySelectorAll("input")];
+const sizeTitle = canvasDialog.querySelector("h2");
+const sizeHelp = canvasDialog.querySelector("#canvas-dimensions-help");
+const sizeSource = canvasDialog.querySelector("[data-size-source]");
+const sizeError = canvasDialog.querySelector("[data-error]");
+const sizeMore = canvasDialog.querySelector('[data-size-action="more"]');
+const sizeUndo = canvasDialog.querySelector('[data-size-action="undo"]');
+const sizeScale = [...canvasDialog.querySelectorAll('[data-size-action="scale"]')];
+const sizeCrop = canvasDialog.querySelector('[data-size-action="crop"]');
+const sizeApply = canvasDialog.querySelector("[data-size-apply]");
+const sizeFieldsets = [...canvasDialog.querySelectorAll("fieldset")];
+const sizePresets = canvasDialog.querySelector("[data-presets]");
 const noticeBox = document.getElementById("notice");
 const hostAction = document.getElementById("host-action");
 const copy = hostAction.querySelector('[data-action="host-copy"]');
@@ -19,6 +32,24 @@ export function position_canvas(x, y, width, height) {
   }
 }
 
+export function publish_protected_touch_bounds(width, height, edges) {
+  const detail = [];
+  if (edges.length) {
+    // The GPUI platform attaches its chrome canvas directly to the body.
+    // Use its client-space rectangle, not the separate drawing surface.
+    const rect = document.querySelector("body > canvas").getBoundingClientRect();
+    const sx = rect.width / width;
+    const sy = rect.height / height;
+    for (let i = 0; i < edges.length; i += 4) {
+      detail.push([
+        rect.left + edges[i] * sx, rect.top + edges[i + 1] * sy,
+        rect.left + edges[i + 2] * sx, rect.top + edges[i + 3] * sy,
+      ]);
+    }
+  }
+  window.dispatchEvent(new CustomEvent("nyati-palm-regions", { detail }));
+}
+
 export function show_canvas(visible) {
   if (slot.hasAttribute("data-hidden") === !visible) return;
   if (!visible) slot.querySelector("canvas")?.dispatchEvent(new Event("nyati-hide-canvas"));
@@ -27,6 +58,9 @@ export function show_canvas(visible) {
 }
 
 export function canvas_dock_drag(active) {
+  if (active && !slot.hasAttribute("data-dock-drag")) {
+    slot.querySelector("canvas")?.dispatchEvent(new Event("nyati-hide-canvas"));
+  }
   slot.toggleAttribute("data-dock-drag", active);
 }
 
@@ -107,9 +141,59 @@ export function display_status(text, notice, modal, ready, busy, integrationBar)
     if (dialog.open) dialog.close();
     return;
   }
-  const titles = { new: "새 그림", replace: "현재 그림을 바꿀까요?", cancel: "편집을 취소할까요?", help: "NyatiDraw" };
+  const titles = { replace: "현재 그림을 바꿀까요?", cancel: "편집을 취소할까요?", help: "NyatiDraw" };
   dialog.querySelector("h2").textContent = titles[modal];
   for (const group of dialog.querySelectorAll("[data-group]")) group.hidden = group.dataset.group !== modal;
   if (!dialog.open) dialog.showModal();
   dialog.querySelector('[data-action="close"]').focus();
+}
+
+export function add_canvas_preset(index, name, label, more) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.dataset.sizeAction = "preset";
+  button.dataset.sizeValue = index;
+  button.dataset.presetName = name;
+  button.toggleAttribute("data-extra", more);
+  button.textContent = label;
+  sizePresets.append(button);
+}
+
+export function close_canvas_dialog() {
+  if (canvasDialog.open) canvasDialog.close();
+}
+
+export function update_canvas_dialog(
+  creating, width, height, source, selectedPreset, help, error, invalid, more,
+  busy, canApply, canCrop, canUndo, canDouble, canTriple, canQuintuple,
+) {
+  const text = (element, value) => {
+    if (element.textContent !== value) element.textContent = value;
+  };
+  dimensions.forEach((input, axis) => {
+    const value = axis === 0 ? width : height;
+    // Replacing an unchanged DOM value would disturb browser selection and composition.
+    if (input.value !== value) input.value = value;
+    input.setAttribute("aria-invalid", String(invalid));
+  });
+  text(sizeTitle, creating ? "새 그림" : "캔버스 크기");
+  text(sizeApply, creating ? "새 그림 만들기" : "적용");
+  text(sizeMore, more ? "접기" : "더 보기");
+  text(sizeHelp, help);
+  text(sizeSource, source);
+  text(sizeError, error);
+  sizeError.hidden = !error;
+  sizeMore.setAttribute("aria-expanded", String(more));
+  sizeUndo.disabled = !canUndo;
+  const scale = [canDouble, canTriple, canQuintuple];
+  sizeScale.forEach((button, index) => { button.disabled = !scale[index]; });
+  sizeCrop.hidden = creating;
+  sizeCrop.disabled = !canCrop;
+  sizeApply.disabled = !canApply;
+  for (const fieldset of sizeFieldsets) fieldset.disabled = busy;
+  for (const button of sizePresets.children) {
+    button.hidden = button.hasAttribute("data-extra") && !more;
+    button.setAttribute("aria-pressed", String(button.dataset.presetName === selectedPreset));
+  }
+  if (!canvasDialog.open) canvasDialog.showModal();
 }

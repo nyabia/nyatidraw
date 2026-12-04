@@ -7,6 +7,7 @@
 use std::{
     ffi::c_void,
     num::NonZeroIsize,
+    rc::Rc,
     sync::{Arc, Mutex},
 };
 
@@ -27,8 +28,8 @@ use windows::{
         },
         UI::Input::Pointer::{
             GetPointerInfo, GetPointerPenInfo, GetPointerType, POINTER_FLAG_CANCELED,
-            POINTER_FLAG_INCONTACT, POINTER_FLAG_SECONDBUTTON, POINTER_FLAG_THIRDBUTTON,
-            POINTER_INFO, POINTER_PEN_INFO,
+            POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_SECONDBUTTON,
+            POINTER_FLAG_THIRDBUTTON, POINTER_INFO, POINTER_PEN_INFO,
         },
         UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         UI::WindowsAndMessaging::{
@@ -41,9 +42,9 @@ use windows::{
             ShowWindow, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
             WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
             WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
-            WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP,
-            WM_POINTERUPDATE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-            WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
+            WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
+            WM_POINTERUP, WM_POINTERUPDATE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD,
+            WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
         },
     },
     core::w,
@@ -58,6 +59,7 @@ use crate::{
 };
 
 mod composition_surface;
+mod palm_rejection;
 mod picker_overlay;
 mod present_trace;
 
@@ -146,6 +148,7 @@ impl DesktopCanvasHandle {
             child: hwnd,
             live_ink: live_ink.clone(),
             host: host.clone(),
+            palm: state.palm.clone(),
         }));
         // SAFETY: the parent and child share this UI thread. The subclass owns
         // the allocation until parent WM_NCDESTROY, independently of child state.
@@ -267,9 +270,20 @@ impl DesktopCanvasHandle {
         }
     }
 
+    #[cfg(feature = "gpui")]
+    pub(crate) fn set_protected_touch_bounds(&self, bounds: Vec<[i32; 4]>) {
+        // SAFETY: GPUI updates its owned child HWND on the UI thread.
+        if let Some(state) = unsafe { canvas_state(self.hwnd) } {
+            state.palm.set_protected_panel_bounds(bounds);
+        }
+    }
+
     pub(crate) fn hide(&self) {
         self.live_ink.set_canvas_client_css_origin(None);
         self.live_ink.invalidate_canvas_viewport();
+        if let Some(state) = unsafe { canvas_state(self.hwnd) } {
+            state.clear_pen_hover();
+        }
         // SAFETY: hiding a live or already-destroyed child is harmless.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         if composition_host_enabled()
@@ -297,6 +311,9 @@ impl DesktopCanvasHandle {
         // SAFETY: the GPUI host calls on the owning window thread, outside canvas dispatch.
         if let Some(state) = unsafe { canvas_state(self.hwnd) } {
             state.dock_drag = active;
+            if active {
+                state.clear_pen_hover();
+            }
         }
     }
 
@@ -319,11 +336,26 @@ impl DesktopCanvasHandle {
         self.activation.open_from_dialog(path)
     }
 
-    pub(crate) fn new_drawing(&self) -> Result<(), String> {
+    pub(crate) fn new_drawing(&self, canvas: nyatidraw_api::CanvasSpec) -> Result<(), String> {
         if self.live_ink.is_closing() || self.live_ink.is_saving_as() {
             return Err("현재 저장 작업이 끝난 뒤 새 그림을 시작해주세요.".into());
         }
+        let pixels = u64::from(canvas.width_px) * u64::from(canvas.height_px);
+        let edge_limit = wgpu::Limits::default().max_texture_dimension_2d;
+        if canvas.validate().is_err()
+            || canvas.width_px > edge_limit
+            || canvas.height_px > edge_limit
+            || pixels > nyatidraw_tiles::MAX_FLATTENED_PIXELS
+        {
+            return Err("새 그림 크기가 출력 한도를 넘거나 잘못되었습니다.".into());
+        }
         let path = crate::sketchbook::reserve_new_drawing()?;
+        if canvas != nyatidraw_api::CanvasSpec::DEFAULT {
+            let db = nyatidraw_project_redb::ProjectDb::open(&path)
+                .map_err(|error| format!("새 그림을 준비하지 못했습니다: {error}"))?;
+            db.persist_canvas_spec(canvas)
+                .map_err(|error| format!("새 그림 크기를 저장하지 못했습니다: {error}"))?;
+        }
         self.open_path(path)
     }
 
@@ -383,6 +415,7 @@ struct CloseWindowState {
     child: HWND,
     live_ink: LiveInkBridge,
     host: RenderHost,
+    palm: Rc<palm_rejection::PalmRejection>,
 }
 
 unsafe extern "system" fn close_wnd_proc(
@@ -401,6 +434,14 @@ unsafe extern "system" fn close_wnd_proc(
     }
     // SAFETY: only this parent subclass owns data, until WM_NCDESTROY above.
     let state = unsafe { &*(data as *const CloseWindowState) };
+    if crate::GPUI_SHELL
+        && let Some(result) =
+            state
+                .palm
+                .filter(palm_rejection::TouchTarget::Editor(hwnd), message, wparam)
+    {
+        return result;
+    }
     if message == windows::Win32::UI::WindowsAndMessaging::WM_DESTROY {
         // An external DestroyWindow bypasses WM_CLOSE. Retire the surface
         // before Windows destroys child HWNDs, servicing synchronous DXGI
@@ -410,6 +451,7 @@ unsafe extern "system" fn close_wnd_proc(
         return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
     }
     if message == WM_ACTIVATEAPP && wparam.0 == 0 {
+        state.palm.pen_near.set(false);
         // Parent deactivation is not reliably delivered as child focus loss.
         // Post instead of reentering the child while parent state is borrowed.
         let _ = unsafe {
@@ -503,8 +545,9 @@ struct CanvasWindowState {
     mouse: WindowsMouseInput,
     touch: WindowsMouseInput,
     touch_pointer: Option<u32>,
+    palm: Rc<palm_rejection::PalmRejection>,
+    pen_over_canvas: Option<u32>,
     pen_contact: Option<u32>,
-    last_pen_activity_ms: Option<u32>,
     pen: WindowsPenInput,
     host: Option<RenderHost>,
     reopening: bool,
@@ -521,8 +564,9 @@ impl CanvasWindowState {
             mouse: WindowsMouseInput::new(live_ink.clone()),
             touch: WindowsMouseInput::new_touch(live_ink.clone()),
             touch_pointer: None,
+            palm: Rc::default(),
+            pen_over_canvas: None,
             pen_contact: None,
-            last_pen_activity_ms: None,
             pen: WindowsPenInput::new(live_ink.clone()),
             live_ink,
             _instance: instance,
@@ -663,19 +707,72 @@ impl CanvasWindowState {
         self.touch.cancel(timestamp_ms) || was_dragging
     }
 
+    fn clear_pen_hover(&mut self) {
+        self.pen_over_canvas = None;
+        self.palm.pen_near.set(self.pen_contact.is_some());
+        self.live_ink.set_brush_hover(None);
+    }
+
+    fn observe_pen_surface(&mut self, hwnd: HWND, msg: &MSG, controls: Option<PenControls>) {
+        let pointer = pointer_id(msg.wParam);
+        let matches_contact = self.pen_contact == Some(pointer);
+        if msg.message == WM_POINTERCAPTURECHANGED {
+            if matches_contact {
+                self.pen_contact = None;
+                self.clear_pen_hover();
+            }
+            return;
+        }
+        let contact = msg.message == WM_POINTERDOWN && controls.is_none_or(|p| !p.cancelled)
+            || msg.message != WM_POINTERUP
+                && controls.is_some_and(|p| p.contact && p.in_range && !p.cancelled);
+        if contact {
+            self.pen_contact = Some(pointer);
+        } else if matches_contact {
+            self.pen_contact = None;
+        }
+        if msg.message == WM_POINTERLEAVE {
+            self.clear_pen_hover();
+            return;
+        }
+        let mut over_canvas = None;
+        if let Some(pen) = controls.filter(|p| p.in_range && !p.cancelled) {
+            let mut client = pen.screen_px;
+            let viewport = self.live_ink.canvas_viewport_snapshot();
+            // SAFETY: this child HWND and the writable point are owned by this dispatch.
+            if unsafe { ScreenToClient(hwnd, &raw mut client) }.as_bool()
+                && u32::try_from(client.x).is_ok_and(|x| x < viewport.width_px)
+                && u32::try_from(client.y).is_ok_and(|y| y < viewport.height_px)
+            {
+                over_canvas = Some((pen.shortcut, [client.x, client.y]));
+            }
+        }
+        if let Some((shortcut, point)) = over_canvas {
+            self.pen_over_canvas = Some(pointer);
+            self.live_ink.set_brush_hover(
+                (shortcut == PenShortcut::None && !space_is_down() && !alt_is_down())
+                    .then_some(point),
+            );
+        } else {
+            self.clear_pen_hover();
+        }
+        let pen_near = self.pen_contact.is_some() || self.pen_over_canvas.is_some();
+        self.palm.pen_near.set(pen_near);
+        if pen_near && self.cancel_touch(msg.time) {
+            self.live_ink.request_redraw();
+        }
+    }
+
     fn observe_touch(&mut self, hwnd: HWND, message: &MSG) -> bool {
         let pointer = pointer_id(message.wParam);
         if message.message == WM_POINTERDOWN {
             if self.touch_pointer.is_some() {
                 return true;
             }
-            let elapsed = self
-                .last_pen_activity_ms
-                .map(|last| u64::from(message.time.wrapping_sub(last)));
             if !self
                 .live_ink
                 .canvas_input_mode()
-                .allows_touch_begin(self.pen_contact.is_some(), elapsed)
+                .allows_touch_begin(self.pen_contact.is_some(), None)
                 || self.pen.active_pointer.is_some()
                 || self.mouse.active.is_some()
                 || self.viewport.drag.is_some()
@@ -828,6 +925,13 @@ unsafe extern "system" fn canvas_wnd_proc(
     }
     let state = unsafe { canvas_state(hwnd) };
     if let Some(state) = state {
+        if let Some(result) =
+            state
+                .palm
+                .filter(palm_rejection::TouchTarget::Canvas, message, wparam)
+        {
+            return result;
+        }
         match message {
             #[cfg(feature = "gpui")]
             windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST if state.dock_drag => {
@@ -841,7 +945,15 @@ unsafe extern "system" fn canvas_wnd_proc(
                 state.mouse.capture_lost(timestamp);
                 state.cancel_touch(timestamp);
                 state.pen.cancel_active(timestamp);
-                state.pen_contact = None;
+                // A focus move to our own chrome does not end pen proximity.
+                let next = HWND(wparam.0 as *mut c_void);
+                if message == WM_NAYATI_CANCEL_INPUT
+                    || next.0.is_null()
+                    || unsafe { GetAncestor(next, GA_ROOT) != GetAncestor(hwnd, GA_ROOT) }
+                {
+                    state.pen_contact = None;
+                    state.clear_pen_hover();
+                }
                 state.live_ink.request_redraw();
                 return LRESULT(0);
             }
@@ -852,6 +964,7 @@ unsafe extern "system" fn canvas_wnd_proc(
                 state.cancel_touch(timestamp);
                 state.pen.cancel_active(timestamp);
                 state.pen_contact = None;
+                state.clear_pen_hover();
                 state.begin_close(hwnd);
                 return LRESULT(0);
             }
@@ -902,6 +1015,7 @@ unsafe extern "system" fn canvas_wnd_proc(
             | WM_POINTERUPDATE
             | WM_POINTERUP
             | WM_POINTERCAPTURECHANGED
+            | WM_POINTERENTER
             | WM_POINTERLEAVE
             | WM_LBUTTONDOWN
             | WM_MOUSEMOVE
@@ -929,12 +1043,14 @@ unsafe extern "system" fn canvas_wnd_proc(
                 {
                     return LRESULT(0);
                 }
+                let mut controls = None;
                 if matches!(
                     message,
                     WM_POINTERDOWN
                         | WM_POINTERUPDATE
                         | WM_POINTERUP
                         | WM_POINTERCAPTURECHANGED
+                        | WM_POINTERENTER
                         | WM_POINTERLEAVE
                 ) {
                     match pointer_type(wparam, state) {
@@ -944,38 +1060,21 @@ unsafe extern "system" fn canvas_wnd_proc(
                             return LRESULT(0);
                         }
                         Some(PT_PEN) => {
-                            state.last_pen_activity_ms = Some(msg.time);
-                            if state.live_ink.canvas_input_mode()
-                                == nyatidraw_input::CanvasInputMode::Auto
-                            {
-                                state.cancel_touch(msg.time);
-                            }
-                            if message == WM_POINTERDOWN {
-                                state.pen_contact = Some(pointer_id(wparam));
-                                state.cancel_touch(msg.time);
-                            } else if message == WM_POINTERUPDATE {
-                                if pen_controls(wparam)
-                                    .is_some_and(|controls| controls.contact && !controls.cancelled)
-                                {
-                                    state.pen_contact = Some(pointer_id(wparam));
-                                    state.cancel_touch(msg.time);
-                                } else if state.pen_contact == Some(pointer_id(wparam)) {
-                                    state.pen_contact = None;
-                                }
-                            } else if matches!(
-                                message,
-                                WM_POINTERUP | WM_POINTERCAPTURECHANGED | WM_POINTERLEAVE
-                            ) && state.pen_contact == Some(pointer_id(wparam))
-                            {
-                                state.pen_contact = None;
+                            controls = pen_controls(wparam);
+                            state.observe_pen_surface(hwnd, &msg, controls);
+                            if message == WM_POINTERENTER {
+                                return LRESULT(0);
                             }
                         }
                         _ => return LRESULT(0),
                     }
                 }
-                let controls = matches!(message, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP)
-                    .then(|| pen_controls(wparam))
-                    .flatten();
+                let controls =
+                    if matches!(message, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) {
+                        controls
+                    } else {
+                        None
+                    };
                 let capture_was_active =
                     state.viewport.mouse_capture() || state.mouse.active.is_some();
                 if matches!(message, WM_POINTERDOWN | WM_POINTERUPDATE)
@@ -1474,6 +1573,8 @@ fn alt_is_down() -> bool {
 struct PenControls {
     shortcut: PenShortcut,
     contact: bool,
+    in_range: bool,
+    screen_px: POINT,
     cancelled: bool,
 }
 
@@ -1499,6 +1600,8 @@ fn pen_controls(wparam: WPARAM) -> Option<PenControls> {
             PenShortcut::None
         },
         contact: flags.contains(POINTER_FLAG_INCONTACT),
+        in_range: flags.contains(POINTER_FLAG_INRANGE),
+        screen_px: pen.pointerInfo.ptPixelLocation,
         cancelled: flags.contains(POINTER_FLAG_CANCELED),
     })
 }
@@ -1515,7 +1618,10 @@ fn pointer_type(wparam: WPARAM, state: &CanvasWindowState) -> Option<POINTER_INP
         Some(kind)
     } else if state.touch_pointer == Some(pointer) {
         Some(PT_TOUCH)
-    } else if state.pen.active_pointer == Some(pointer) || state.pen_contact == Some(pointer) {
+    } else if state.pen.active_pointer == Some(pointer)
+        || state.pen_contact == Some(pointer)
+        || state.pen_over_canvas == Some(pointer)
+    {
         Some(PT_PEN)
     } else {
         None
@@ -1975,6 +2081,23 @@ impl CanvasSurfaceRenderer {
         } else {
             None
         };
+        let brush_cursor = if picker.is_none() {
+            display.viewport.and_then(|view| {
+                let ([x, y], diameter) = self.live_ink.brush_hover()?;
+                let radius = (diameter * view.zoom * self.scale * 0.5).max(self.scale);
+                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let cursor = [
+                    x as f32 + 0.5,
+                    y as f32 + 0.5,
+                    radius as f32,
+                    self.scale as f32,
+                ];
+                Some(cursor)
+            })
+        } else {
+            None
+        };
+        self.presenter.set_brush_cursor(&self.queue, brush_cursor);
         self.presenter
             .present(&self.device, &self.queue, &display.texture, &target, picker);
         self.trace_present(&frame, &display);
@@ -2065,6 +2188,7 @@ impl CanvasSurfaceRenderer {
         let target = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        self.presenter.set_brush_cursor(&self.queue, None);
         self.presenter
             .present(&self.device, &self.queue, texture, &target, None);
         self.mask_present_trace.sample_retained(
@@ -2084,6 +2208,8 @@ struct TexturePresenter {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
+    brush_cursor: wgpu::Buffer,
+    last_brush_cursor: std::cell::Cell<[u32; 4]>,
 }
 
 impl TexturePresenter {
@@ -2105,6 +2231,16 @@ impl TexturePresenter {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
                     count: None,
                 },
             ],
@@ -2153,6 +2289,24 @@ impl TexturePresenter {
             layout,
             sampler,
             pipeline,
+            brush_cursor: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nyatidraw-brush-cursor"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            last_brush_cursor: std::cell::Cell::default(),
+        }
+    }
+
+    fn set_brush_cursor(&self, queue: &wgpu::Queue, cursor: Option<[f32; 4]>) {
+        let data = cursor.unwrap_or_default().map(f32::to_bits);
+        if self.last_brush_cursor.replace(data) != data {
+            queue.write_buffer(
+                &self.brush_cursor,
+                0,
+                data.map(u32::to_le_bytes).as_flattened(),
+            );
         }
     }
 
@@ -2212,6 +2366,10 @@ impl TexturePresenter {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.brush_cursor.as_entire_binding(),
                 },
             ],
         })

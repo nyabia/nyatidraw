@@ -224,8 +224,13 @@ bounded timeline과 선택 frame을 담고, animation backing/base에 NYWORK03�
 `apps/web/src/runtime/animation.rs`는 monotonic clock과 rAF로 재생하며 프레임 경계에서만
 GPU scene을 바꾼다. Play 전 모든 cel의 scene budget을 preflight하고 Stop은 편집 프레임으로
 돌아온다. Onion은 최대 128 MiB의 proxy/scratch 예산과 GPU scene 예산을 모두 통과해야 한다.
-드래그·획·보정 preview 동안 frame 전환을 거절한다. Onion 캐시는 획/preview 중 제거하고
-commit/구조 변경 때 다시 만든다. 매 rAF에 이웃 프레임을 CPU 합성하지 않는다.
+드래그·획·보정 preview 동안 frame 전환을 거절한다. 웹에서는 획을 그리는 동안에도
+이웃 합성을 유지하고 현재 획의 변경 타일만 갱신한다. 변형·보정 preview에서는 어니언을
+잠시 제거하고 완료 후 다시 만든다. 매 rAF에 이웃 프레임을 CPU 합성하지 않는다.
+셀마다 이름과 페이지 픽셀이 같은 불투명 최하단 레이어는 표시 합성에서 공통 배경으로
+취급한다. 기본 흰 종이도 이웃의 색조에 포함하지 않으며, 현재 그림 아래에 이전 프레임은
+붉게, 다음 프레임은 푸르게 표시한다. 공통 배경을 확인하지 못한 불투명 그림은 그대로
+두고 그 위에 반투명 참조를 표시한다. 저장·내보내기 픽셀은 바꾸지 않는다.
 
 회귀 검증 위치: `web-core/src/animation_tests.rs` (cel 편집/표시/출력 격리, 자원 거절의
 원자성, metadata Undo/redo), `project-web/src/animation_tests.rs` (동일 tile root의 시간 변경,

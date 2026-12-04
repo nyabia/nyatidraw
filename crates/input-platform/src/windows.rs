@@ -788,7 +788,7 @@ mod tests {
     #[test]
     fn himetric_mapping_preserves_fractional_client_coordinates() {
         let point = himetric_to_client_point(
-            POINT { x: 250, y: 375 },
+            POINT { x: 251, y: 375 },
             RECT {
                 left: 500,
                 top: 100,
@@ -798,13 +798,19 @@ mod tests {
             RECT {
                 left: -1_600,
                 top: 200,
-                right: 0,
+                right: 25,
                 bottom: 1_200,
             },
             POINT { x: -1_500, y: 180 },
         )
         .expect("non-degenerate device rect");
-        assert_eq!(point, Point { x: 300.0, y: 395.0 });
+        assert_eq!(
+            point,
+            Point {
+                x: 307.875,
+                y: 395.0
+            }
+        );
     }
 
     #[test]

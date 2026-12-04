@@ -30,21 +30,12 @@ impl WebDocument {
             self.raster_target = Some(self.raster_target());
             return;
         };
-        let frame = self
-            .active_frame
-            .filter(|frame| timeline.cel_for_frame(*frame).is_some())
-            .or_else(|| {
-                timeline
-                    .frames()
-                    .iter()
-                    .find(|frame| {
-                        timeline
-                            .resolve_frame_tree(self.layers(), frame.id)
-                            .is_ok_and(|tree| tree.raster(self.active_layer()).is_some())
-                    })
-                    .map(|frame| frame.id)
-            })
-            .unwrap_or(timeline.frames()[0].id);
+        let frame = nyatidraw_editor::animation::restore_edit_frame(
+            timeline,
+            self.layers(),
+            Some(self.active_layer()),
+            self.active_frame,
+        );
         let tree = timeline
             .resolve_frame_tree(self.layers(), frame)
             .expect("validated animation owns every frame cel");

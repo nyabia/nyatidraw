@@ -11,7 +11,7 @@ use nyatidraw_project::{
 };
 
 use super::{DrawingConfig, LiveInkBridge, ProjectDb, RememberedBrush};
-use nyatidraw_api::LayerId;
+use nyatidraw_api::{FrameId, LayerId};
 
 #[cfg(test)]
 use nyatidraw_api::{DrawingTool, PencilTemplate};
@@ -38,6 +38,7 @@ pub(super) struct Store {
     global_path: Option<PathBuf>,
     failed_notice_sent: bool,
     active_layer: Result<Option<LayerId>, ()>,
+    active_frame: Result<Option<FrameId>, ()>,
 }
 
 #[derive(Clone, Default)]
@@ -194,8 +195,12 @@ impl Store {
                     .transpose()
             });
         let active_layer = db.load_active_layer();
+        let active_frame = db.load_active_frame();
         if active_layer.is_err() {
             live_ink.publish_activation_notice("마지막 레이어 정보를 읽지 못해 첫 레이어를 선택했습니다. 기존 정보와 그림은 보존했습니다.".into());
+        }
+        if active_frame.is_err() {
+            live_ink.publish_activation_notice("마지막 프레임 정보를 읽지 못해 저장된 레이어에 해당하는 프레임을 열었습니다. 기존 정보와 그림은 보존했습니다.".into());
         }
         if project.is_err() || global.is_err() {
             live_ink.publish_activation_notice(
@@ -209,6 +214,7 @@ impl Store {
             global_path: global.is_ok().then_some(global_path).flatten(),
             failed_notice_sent: false,
             active_layer: active_layer.map_err(|_| ()),
+            active_frame: active_frame.map_err(|_| ()),
         };
         (
             store,
@@ -229,6 +235,29 @@ impl Store {
             Err(_) if !self.failed_notice_sent => {
                 self.failed_notice_sent = true;
                 live_ink.publish_activation_notice("마지막 레이어를 저장하지 못했습니다. 그림 저장과는 별개이며 작업은 계속할 수 있습니다.".into());
+            }
+            Err(_) => {}
+        }
+    }
+
+    pub(super) fn active_frame(&self) -> Option<FrameId> {
+        self.active_frame.ok().flatten()
+    }
+
+    pub(super) fn persist_active_frame(
+        &mut self,
+        db: &ProjectDb,
+        frame: Option<FrameId>,
+        live_ink: &LiveInkBridge,
+    ) {
+        if self.active_frame.is_err() || self.active_frame == Ok(frame) {
+            return;
+        }
+        match db.persist_active_frame(frame) {
+            Ok(()) => self.active_frame = Ok(frame),
+            Err(_) if !self.failed_notice_sent => {
+                self.failed_notice_sent = true;
+                live_ink.publish_activation_notice("마지막 프레임을 저장하지 못했습니다. 그림 저장과는 별개이며 작업은 계속할 수 있습니다.".into());
             }
             Err(_) => {}
         }

@@ -80,3 +80,83 @@ fn animation_worker_metadata_only_save_survives_fresh_process_without_losing_ina
     let correct = web.prepare_recovery(1, 3, Some(&delta.checkpoint)).unwrap();
     assert!(writer.stage(&correct.bytes).is_ok());
 }
+
+#[test]
+fn animated_download_and_recovery_save_the_selected_link_not_playback() {
+    use nyatidraw_api::FrameId;
+    use nyatidraw_document::{AnimationFrame, AnimationTimeline};
+
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let mut document = WebDocument::import_rgba8(2, 2, &red.repeat(4)).unwrap();
+    document.apply_animation_command(A::Enable).unwrap();
+    let first = document.active_frame().unwrap();
+    document
+        .apply_animation_command(A::Duplicate(first))
+        .unwrap();
+    document.apply_edit(EditCommand::SelectAll).unwrap();
+    document
+        .apply_edit(EditCommand::FillSelection { color: blue })
+        .unwrap();
+    let timeline = document.animation_timeline().unwrap();
+    let [first_frame, second_frame] = timeline.frames() else {
+        panic!("expected two distinct cels");
+    };
+    let linked = FrameId(500);
+    let timeline = AnimationTimeline::new(
+        vec![
+            AnimationFrame {
+                duration_ms: 173,
+                ..*first_frame
+            },
+            AnimationFrame {
+                duration_ms: 231,
+                ..*second_frame
+            },
+            AnimationFrame {
+                id: linked,
+                duration_ms: 517,
+                ..*second_frame
+            },
+        ],
+        timeline.cels().to_vec(),
+        document.layers(),
+    )
+    .unwrap();
+    let mut web = WebProject::from_document(
+        WebDocument::from_animation_snapshot(
+            document.canvas(),
+            document.snapshot().clone(),
+            document.layers().clone(),
+            document.active_layer(),
+            Some(timeline.clone()),
+            Some(linked),
+        )
+        .unwrap(),
+    );
+    assert_eq!(web.export_rgba8().unwrap(), blue.repeat(4));
+    web.set_playback_frame(Some(first)).unwrap();
+    assert_eq!(web.export_rgba8().unwrap(), blue.repeat(4));
+
+    let mut writer = RecoveryWriter::default();
+    let packet = web.prepare_recovery(1, 1, None).unwrap();
+    let recovery = writer.stage(&packet.bytes).unwrap();
+    writer.accept().unwrap();
+    let download = web.encode_ntdr().unwrap();
+    assert_eq!(web.display_frame(), Some(first));
+    for bytes in [&download, &recovery] {
+        let mut reopened = WebProject::decode_ntdr(bytes).unwrap();
+        assert_eq!(reopened.animation_timeline(), Some(&timeline));
+        assert_eq!(reopened.snapshot().root(), document.snapshot().root());
+        assert_eq!(reopened.active_frame(), Some(linked));
+        assert_eq!(reopened.export_rgba8().unwrap(), blue.repeat(4));
+        reopened.apply_animation_command(A::Select(first)).unwrap();
+        assert_eq!(reopened.export_rgba8().unwrap(), red.repeat(4));
+    }
+
+    let database = crate::MemoryProjectDb::open(&download, crate::MAX_NTDR_BYTES).unwrap();
+    database.db().persist_active_frame(None).unwrap();
+    let legacy = WebProject::decode_ntdr(&database.into_bytes().unwrap()).unwrap();
+    assert_eq!(legacy.active_frame(), Some(timeline.frames()[1].id));
+    assert_eq!(legacy.export_rgba8().unwrap(), blue.repeat(4));
+}

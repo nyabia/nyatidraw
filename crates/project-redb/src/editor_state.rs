@@ -1,4 +1,4 @@
-use nyatidraw_api::LayerId;
+use nyatidraw_api::{FrameId, LayerId};
 use redb::Durability;
 
 use super::{ProjectDb, ProjectOpenError, STATE};
@@ -7,6 +7,8 @@ const TOOL_STATE_KEY: &str = "editor_tool_state";
 const MAX_TOOL_STATE_BYTES: usize = 512;
 const ACTIVE_LAYER_KEY: &str = "editor_active_layer";
 const ACTIVE_LAYER_MAGIC: &[u8; 8] = b"NYLAYER1";
+const ACTIVE_FRAME_KEY: &str = "editor_active_frame";
+const ACTIVE_FRAME_MAGIC: &[u8; 8] = b"NYFRAME1";
 
 impl ProjectDb {
     /// Loads optional application-owned tool preferences, independently of artwork validation.
@@ -45,6 +47,34 @@ impl ProjectDb {
         bytes[..8].copy_from_slice(ACTIVE_LAYER_MAGIC);
         bytes[8..].copy_from_slice(&layer.0.to_le_bytes());
         self.persist_editor_state(ACTIVE_LAYER_KEY, &bytes)
+    }
+
+    /// Loads the optional editing exposure, independent of playback and history.
+    /// # Errors
+    /// Preserves an unrecognized or malformed record.
+    pub fn load_active_frame(&self) -> Result<Option<FrameId>, ProjectOpenError> {
+        let Some(bytes) = self.load_editor_state(ACTIVE_FRAME_KEY)? else {
+            return Ok(None);
+        };
+        let id_bytes = bytes
+            .strip_prefix(ACTIVE_FRAME_MAGIC)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| self.corrupt("unrecognized active frame state"))?;
+        let id = u128::from_le_bytes(id_bytes);
+        Ok((id != 0).then_some(FrameId(id)))
+    }
+
+    /// Saves only the editing exposure; `None` clears it for static artwork.
+    /// # Errors
+    /// Leaves artwork and unrecognized editor state intact on failure.
+    pub fn persist_active_frame(&self, frame: Option<FrameId>) -> Result<(), ProjectOpenError> {
+        if self.load_active_frame()? == frame {
+            return Ok(());
+        }
+        let mut bytes = [0; 24];
+        bytes[..8].copy_from_slice(ACTIVE_FRAME_MAGIC);
+        bytes[8..].copy_from_slice(&frame.map_or(0, |frame| frame.0).to_le_bytes());
+        self.persist_editor_state(ACTIVE_FRAME_KEY, &bytes)
     }
 
     fn load_editor_state(&self, key: &str) -> Result<Option<Vec<u8>>, ProjectOpenError> {

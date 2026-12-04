@@ -1,0 +1,195 @@
+use super::*;
+use std::{cell::RefCell, panic::Location};
+
+#[derive(Default)]
+pub(super) struct TouchRegions {
+    painted: Vec<Bounds<Pixels>>,
+    published: Vec<Bounds<Pixels>>,
+    viewport: Option<(Size<Pixels>, f32)>,
+    visible: Option<Bounds<Pixels>>,
+    notice: Option<Bounds<Pixels>>,
+}
+
+impl TouchRegions {
+    fn publish(&mut self, host: &dyn EditorHost, window: &Window) {
+        if let Some(notice) = self.notice {
+            for index in (0..self.painted.len()).rev() {
+                let bounds = self.painted[index];
+                let covered = bounds.intersect(&notice);
+                if !covered.is_empty() {
+                    self.painted.swap_remove(index);
+                    self.painted
+                        .extend(uncovered(bounds, covered).filter(|part| !part.is_empty()));
+                }
+            }
+        }
+        let viewport = Some((window.viewport_size(), window.scale_factor()));
+        if self.painted != self.published || self.viewport != viewport {
+            self.viewport = viewport;
+            std::mem::swap(&mut self.painted, &mut self.published);
+            host.protected_touch_bounds(window, &self.published);
+        }
+    }
+}
+
+fn uncovered(
+    bounds: Bounds<Pixels>,
+    covered: Bounds<Pixels>,
+) -> impl Iterator<Item = Bounds<Pixels>> {
+    let end = bounds.bottom_right();
+    let covered_end = covered.bottom_right();
+    [
+        Bounds::from_corners(bounds.origin, point(end.x, covered.origin.y)),
+        Bounds::from_corners(point(bounds.origin.x, covered_end.y), end),
+        Bounds::from_corners(
+            point(bounds.origin.x, covered.origin.y),
+            point(covered.origin.x, covered_end.y),
+        ),
+        Bounds::from_corners(
+            point(covered_end.x, covered.origin.y),
+            point(end.x, covered_end.y),
+        ),
+    ]
+    .into_iter()
+}
+
+enum Role {
+    Workspace {
+        host: Rc<dyn EditorHost>,
+        enabled: bool,
+    },
+    Protected,
+    Notice,
+}
+
+// Forward the child's own layout and hitboxes. Recording during paint gets the
+// final scrolled bounds under its ancestors' masks, not an abandoned prepaint.
+pub(super) struct TouchGeometry {
+    child: AnyElement,
+    regions: Rc<RefCell<TouchRegions>>,
+    role: Role,
+}
+
+impl EditorView {
+    pub(super) fn protect_panel_touch(
+        &self,
+        kind: PanelKind,
+        child: impl IntoElement,
+    ) -> AnyElement {
+        let child = child.into_any_element();
+        if matches!(kind, PanelKind::Layers | PanelKind::History) {
+            TouchGeometry {
+                child,
+                regions: self.touch_regions.clone(),
+                role: Role::Protected,
+            }
+            .into_any_element()
+        } else {
+            child
+        }
+    }
+
+    pub(super) fn exclude_notice_touch(&self, child: impl IntoElement) -> TouchGeometry {
+        TouchGeometry {
+            child: child.into_any_element(),
+            regions: self.touch_regions.clone(),
+            role: Role::Notice,
+        }
+    }
+
+    pub(super) fn track_touch_geometry(&self, child: impl IntoElement) -> TouchGeometry {
+        TouchGeometry {
+            child: child.into_any_element(),
+            regions: self.touch_regions.clone(),
+            role: Role::Workspace {
+                host: self.host.clone(),
+                enabled: self.page.is_none() && self.settings.is_none(),
+            },
+        }
+    }
+}
+
+impl IntoElement for TouchGeometry {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for TouchGeometry {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let _ = self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match &self.role {
+            Role::Workspace { host, enabled } => {
+                {
+                    let mut regions = self.regions.borrow_mut();
+                    regions.painted.clear();
+                    regions.notice = None;
+                    regions.visible = enabled.then(|| window.fully_visible_bounds());
+                }
+                self.child.paint(window, cx);
+                self.regions.borrow_mut().publish(host.as_ref(), window);
+            }
+            role => {
+                {
+                    let mut regions = self.regions.borrow_mut();
+                    if let Some(visible) = regions.visible {
+                        let clipped = bounds
+                            .intersect(&window.content_mask().bounds)
+                            .intersect(&visible);
+                        if !clipped.is_empty() {
+                            if matches!(role, Role::Protected) {
+                                regions.painted.push(clipped);
+                            } else {
+                                regions.notice = Some(clipped);
+                            }
+                        }
+                    }
+                }
+                self.child.paint(window, cx);
+            }
+        }
+    }
+}
