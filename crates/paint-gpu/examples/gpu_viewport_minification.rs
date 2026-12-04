@@ -127,6 +127,8 @@ fn main() -> ProbeResult<()> {
     require_hidden_update(&device, &queue)?;
     require_premultiplied_edges(&device, &queue)?;
     require_odd_page_tail(&device, &queue)?;
+    require_fractional_coverage(&device, &queue)?;
+    require_small_pages(&device, &queue)?;
     println!(
         "{{\"event\":\"gpu_viewport_minification\",\"adapter\":{:?},\"backend\":\"{:?}\",\"os\":{:?},\"release_profile\":{},\"base_tiles_unchanged\":true,\"unscaled_exact\":true,\"hidden_update\":true,\"premultiplied_edges\":true,\"odd_page_tail\":true,\"pass\":{passed}}}",
         info.name,
@@ -137,6 +139,150 @@ fn main() -> ProbeResult<()> {
     if !passed {
         return Err("minification changed the apparent coverage of synthetic fine ink".into());
     }
+    Ok(())
+}
+
+fn require_fractional_coverage(device: &wgpu::Device, queue: &wgpu::Queue) -> ProbeResult<()> {
+    const SIZE: usize = 1024;
+    let mut diagonal = vec![255_u8; SIZE * SIZE * 4];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            if ((y as f64 + 0.5) - (0.31 * (x as f64 + 0.5) + 280.0)).abs() < 2.0 {
+                let index = (y * SIZE + x) * 4;
+                diagonal[index..index + 3].fill(0);
+            }
+        }
+    }
+    for (label, source) in [
+        ("checker", vec![0; diagonal.len()]),
+        ("white_ink", diagonal),
+    ] {
+        let mut scene = GpuCompositeScene::new(device, queue, [SIZE as u32; 2], tree()?)
+            .map_err(debug_error)?;
+        scene
+            .upload_layer_rgba8(LAYER, &source)
+            .map_err(debug_error)?;
+        for phase in [0.0, 0.37, 0.73] {
+            let view = ViewportTransform {
+                pan: Point {
+                    x: 128.0 - 512.0 * 0.1 + phase,
+                    y: 96.0 - 512.0 * 0.1 + phase * 0.61,
+                },
+                ..viewport(0.1, 0.0, Point::default(), false)
+            };
+            scene.render_viewport(view).map_err(debug_error)?;
+            let pixels = scene
+                .readback_display()
+                .map_err(debug_error)?
+                .ok_or("missing display")?
+                .pixels;
+            let (mut error, mut count) = (0.0, 0_u32);
+            for y in 50..140 {
+                for x in 80..175 {
+                    let x0 = (f64::from(x) - view.pan.x) / view.zoom;
+                    let y0 = (f64::from(y) - view.pan.y) / view.zoom;
+                    let (x1, y1) = (x0 + 10.0, y0 + 10.0);
+                    if x0 < 0.0 || y0 < 0.0 || x1 >= SIZE as f64 || y1 >= SIZE as f64 {
+                        continue;
+                    }
+                    let (mut expected, mut coverage) = (0.0, 0.0);
+                    for sy in y0.floor() as usize..y1.ceil() as usize {
+                        for sx in x0.floor() as usize..x1.ceil() as usize {
+                            let area = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0)
+                                * (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0)
+                                * 0.01;
+                            let index = (sy * SIZE + sx) * 4;
+                            let checker = if (sx / 16 + sy / 16) % 2 == 0 {
+                                0.72
+                            } else {
+                                0.58
+                            };
+                            expected += area
+                                * (f64::from(source[index])
+                                    + checker * f64::from(255 - source[index + 3]));
+                            coverage += area * f64::from(255 - source[index]) / 255.0;
+                        }
+                    }
+                    if label == "checker" || coverage > 0.01 {
+                        let index = ((y * DISPLAY[0] + x) * 4) as usize;
+                        error += (f64::from(pixels[index]) - expected).abs();
+                        count += 1;
+                    }
+                }
+            }
+            if count == 0 {
+                return Err(format!("{label} phase {phase}: no sampled pixels").into());
+            }
+            let mean = error / f64::from(count);
+            println!(
+                "{{\"event\":\"fractional_coverage\",\"case\":\"{label}\",\"phase\":{phase},\"pixels\":{count},\"mean_error\":{mean:.3}}}"
+            );
+            let limit = if label == "checker" { 1.0 } else { 15.0 };
+            if mean > limit {
+                return Err(
+                    format!("{label} phase {phase}: mean error {mean:.3} exceeds {limit}").into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_small_pages(device: &wgpu::Device, queue: &wgpu::Queue) -> ProbeResult<()> {
+    let color = [37, 91, 173, 255];
+    for size in [[1, 512], [512, 1], [1, 1], [3, 5]] {
+        let mut scene =
+            GpuCompositeScene::new(device, queue, size, tree()?).map_err(debug_error)?;
+        scene
+            .upload_layer_rgba8(LAYER, &color.repeat((size[0] * size[1]) as usize))
+            .map_err(debug_error)?;
+        for zoom in [0.1, 0.01] {
+            require_rgba(
+                render_center(
+                    &mut scene,
+                    zoom,
+                    Point {
+                        x: f64::from(size[0]) * 0.5,
+                        y: f64::from(size[1]) * 0.5,
+                    },
+                )?,
+                color,
+                2,
+                "minified small page must retain constant opaque ink",
+            )?;
+            let center = Point {
+                x: f64::from(size[0]) * 0.5,
+                y: f64::from(size[1]) * 0.5,
+            };
+            for rotation in [
+                std::f64::consts::FRAC_PI_2,
+                3.0 * std::f64::consts::FRAC_PI_2,
+            ] {
+                let (sin, cos) = rotation.sin_cos();
+                let view = ViewportTransform {
+                    pan: Point {
+                        x: 128.5 - zoom * (cos * center.x - sin * center.y),
+                        y: 96.5 - zoom * (sin * center.x + cos * center.y),
+                    },
+                    ..viewport(zoom, rotation, Point::default(), false)
+                };
+                scene.render_viewport(view).map_err(debug_error)?;
+                let pixels = scene
+                    .readback_display()
+                    .map_err(debug_error)?
+                    .ok_or("missing display")?
+                    .pixels;
+                let index = ((96 * DISPLAY[0] + 128) * 4) as usize;
+                require_rgba(
+                    pixels[index..index + 4].try_into()?,
+                    color,
+                    2,
+                    "rotated small page must retain constant opaque ink",
+                )?;
+            }
+        }
+    }
+    println!("{{\"event\":\"minification_small_pages\",\"pass\":true}}");
     Ok(())
 }
 
@@ -223,7 +369,7 @@ fn require_premultiplied_edges(device: &wgpu::Device, queue: &wgpu::Queue) -> Pr
         for point in [Point { x: 424.0, y: 424.0 }, Point { x: 440.0, y: 424.0 }] {
             require_rgba(
                 render_center(&mut scene, zoom, point)?,
-                over_checker([64, 0, 0, 64], point),
+                over_checker([64, 0, 0, 64], point, zoom),
                 3,
                 "transparent red edges must average premultiplied color and alpha together",
             )?;
@@ -251,7 +397,7 @@ fn require_odd_page_tail(device: &wgpu::Device, queue: &wgpu::Queue) -> ProbeRes
         ] {
             require_rgba(
                 render_center(&mut scene, zoom, point)?,
-                over_checker(source, point),
+                over_checker(source, point, zoom),
                 2,
                 "odd final row/column must keep constant premultiplied coverage",
             )?;
@@ -292,9 +438,25 @@ fn render_center(scene: &mut GpuCompositeScene, zoom: f64, point: Point) -> Prob
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn over_checker(source: [u8; 4], point: Point) -> [u8; 4] {
-    let light = ((point.x / 16.0).floor() + (point.y / 16.0).floor()).rem_euclid(2.0) < 1.0;
-    let backdrop = if light { 0.72 } else { 0.58 };
+fn over_checker(source: [u8; 4], point: Point, zoom: f64) -> [u8; 4] {
+    let light = if zoom >= 1.0 {
+        if ((point.x / 16.0).floor() + (point.y / 16.0).floor()).rem_euclid(2.0) < 1.0 {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        let integral = |x: f64| {
+            let cell = x / 16.0;
+            let pair = (cell / 2.0).floor();
+            16.0 * (pair + (cell - 2.0 * pair).min(1.0))
+        };
+        let half = 0.5 / zoom;
+        let x = (integral(point.x + half) - integral(point.x - half)) * zoom;
+        let y = (integral(point.y + half) - integral(point.y - half)) * zoom;
+        x * y + (1.0 - x) * (1.0 - y)
+    };
+    let backdrop = 0.58 + 0.14 * light;
     let mut result = [255; 4];
     for channel in 0..3 {
         result[channel] =
