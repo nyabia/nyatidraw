@@ -57,7 +57,10 @@ struct GridReplay {
 
 impl GridReplay {
     fn logical(&self, point: StrokePoint) -> Option<[f64; 2]> {
-        let Point { x, y } = self.view.document_to_logical(Point { x: point.x, y: point.y })?;
+        let Point { x, y } = self.view.document_to_logical(Point {
+            x: point.x,
+            y: point.y,
+        })?;
         Some([x, y])
     }
 
@@ -146,7 +149,10 @@ impl WebDocument {
     /// `None` means the host can no longer prove the same canvas origin.
     pub fn retain_mouse_grid_view(&mut self, view: Option<ViewportTransform>) {
         if let Some(stroke) = &mut self.stroke
-            && stroke.grid.as_ref().is_some_and(|grid| Some(grid.view) != view)
+            && stroke
+                .grid
+                .as_ref()
+                .is_some_and(|grid| Some(grid.view) != view)
         {
             stroke.grid = None;
         }
@@ -277,13 +283,25 @@ impl WebDocument {
         grid.reconstruct(end)?;
         let mut dabs = vec![grid.first_dab];
         for point in grid.moves {
-            grid.initial.append(
-                &mut self.evaluator, point, PointerPhase::Move, &mut dabs, MAX_GRID_REPLAY_DABS,
-            ).ok()?;
+            grid.initial
+                .append(
+                    &mut self.evaluator,
+                    point,
+                    PointerPhase::Move,
+                    &mut dabs,
+                    MAX_GRID_REPLAY_DABS,
+                )
+                .ok()?;
         }
-        grid.initial.append(
-            &mut self.evaluator, end, PointerPhase::End, &mut dabs, MAX_GRID_REPLAY_DABS,
-        ).ok()?;
+        grid.initial
+            .append(
+                &mut self.evaluator,
+                end,
+                PointerPhase::End,
+                &mut dabs,
+                MAX_GRID_REPLAY_DABS,
+            )
+            .ok()?;
         self.evaluator.end(grid.initial.token.take()?, &mut dabs);
 
         // Stage the rerasterization against the original artwork. If optional work
@@ -350,10 +368,17 @@ impl WebDocument {
         let stroke = self.stroke.as_mut().ok_or(WebError::NoStroke)?;
         let mut dabs = Vec::new();
         stroke.evaluation.append(
-            &mut self.evaluator, point, phase, &mut dabs, MAX_DABS_PER_STROKE as u64,
+            &mut self.evaluator,
+            point,
+            phase,
+            &mut dabs,
+            MAX_DABS_PER_STROKE as u64,
         )?;
         if phase == PointerPhase::Move
-            && stroke.grid.as_mut().is_some_and(|grid| grid.record(point).is_none())
+            && stroke
+                .grid
+                .as_mut()
+                .is_some_and(|grid| grid.record(point).is_none())
         {
             stroke.grid = None;
         }
@@ -490,7 +515,8 @@ impl StrokeEvaluation {
         let start = dabs.len();
         let token = self.token.as_mut().ok_or(WebError::NoStroke)?;
         for evaluated in evaluated.as_slice() {
-            let remaining = u64::from(MAX_DABS_PER_UPDATE).saturating_sub((dabs.len() - start) as u64);
+            let remaining =
+                u64::from(MAX_DABS_PER_UPDATE).saturating_sub((dabs.len() - start) as u64);
             evaluator.push_live(
                 token,
                 &[*evaluated],
@@ -677,7 +703,8 @@ mod tests {
         doc.redo().unwrap();
         assert_eq!(doc.export_rgba8().unwrap(), committed);
         doc.begin_mouse_stroke(begin, grid_view(0.125)).unwrap();
-        doc.move_stroke(grid_samples(false).nth(3).unwrap()).unwrap();
+        doc.move_stroke(grid_samples(false).nth(3).unwrap())
+            .unwrap();
         doc.cancel_stroke();
         assert_eq!(doc.export_rgba8().unwrap(), committed);
         assert_eq!(doc.history_len(), 1);
@@ -740,13 +767,20 @@ mod tests {
 
     #[test]
     fn a_richer_sample_or_unit_zoom_never_replaces_the_raw_stroke() {
-        for (zoom, fine) in [(0.125, true), (1.0 - 1e-10, false), (1.0, false), (1.25, false)] {
+        for (zoom, fine) in [
+            (0.125, true),
+            (1.0 - 1e-10, false),
+            (1.0, false),
+            (1.25, false),
+        ] {
             let mut normal = grid_document();
             let mut candidate = grid_document();
             let mut samples = grid_samples(fine);
             let begin = samples.next().unwrap();
             normal.begin_stroke_at_scale(begin, zoom).unwrap();
-            candidate.begin_mouse_stroke(begin, grid_view(zoom)).unwrap();
+            candidate
+                .begin_mouse_stroke(begin, grid_view(zoom))
+                .unwrap();
             for sample in samples.take(39) {
                 normal.move_stroke(sample).unwrap();
                 candidate.move_stroke(sample).unwrap();
@@ -754,7 +788,11 @@ mod tests {
             let end = grid_samples(fine).last().unwrap();
             normal.end_stroke(end).unwrap();
             candidate.end_stroke(end).unwrap();
-            assert_eq!(candidate.snapshot(), normal.snapshot(), "zoom={zoom}, fine={fine}");
+            assert_eq!(
+                candidate.snapshot(),
+                normal.snapshot(),
+                "zoom={zoom}, fine={fine}"
+            );
         }
     }
 
@@ -851,7 +889,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let error = |path: &[f64], reference: &[f64]| {
-            path.iter().zip(reference).map(|(a, b)| (a - b).powi(2)).sum::<f64>()
+            path.iter()
+                .zip(reference)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f64>()
         };
         let shelf = |path: &[f64]| {
             let mut start = 0;
@@ -865,7 +906,12 @@ mod tests {
             max
         };
         let cases: [(fn(f64) -> f64, bool); 3] = [
-            (|t| 4.0 * (std::f64::consts::TAU * t).sin() + 2.0 * (std::f64::consts::PI * t).sin(), false),
+            (
+                |t| {
+                    4.0 * (std::f64::consts::TAU * t).sin() + 2.0 * (std::f64::consts::PI * t).sin()
+                },
+                false,
+            ),
             (|t| -2.5 * (std::f64::consts::PI * t).sin(), true),
             (|t| 1.8 * (1.0 - (std::f64::consts::TAU * t).cos()), false),
         ];
@@ -875,8 +921,16 @@ mod tests {
             let fitted = draw(curve, reverse, true, true);
             let raw_error = error(&raw, &reference);
             let fitted_error = error(&fitted, &reference);
-            assert!(fitted_error < 0.7 * raw_error, "{i}: {raw_error} → {fitted_error}");
-            assert!(shelf(&fitted) < shelf(&raw) / 2, "{i}: {} → {}", shelf(&raw), shelf(&fitted));
+            assert!(
+                fitted_error < 0.7 * raw_error,
+                "{i}: {raw_error} → {fitted_error}"
+            );
+            assert!(
+                shelf(&fitted) < shelf(&raw) / 2,
+                "{i}: {} → {}",
+                shelf(&raw),
+                shelf(&fitted)
+            );
         }
     }
 
