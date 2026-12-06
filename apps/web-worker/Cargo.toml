@@ -15,5 +15,9 @@ nyatidraw-png-io.workspace = true
 nyatidraw-tiles.workspace = true
 wasm-bindgen = "=0.2.127"
 
+[dev-dependencies]
+nyatidraw-api.workspace = true
+nyatidraw-web-core.workspace = true
+
 [lints]
 workspace = true

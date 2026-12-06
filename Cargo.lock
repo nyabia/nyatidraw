@@ -4459,10 +4459,12 @@ name = "nyatidraw-web-worker"
 version = "0.1.0"
 dependencies = [
  "image-webp",
+ "nyatidraw-api",
  "nyatidraw-editor",
  "nyatidraw-png-io",
  "nyatidraw-project-web",
  "nyatidraw-tiles",
+ "nyatidraw-web-core",
  "wasm-bindgen",
 ]
 

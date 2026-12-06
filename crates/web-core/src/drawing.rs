@@ -9,9 +9,9 @@ use nyatidraw_input::{
 use nyatidraw_paint_cpu::{CpuCanvas, PremultipliedRgba8};
 
 use crate::{
-    Artwork, BrushPreset, CanvasUpdate, MAX_COORDINATE, MAX_RESIDENT_TILES, StrokePoint,
-    TILE_BYTE_LEN, TILE_EDGE, TileKey, WebDocument, WebError, WebTool, difference,
-    srgb8_to_linear_premultiplied,
+    Artwork, BrushPreset, CanvasUpdate, MAX_COORDINATE, StrokePoint, TILE_BYTE_LEN, TILE_EDGE,
+    TileKey, WebDocument, WebError, WebTool, difference, srgb8_to_linear_premultiplied,
+    within_resident_tile_budget,
 };
 
 mod mouse_grid;
@@ -412,7 +412,7 @@ impl WebDocument {
             nyatidraw_paint_cpu::EditLimits::default(),
         )
         .map_err(|error| WebError::EditRejected(format!("마스크 획: {error:?}")))?;
-        if next.tiles.total_len() > MAX_RESIDENT_TILES {
+        if !within_resident_tile_budget(&next.tiles) {
             return Err(WebError::LimitExceeded);
         }
         let update = difference(&self.artwork, &next, false);
@@ -482,7 +482,7 @@ impl WebDocument {
                 (key, pixels)
             }))
             .map_err(|_| WebError::InvalidPixels)?;
-        if next.tiles.total_len() > MAX_RESIDENT_TILES {
+        if !within_resident_tile_budget(&next.tiles) {
             return Err(WebError::LimitExceeded);
         }
         let update = difference(&self.artwork, &next, false);

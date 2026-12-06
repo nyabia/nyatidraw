@@ -143,6 +143,15 @@ impl TileSnapshot {
             .map(|(_, object)| object.hash())
             .chain(self.coverage_iter().map(|(_, object)| object.hash()))
     }
+    /// Returns the number of distinct immutable pixel objects in both planes.
+    ///
+    /// Multiple frame/layer keys may share the same tile content. This count is
+    /// the bounded pixel-memory measure; [`Self::total_len`] remains the key-map
+    /// size measure.
+    #[must_use]
+    pub fn unique_object_len(&self) -> usize {
+        self.object_hashes().collect::<BTreeSet<_>>().len()
+    }
     #[must_use]
     pub fn coverage_at(&self, mask: MaskId, default: u8, point: [i32; 2]) -> u8 {
         let key = CoverageTileKey::from_pixel(mask, 128, point[0], point[1]);

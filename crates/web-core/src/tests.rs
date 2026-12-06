@@ -1251,13 +1251,15 @@ fn coverage_admission_and_history_cannot_bypass_browser_resource_limits() {
     let over_limit = TileSnapshot::from_planes(
         [],
         (0..=MAX_RESIDENT_TILES).map(|index| {
+            let mut pixels = vec![0; COVERAGE_TILE_BYTE_LEN];
+            pixels[..8].copy_from_slice(&(index as u64).to_le_bytes());
             (
                 CoverageTileKey {
                     x: i32::try_from(index % 257).unwrap(),
                     y: i32::try_from(index / 257).unwrap(),
                     ..key
                 },
-                tile.clone(),
+                CoverageTileObject::new(pixels).unwrap(),
             )
         }),
     )

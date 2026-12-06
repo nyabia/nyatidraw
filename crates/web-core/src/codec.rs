@@ -6,7 +6,7 @@ use nyatidraw_tiles::TileObject;
 use crate::{
     BrushSettings, CanvasSpec, ContentRootId, GroupId, GroupNode, LayerBlendMode, LayerColorEffect,
     LayerId, LayerNode, LayerTree, LayerTreeNode, MAX_LAYERS, MAX_PORTABLE_BYTES,
-    MAX_RESIDENT_TILES, TILE_BYTE_LEN, TileKey, TileSnapshot, WebDocument, WebError, WebTool,
+    MAX_RESIDENT_TILE_KEYS, TILE_BYTE_LEN, TileKey, TileSnapshot, WebDocument, WebError, WebTool,
 };
 
 const MAGIC: &[u8; 8] = b"NYWEB002";
@@ -278,7 +278,7 @@ fn decode_tiles(
     reader: &mut Reader<'_>,
     layers: &BTreeSet<LayerId>,
 ) -> Result<TileSnapshot, WebError> {
-    let count = reader.count(MAX_RESIDENT_TILES)?;
+    let count = reader.count(MAX_RESIDENT_TILE_KEYS)?;
     let mut tiles = Vec::with_capacity(count);
     let mut keys = BTreeSet::new();
     for _ in 0..count {

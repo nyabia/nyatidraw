@@ -100,3 +100,35 @@ fn reserve(out: &mut Vec<u8>, additional: usize) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::encode;
+    use nyatidraw_api::{AnimationCommand, CanvasSpec};
+    use nyatidraw_project_web::WebProject;
+    use nyatidraw_web_core::WebDocument;
+
+    #[test]
+    fn fhd_seven_frame_project_reaches_animated_webp_encoder() {
+        let canvas = CanvasSpec {
+            width_px: 1920,
+            height_px: 1080,
+            pixels_per_inch: 96,
+        };
+        let mut document = WebDocument::new_with_white_background(canvas).unwrap();
+        document
+            .apply_animation_command(AnimationCommand::Enable)
+            .unwrap();
+        let first = document.active_frame().unwrap();
+        for _ in 2..=7 {
+            document
+                .apply_animation_command(AnimationCommand::Duplicate(first))
+                .unwrap();
+        }
+        let project = WebProject::from_document(document);
+        let output = encode(&project, false).unwrap();
+        assert_eq!(&output[..4], b"RIFF");
+        assert_eq!(&output[8..12], b"WEBP");
+        assert!(output.windows(4).any(|chunk| chunk == b"ANIM"));
+    }
+}

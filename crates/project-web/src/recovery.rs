@@ -6,7 +6,9 @@ use nyatidraw_tiles::{
     COVERAGE_TILE_BYTE_LEN, CoverageTileKey, CoverageTileObject, TILE_BYTE_LEN, TileKey,
     TileObject, TileSnapshot,
 };
-use nyatidraw_web_core::{BrushSettings, MAX_RESIDENT_TILES, WebDocument, WebPreferences, WebTool};
+use nyatidraw_web_core::{
+    BrushSettings, MAX_RESIDENT_TILE_KEYS, MAX_RESIDENT_TILES, WebDocument, WebPreferences, WebTool,
+};
 
 use crate::{MAX_NTDR_BYTES, WebProject, message};
 
@@ -17,7 +19,7 @@ const ANIMATION_MAGIC: &[u8; 8] = b"NYWORK06";
 const MAGIC: &[u8; 8] = b"NYWORK07";
 const MAX_METADATA_BYTES: usize = 128 * 1024;
 const MAX_REQUEST_BYTES: usize =
-    MAX_NTDR_BYTES + MAX_RESIDENT_TILES * (TILE_BYTE_LEN + 25) + 2 * MAX_METADATA_BYTES + 512;
+    MAX_NTDR_BYTES + MAX_RESIDENT_TILE_KEYS * (TILE_BYTE_LEN + 25) + 2 * MAX_METADATA_BYTES + 512;
 const TOOLS: [DrawingTool; 13] = [
     DrawingTool::Move,
     DrawingTool::MoveSelection,
@@ -94,7 +96,9 @@ impl WebProject {
             nyatidraw_api::PencilTemplate::Mechanical2H => 0,
             nyatidraw_api::PencilTemplate::Graphite2B => 1,
         });
-        if self.snapshot().total_len() > MAX_RESIDENT_TILES {
+        if self.snapshot().total_len() > MAX_RESIDENT_TILE_KEYS
+            || self.snapshot().unique_object_len() > MAX_RESIDENT_TILES
+        {
             return Err("Recovery planes exceed tile budget".into());
         }
         let count = u32::try_from(self.snapshot().len()).map_err(message)?;
@@ -258,7 +262,7 @@ fn read_request(
         _ => return Err("Invalid recovery pencil template".into()),
     };
     let count = usize::try_from(reader.u32()?).map_err(message)?;
-    if count > MAX_RESIDENT_TILES {
+    if count > MAX_RESIDENT_TILE_KEYS {
         return Err("Too many recovery tiles".into());
     }
     let mut tiles = Vec::with_capacity(count);
@@ -326,7 +330,7 @@ fn read_coverage(
     let mut coverage = Vec::new();
     if version >= 7 {
         let coverage_count = usize::try_from(reader.u32()?).map_err(message)?;
-        if coverage_count > MAX_RESIDENT_TILES.saturating_sub(count) {
+        if coverage_count > MAX_RESIDENT_TILE_KEYS.saturating_sub(count) {
             return Err("Recovery planes exceed tile budget".into());
         }
         coverage.reserve(coverage_count);

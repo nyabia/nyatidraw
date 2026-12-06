@@ -1,6 +1,6 @@
 use crate::{
-    Artwork, BrushSettings, CanvasSpec, LayerId, LayerTree, MAX_LAYERS, MAX_RESIDENT_TILES,
-    TileSnapshot, WebDocument, WebError, WebTool,
+    Artwork, BrushSettings, CanvasSpec, LayerId, LayerTree, MAX_LAYERS, TileSnapshot, WebDocument,
+    WebError, WebTool, within_resident_tile_budget,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,7 +39,7 @@ impl WebDocument {
         let mut document = Self::new(canvas)?;
         if layers.root().children.is_empty()
             || (timeline.is_none() && crate::editing::node_count(&layers) > MAX_LAYERS)
-            || tiles.total_len() > MAX_RESIDENT_TILES
+            || !within_resident_tile_budget(&tiles)
         {
             return Err(WebError::LimitExceeded);
         }

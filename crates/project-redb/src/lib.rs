@@ -2067,7 +2067,7 @@ mod tests {
     fn memory_project_compressed_root_cannot_exceed_decoded_tile_budget() {
         let path = temp("memory-compressed-root-budget");
         let object = TileObject::new(vec![64; TILE_BYTE_LEN]).unwrap();
-        let after = TileSnapshot::from_objects((0..1025).map(|x| {
+        let after = TileSnapshot::from_objects((0..2049).map(|x| {
             (
                 TileKey {
                     layer: LayerId(4),

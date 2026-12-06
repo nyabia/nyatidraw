@@ -35,13 +35,21 @@ mod animation_tests;
 mod tests;
 
 pub const MAX_CANVAS_EDGE: u32 = 4096;
+/// Maximum distinct tile contents admitted in one snapshot.
 pub const MAX_RESIDENT_TILES: usize = 1024;
+/// Maximum tile-map keys, including repeated frame/layer references.
+pub const MAX_RESIDENT_TILE_KEYS: usize = 2048;
 pub const MAX_HISTORY_ENTRIES: usize = 128;
 pub const MAX_HISTORY_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_PORTABLE_BYTES: usize = 68 * 1024 * 1024;
 pub const MAX_LAYERS: usize = 32;
 pub const PORTABLE_MIME: &str = "application/vnd.nyatidraw.web-document";
 const MAX_COORDINATE: f64 = 32768.0;
+
+#[must_use]
+pub(crate) fn within_resident_tile_budget(tiles: &TileSnapshot) -> bool {
+    tiles.total_len() <= MAX_RESIDENT_TILE_KEYS && tiles.unique_object_len() <= MAX_RESIDENT_TILES
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]

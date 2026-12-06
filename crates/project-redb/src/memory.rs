@@ -13,8 +13,9 @@ use crate::{ProjectDatabase, ProjectDb};
 
 const MEMORY_PROJECT_NAME: &str = "memory.ntdr";
 const MEMORY_CACHE_LIMIT: usize = 8 * 1024 * 1024;
-const MAX_MEMORY_ROOT_TILES: usize = 1024;
-const MAX_MEMORY_ROOT_BYTES: usize = 128 + MAX_MEMORY_ROOT_TILES * 57;
+const MAX_MEMORY_ROOT_TILE_KEYS: usize = 2048;
+const MAX_MEMORY_ROOT_OBJECTS: usize = 1024;
+const MAX_MEMORY_ROOT_BYTES: usize = 128 + MAX_MEMORY_ROOT_TILE_KEYS * 57;
 const MAX_MEMORY_ROOTS: usize = nyatidraw_history::HISTORY_LIMIT * 2 + 2;
 const MAX_MEMORY_METADATA_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MEMORY_METADATA_RECORD_BYTES: usize = 128 * 1024;
@@ -34,7 +35,7 @@ impl MemoryProjectDb {
     /// # Errors
     /// Rejects oversized, invalid, unsupported or corrupt input. No operation
     /// modifies the supplied bytes or attempts a legacy filesystem migration.
-    /// Browser admission limits each root to 1024 tiles and history to 128 nodes.
+    /// Browser admission limits each root to 2048 tile keys and history to 128 nodes.
     pub fn open(bytes: &[u8], limit: usize) -> Result<Self, ProjectOpenError> {
         let backend = MemoryBackend::new(bytes, limit).map_err(storage_error)?;
         let db = Database::builder()
@@ -150,7 +151,7 @@ fn preflight_decode_budget(project: &ProjectDb) -> Result<(), ProjectOpenError> 
             .map_err(|error| project.corrupt(error))?;
         let manifest =
             decode_root_manifest(&envelope.payload).map_err(|error| project.corrupt(error))?;
-        if manifest.tiles.len() + manifest.coverage.len() > MAX_MEMORY_ROOT_TILES
+        if manifest.tiles.len() + manifest.coverage.len() > MAX_MEMORY_ROOT_TILE_KEYS
             || key.value() != manifest.root.hash.0.as_slice()
         {
             return Err(project.corrupt("project root exceeds browser tile budget or is corrupt"));
@@ -168,7 +169,7 @@ fn preflight_objects(
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
         Err(error) => return Err(project.corrupt(error)),
     };
-    let max_objects = MAX_MEMORY_ROOTS * MAX_MEMORY_ROOT_TILES;
+    let max_objects = MAX_MEMORY_ROOTS * MAX_MEMORY_ROOT_OBJECTS;
     if objects.len().map_err(|error| project.corrupt(error))? > max_objects as u64 {
         return Err(project.corrupt("project objects exceed browser decode budget"));
     }
@@ -201,7 +202,7 @@ fn preflight_strokes(
         check_metadata_budget(project, value.value(), metadata_bytes)?;
         let envelope = Envelope::decode(value.value(), RecordKind::StrokeCommit)
             .map_err(|error| project.corrupt(error))?;
-        preflight_stroke_decode(&envelope.payload, MAX_MEMORY_ROOT_TILES)
+        preflight_stroke_decode(&envelope.payload, MAX_MEMORY_ROOT_TILE_KEYS)
             .map_err(|error| project.corrupt(error))?;
     }
     Ok(())

@@ -5,8 +5,8 @@ use nyatidraw_editor::{layer_edit, pixel_edit::execute_pixel_edit};
 use nyatidraw_paint_cpu::{EditLimits, SelectionMask};
 
 use crate::{
-    Artwork, CanvasUpdate, MAX_LAYERS, MAX_RESIDENT_TILES, TileSnapshot, WebDocument, WebError,
-    validate_canvas,
+    Artwork, CanvasUpdate, MAX_LAYERS, MAX_RESIDENT_TILE_KEYS, TileSnapshot, WebDocument, WebError,
+    validate_canvas, within_resident_tile_budget,
 };
 
 impl WebDocument {
@@ -124,7 +124,7 @@ impl WebDocument {
             let canvas = self.canvas();
             let count = canvas.width_px.div_ceil(crate::TILE_EDGE)
                 * canvas.height_px.div_ceil(crate::TILE_EDGE);
-            if self.snapshot().total_len() + count as usize > MAX_RESIDENT_TILES {
+            if self.snapshot().total_len() + count as usize > MAX_RESIDENT_TILE_KEYS {
                 return Err(WebError::LimitExceeded);
             }
         }
@@ -191,7 +191,7 @@ pub(super) fn node_count(tree: &crate::LayerTree) -> usize {
 
 pub(super) fn validate_artwork(artwork: &Artwork) -> Result<(), WebError> {
     validate_canvas(artwork.canvas)?;
-    if artwork.tiles.total_len() > MAX_RESIDENT_TILES {
+    if !within_resident_tile_budget(&artwork.tiles) {
         return Err(WebError::LimitExceeded);
     }
     if let Some(timeline) = &artwork.timeline {
