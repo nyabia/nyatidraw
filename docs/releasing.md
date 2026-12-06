@@ -3,6 +3,12 @@
 홈페이지: <https://nyabia.github.io/nyatidraw/>
 소스/배포: <https://github.com/nyabia/nyatidraw>
 
+## alpha.27 공개판 확인
+
+- [공개 릴리스](https://github.com/nyabia/nyatidraw/releases/tag/v0.1.0-alpha.27)의 파일 7개를 내려받아 크기와 SHA-256을 확인했다. `SHA256SUMS.txt`의 6개 항목과 두 업데이트 피드의 패키지 이름·크기·해시도 실제 파일과 일치했다.
+- 빈 업데이트 캐시에서 alpha.26이 GitHub의 alpha.27 전체 패키지를 직접 내려받았다. **저장 후 업데이트**로 새 프로세스가 같은 `.ntdr`을 열었고, 다시 내보낸 64×64 PNG가 업데이트 전과 픽셀 단위로 같았다. 새 프로세스는 시스템 DLL이 아닌 설치 폴더의 `VCRUNTIME140.dll`을 사용했다.
+- 새 설치·저장 실패·오프라인 검증 조건은 [릴리스 노트](releases/0.1.0-alpha.27.md)에 있다. alpha.26 자체가 DLL 누락으로 열리지 않는 PC에서는 앱 안에서 업데이트할 수 없으므로 alpha.27 설치 파일을 직접 실행한다.
+
 ## alpha.25 배포 검증
 
 호스트가 요청한 그림만 브라우저에서 복구한다. [연동 방법](web-embedding.md#브라우저에서-작업-복구) · [릴리즈 노트](releases/0.1.0-alpha.25.md).
