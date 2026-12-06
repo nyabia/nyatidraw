@@ -19,15 +19,21 @@ if (-not (Test-Path $tool)) {
     Expand-Archive -LiteralPath $archive -DestinationPath $toolRoot -Force
 }
 if (-not (Test-Path -LiteralPath $sourceExecutable -PathType Leaf)) { throw 'Build the release app first.' }
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+$runtime = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Redist.14.Latest -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll' |
+    ForEach-Object { Get-Item -LiteralPath $_ } |
+    Sort-Object { $_.VersionInfo.FileVersionRaw } -Descending | Select-Object -First 1
+if ($LASTEXITCODE -ne 0 -or !$runtime) { throw 'Install the Visual C++ x64 redistributable component of Visual Studio before packaging.' }
 $output = Join-Path $repositoryRoot "target/releases/$Version"
 if (Test-Path $output) { throw "Release output already exists; preserve it and choose a new version: $output" }
 New-Item -ItemType Directory -Force $output | Out-Null
-# Stage only the application and its notices.
 $stage = Join-Path $output 'stage'
 New-Item -ItemType Directory $stage | Out-Null
 Copy-Item -LiteralPath $sourceExecutable -Destination (Join-Path $stage 'nyatidraw.exe')
+Copy-Item -LiteralPath $runtime.FullName -Destination $stage
 $notices = [Text.StringBuilder]::new()
 [void]$notices.AppendLine('NyatiDraw — third-party notices')
+[void]$notices.AppendLine("Microsoft Visual C++ Runtime (vcruntime140.dll $($runtime.VersionInfo.FileVersion)): $($runtime.VersionInfo.LegalCopyright). Distributed under the Microsoft Visual Studio license terms: https://visualstudio.microsoft.com/license-terms/")
 [void]$notices.AppendLine([IO.File]::ReadAllText((Join-Path $repositoryRoot 'THIRD-PARTY-ASSETS.txt')))
 Push-Location $repositoryRoot
 try {

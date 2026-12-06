@@ -401,13 +401,13 @@ GPUI 웹 UI는 Rust `nightly-2026-06-09`로 빌드하며, 웹과 복구 Worker�
 ## 로컬 패키징
 
 ```powershell
-./tools/setup-ci.ps1
 ./tools/build-dev.ps1
 ./tools/package-release.ps1 -Version 0.1.0-alpha.1
 ```
 
 패키징에는 .NET 8 이상이 필요하지만 앱 사용자에게 .NET SDK를 요구하지 않는다.
-설치 프로그램은 GPUI Windows 실행 파일을 포장한다.
+Visual Studio의 C++ x64 재배포 구성 요소가 필요하다. 설치판·포터블·업데이트 패키지 모두
+`nyatidraw.exe` 옆에 해당 Redist의 `vcruntime140.dll`을 포함한다. 시스템 폴더에는 설치하지 않는다.
 산출물은 `target/releases/<version>/`에 두며 같은 버전의 기존 산출물을 덮어쓰지 않는다.
 배포 대상은 해당 폴더 바로 아래의 파일이다. `stage/`는 포장 전 중간 결과다.
 
