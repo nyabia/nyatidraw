@@ -52,6 +52,7 @@ pub(super) fn io_error(path: &Path, error: &io::Error) -> ProjectOpenError {
     }
 }
 
+#[cfg(feature = "legacy-migration")]
 pub(super) fn lock_error(path: &Path, error: &TryLockError) -> ProjectOpenError {
     match error {
         TryLockError::WouldBlock => ProjectOpenError::Locked { path: path.into() },
