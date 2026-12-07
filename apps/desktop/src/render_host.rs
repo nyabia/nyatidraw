@@ -1,8 +1,6 @@
 //! Windows render actor. The HWND thread never borrows GPU state or waits for
 //! a live actor during normal drawing, saving, or close handling.
 use std::{
-    collections::VecDeque,
-    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -15,8 +13,6 @@ use crate::{
     desktop_canvas::CanvasSurfaceRenderer,
     live_ink::{CloseStatus, LiveInkBridge},
 };
-
-const ACTIVATION_CAPACITY: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Geometry {
@@ -47,7 +43,6 @@ struct Pending {
     geometry: Geometry,
     controls: Controls,
     retire: bool,
-    activations: VecDeque<PathBuf>,
     backdrop: Option<BackdropRequest>,
 }
 
@@ -105,15 +100,6 @@ impl Pending {
                 ..Self::default()
             },
         )
-    }
-
-    fn activate(&mut self, path: PathBuf) -> Result<(), String> {
-        if self.retire || self.controls.close || self.activations.len() >= ACTIVATION_CAPACITY {
-            return Err("파일 열기 요청이 가득 찼거나 종료 중입니다".into());
-        }
-        self.activations.push_back(path);
-        self.wake = true;
-        Ok(())
     }
 }
 
@@ -248,18 +234,6 @@ impl RenderHost {
         self.update(|pending| pending.retire = true);
     }
 
-    pub(crate) fn activate(&self, path: PathBuf) -> Result<(), String> {
-        let mut pending = self
-            .0
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.activate(path)?;
-        drop(pending);
-        self.0.changed.notify_one();
-        Ok(())
-    }
-
     /// Never join until the OS thread has actually finished. The atomic also
     /// covers the not-yet-started and failed-spawn cases without a worker handle.
     pub(crate) fn finished(&self) -> bool {
@@ -357,11 +331,7 @@ fn run(inner: &Inner) {
     loop {
         let work = wait_for_batch(inner, &renderer, closing);
         let _frame_batch = crate::performance::FrameBatch::begin(
-            work.retire
-                || work.controls.close
-                || work.controls.reopen
-                || work.controls.save_as
-                || !work.activations.is_empty(),
+            work.retire || work.controls.close || work.controls.reopen || work.controls.save_as,
         );
         renderer.resize_geometry(work.geometry);
         if work.controls.save_as
@@ -370,11 +340,6 @@ fn run(inner: &Inner) {
         {
             inner.live_ink.finish_save_as();
             inner.live_ink.publish_activation_notice(error);
-        }
-        for path in work.activations {
-            if let Err(error) = renderer.activate_project(path) {
-                inner.live_ink.publish_activation_notice(error);
-            }
         }
         if work.retire {
             // Apply all semantic requests accepted before admission stopped;
@@ -432,36 +397,4 @@ fn run(inner: &Inner) {
     }
     // Explicit retirement ordering is part of the raw surface safety contract.
     drop(renderer);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bounded_actor_batches_preserve_activation_order_and_retirement() {
-        // Product risk: coalesced frame wakes must not discard accepted file
-        // transitions or reopen a retired actor for a later document.
-        let mut pending = Pending::default();
-        for index in 0..ACTIVATION_CAPACITY {
-            pending
-                .activate(PathBuf::from(format!("{index}.ntdr")))
-                .unwrap();
-        }
-        assert!(pending.activate("overflow.ntdr".into()).is_err());
-        let batch = pending.take_batch();
-        assert!(batch.wake);
-        assert!(!pending.wake);
-        for (index, path) in batch.activations.iter().enumerate() {
-            assert_eq!(path, &PathBuf::from(format!("{index}.ntdr")));
-        }
-        // A wake arriving while the prior batch executes remains a new batch.
-        pending.wake = true;
-        pending.controls.close = true;
-        pending.retire = true;
-        let closing = pending.take_batch();
-        assert!(closing.wake && closing.controls.close && closing.retire);
-        assert!(pending.retire);
-        assert!(pending.activate("late.ntdr".into()).is_err());
-    }
 }

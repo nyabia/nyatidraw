@@ -44,6 +44,8 @@ DPI 조합의 실제 수동 검증은 아직 미검증이다.
 
 버전 태그의 Windows 배포 작업이 `tools/package-release.ps1`로 Velopack 설치 파일과 업데이트 피드를 생성한다. [릴리즈 절차](releasing.md)를 참고한다.
 
+여러 창을 지원하는 설치판에서 업데이트할 때는 다른 그림 창을 저장하고 닫은 뒤 마지막 창에서 **저장 후 업데이트**를 선택한다. 구버전은 이 확인에 참여하지 않는다. 처음 전환할 때나 외부 설치 파일로 갱신할 때는 실행 중인 NyatiDraw 창을 모두 저장하고 닫아야 한다.
+
 ## 파일 형식 등록
 
 ### NyatiDraw project
@@ -107,24 +109,12 @@ NyatiDraw가 보이지 않아 Explorer gate는 미완료다.** 새 프로세스�
 - non-empty invalid `.ntdr`은 오류를 표시하고 절대 덮어쓰거나 untitled로 fallback하지
   않는다.
 - 상대 path는 startup 시 canonical absolute path로 고정한다.
-- Windows primary process는 `Local\\NyatiDraw.SingleInstance.v1` named mutex를
-  보유한다. 두 번째 실행은 새 writer를 만들지 않고 bounded UTF-16 named-pipe
-  activation을 primary로 전달한 뒤 종료한다.
-- primary는 parent window restore/foreground를 best-effort 요청하고 child WGPU
-  canvas UI thread에서 activation을 직렬 처리한다. 기존 writer/export FIFO를
-  drain/join해 redb file lock을 먼저 해제한 뒤 새 project를 연다.
-- target `.ntdr`의 non-empty validity와 PNG decode는 기존 문서를 닫기 전에
-  preflight한다. target open이 그 뒤 실패하면 직전 project를 다시 열고 visible
-  activation notice를 보인다. non-empty invalid project는 절대 bootstrap/fallback으로
-  덮지 않는다.
-- 같은 paired `.ntdr`을 PNG 또는 project path로 다시 활성화하면 storage identity가
-  같다고 판정해 reopen하지 않는다. 따라서 competing writer가 생기지 않는다.
-- pipe 전달 실패는 secondary process failure다. secondary가 독자 untitled/project
-  writer로 fallback하지 않는다.
+- Windows 개발판은 실행할 때마다 독립된 편집 창을 연다. 새 그림·열기·최근 그림은 현재 문서를 교체하지 않는다.
+- 잠금 단위는 앱이 아니라 프로젝트다. 이미 편집 중인 `.ntdr` 또는 그 짝인 `.png`를 명시적으로 열면 잠금을 알리고 원본을 수정하지 않는다. 경로 없이 시작했을 때만, 이어 열 최근 그림이 사용 중이면 Sketchbook에 별도 그림을 만든다.
 - 현재 `NAYATI_PROJECT_PATH` 환경변수는 probe 호환용으로만 유지하고 정상 positional
   activation보다 우선하지 않는다.
 
-2026-09-03 설치판 프로세스 acceptance에서는 `sprint1-check.ntdr`을 연 primary가
+이전 단일 인스턴스 방식의 2026-09-03 설치판 acceptance에서는 `sprint1-check.ntdr`을 연 primary가
 살아 있는 동안 별도 실행으로 `player.ntdr`을 전달했다. secondary는 code 0으로
 종료했고 primary PID 하나만 유지됐으며, CLI에서 첫 project는 즉시 다시 열리고 전달
 대상만 `Locked`로 거부됐다. 이는 IPC와 writer lock 교체 증거다. Explorer의 실제

@@ -4,6 +4,7 @@
 //! Pass `--require-render-worker` when accepting the render-thread implementation.
 //! `--repeat-startup` imports a zero-byte paired PNG, saves one synthetic stroke,
 //! and reopens it twelve times. Timeout evidence precedes exact-child cleanup.
+//! `--concurrent-launches` probes no-argument open of a free and a busy recent drawing.
 
 #[cfg(not(windows))]
 fn main() {
@@ -35,8 +36,7 @@ mod windows_probe {
     use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey, TileSnapshot};
     use windows::{
         Win32::{
-            Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HWND, LPARAM, RECT, WPARAM},
-            System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
+            Foundation::{HWND, LPARAM, RECT, WPARAM},
             UI::WindowsAndMessaging::{
                 EnumChildWindows, EnumWindows, GetClassNameW, GetClientRect, GetParent,
                 GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
@@ -45,7 +45,7 @@ mod windows_probe {
                 ShowWindowAsync, WM_CLOSE, WM_NULL,
             },
         },
-        core::{BOOL, w},
+        core::BOOL,
     };
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -64,7 +64,6 @@ mod windows_probe {
         if args.get(1).is_some_and(|arg| arg == "--verify") {
             return verify(Path::new(args.get(2).ok_or("missing scratch directory")?));
         }
-        ensure_no_primary()?;
         let executable = desktop_binary()?;
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let output = std::env::current_dir()?
@@ -78,6 +77,9 @@ mod windows_probe {
         );
         if args.iter().any(|arg| arg == "--repeat-startup") {
             return repeated_startup(&executable, &output.join("repeated-startup"));
+        }
+        if args.iter().any(|arg| arg == "--concurrent-launches") {
+            return concurrent_launches(&executable, &output.join("concurrent-launches"));
         }
         let resize = output.join("resize-close");
         seed(&resize)?;
@@ -102,29 +104,6 @@ mod windows_probe {
                 .join("nyatidraw-gpui-desktop.exe")
         };
         Ok(path.canonicalize()?)
-    }
-
-    fn ensure_no_primary() -> Result<()> {
-        // SAFETY: read-only open of the app's fixed local-session mutex. Never
-        // launch a secondary which could route a scratch path into a user's app.
-        match unsafe {
-            OpenMutexW(
-                SYNCHRONIZATION_SYNCHRONIZE,
-                false,
-                w!("Local\\NyatiDraw.SingleInstance.v1"),
-            )
-        } {
-            Ok(handle) => {
-                unsafe { CloseHandle(handle) }?;
-                Err("existing NyatiDraw primary; close it before acceptance".into())
-            }
-            Err(error)
-                if error.code() == windows::core::HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
-        }
     }
 
     fn tree() -> LayerTree {
@@ -295,6 +274,55 @@ mod windows_probe {
         Ok(())
     }
 
+    fn concurrent_launches(executable: &Path, directory: &Path) -> Result<()> {
+        seed(directory)?;
+        let mut first = Desktop::start(executable, directory, "first")?;
+        first.until(FIRST_PRESENT)?;
+        first.post_close(first.window()?)?;
+        first.success()?;
+
+        let mut resumed = Desktop::launch(executable, directory, "free-recent", None)?;
+        resumed.until("event=project-open mode=durable-reopened")?;
+        if !resumed.seen.iter().any(|line| {
+            line.contains("event=project-open mode=durable-reopened") && line.contains(PROJECT)
+        }) {
+            return Err("no-argument launch did not reopen the previous drawing".into());
+        }
+        resumed.until(FIRST_PRESENT)?;
+
+        let mut fallback = Desktop::launch(executable, directory, "busy-recent", None)?;
+        fallback.until("event=project-busy-new-drawing")?;
+        fallback.until(FIRST_PRESENT)?;
+        responsive(resumed.window()?)?;
+        resumed.post_close(resumed.window()?)?;
+        resumed.success()?;
+        responsive(fallback.window()?)?;
+        fallback.post_close(fallback.window()?)?;
+        fallback.success()?;
+
+        let mut drawing = None;
+        for entry in fs::read_dir(directory.join("Sketchbook"))? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "ntdr")
+                && drawing.replace(path).is_some()
+            {
+                return Err("busy launch created more than one Sketchbook drawing".into());
+            }
+        }
+        let drawing = drawing.ok_or("busy launch did not create a Sketchbook drawing")?;
+        if fs::metadata(&drawing)?.len() == 0 {
+            return Err("busy launch left its Sketchbook drawing uninitialized".into());
+        }
+        ProjectDb::open(&drawing)?;
+        separate_verify(directory)?;
+        println!(
+            "window-lifecycle concurrent-launches=passed free_recent=reopened busy_recent=new-sketchbook drawings=independent original_artwork=exact"
+        );
+        Ok(())
+    }
+
     fn resize_case(executable: &Path, directory: &Path) -> Result<()> {
         let mut app = Desktop::start(executable, directory, "cycles")?;
         app.until(FIRST_PRESENT)?;
@@ -454,20 +482,32 @@ mod windows_probe {
 
     impl Desktop {
         fn start(executable: &Path, directory: &Path, label: &str) -> Result<Self> {
-            ensure_no_primary()?;
+            let project = directory.join(PROJECT);
+            let project = if label == "zero-byte-seed" {
+                project.with_extension("png")
+            } else {
+                project
+            };
+            Self::launch(executable, directory, label, Some(&project))
+        }
+
+        fn launch(
+            executable: &Path,
+            directory: &Path,
+            label: &str,
+            project: Option<&Path>,
+        ) -> Result<Self> {
             let mut command = Command::new(executable);
             for (name, _) in std::env::vars_os() {
                 if name.to_string_lossy().starts_with("NAYATI_") {
                     command.env_remove(name);
                 }
             }
+            if let Some(project) = project {
+                command.arg(project);
+            }
             command
                 .env("NAYATI_LAYOUT_PATH", directory.join("layout.state"))
-                .arg(if label == "zero-byte-seed" {
-                    directory.join(PROJECT).with_extension("png")
-                } else {
-                    directory.join(PROJECT)
-                })
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             if label == "zero-byte-seed" {

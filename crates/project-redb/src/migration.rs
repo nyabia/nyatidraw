@@ -42,13 +42,16 @@ impl Drop for Staging {
 /// Fails for locked/invalid sources, existing destinations, unsupported tables,
 /// changed records, invalid project graphs or unavailable no-clobber publication.
 pub fn migrate_legacy_copy(source: &Path, target: &Path) -> Result<(), ProjectOpenError> {
-    migrate_inner(source, target, false, || Ok(()))
+    migrate_inner(source, target, false, None, || Ok(()))
 }
 
 // Temporary alpha compatibility. Remove this function/module and the legacy
 // dependency together once pre-redb4 alpha files are no longer supported.
-pub(super) fn upgrade_alpha_in_place(path: &Path) -> Result<(), ProjectOpenError> {
-    migrate_inner(path, path, true, || Ok(()))
+pub(super) fn upgrade_alpha_in_place(
+    path: &Path,
+    expected: Option<&same_file::Handle>,
+) -> Result<(), ProjectOpenError> {
+    migrate_inner(path, path, true, expected, || Ok(()))
 }
 
 // Keep the ordered conversion/publication sequence together for auditing.
@@ -57,6 +60,7 @@ fn migrate_inner(
     source: &Path,
     target: &Path,
     replace_alpha: bool,
+    expected: Option<&same_file::Handle>,
     before_publish: impl FnOnce() -> Result<(), ProjectOpenError>,
 ) -> Result<(), ProjectOpenError> {
     let io = |error: String| ProjectOpenError::Io {
@@ -95,18 +99,26 @@ fn migrate_inner(
         // byte-range lock below serializes cooperating DB openers/converters.
         options.share_mode(if replace_alpha { 5 } else { 1 });
     }
-    let mut input = options.open(source).map_err(|error| ProjectOpenError::Io {
-        path: source.to_owned(),
-        message: error.to_string(),
-    })?;
+    let source_io = |error| super::locked_file::io_error(source, error);
+    let mut input = options.open(source).map_err(source_io)?;
     if replace_alpha {
         input.try_lock()
     } else {
         input.try_lock_shared()
     }
-    .map_err(|_| ProjectOpenError::Locked {
-        path: source.to_owned(),
-    })?;
+    .map_err(|error| super::locked_file::lock_error(source, error))?;
+    let identity =
+        same_file::Handle::from_file(input.try_clone().map_err(source_io)?).map_err(source_io)?;
+    if expected.is_some_and(|handle| *handle != identity)
+        || identity != same_file::Handle::from_path(source).map_err(source_io)?
+    {
+        if replace_alpha {
+            return Ok(()); // The caller must validate the newly published project.
+        }
+        return Err(source_io(std::io::Error::other(
+            "source changed during migration",
+        )));
+    }
     if !input.metadata().map_err(|e| io(e.to_string()))?.is_file() {
         return Err(io("source must be a regular file".into()));
     }
@@ -152,7 +164,7 @@ fn migrate_inner(
     fs::rename(&rebuilt, &copy).map_err(|e| io(e.to_string()))?;
     // Validate all persisted artwork/metadata without trimming >128 histories
     // during conversion. The normal editor's retention policy is separate.
-    let validated = ProjectDb::open_inner(&copy, false)?;
+    let (validated, _, _) = ProjectDb::open_inner(&copy, false, || Ok(()))?;
     if current_digest(validated.db.begin_read().map_err(|e| io(e.to_string()))?).map_err(&io)?
         != before
     {
@@ -665,9 +677,9 @@ pub(super) mod tests {
                 }
             };
             if std::env::var(CHILD_STAGE).unwrap() == "before" {
-                migrate_inner(&source, &source, true, pause).unwrap();
+                migrate_inner(&source, &source, true, None, pause).unwrap();
             } else {
-                upgrade_alpha_in_place(&source).unwrap();
+                upgrade_alpha_in_place(&source, None).unwrap();
                 pause().unwrap();
             }
             unreachable!();
@@ -753,11 +765,11 @@ pub(super) mod tests {
                 message: "injected before publication".into(),
             })
         };
-        assert!(migrate_inner(&source, &target, false, failure).is_err());
+        assert!(migrate_inner(&source, &target, false, None, failure).is_err());
         assert!(!target.exists());
         assert!(fs::read(&source).unwrap() == original);
         assert!(
-            migrate_inner(&source, &target, false, || {
+            migrate_inner(&source, &target, false, None, || {
                 fs::write(&target, b"other artwork").unwrap();
                 Ok(())
             })
@@ -774,7 +786,10 @@ pub(super) mod tests {
         drop(ProjectDb::open(&target).unwrap());
         assert!(fs::read(&source).unwrap() == original);
         // Opening now performs the same validated upgrade automatically.
+        let previous_identity = same_file::Handle::from_path(&source).unwrap();
         drop(ProjectDb::open(&source).unwrap());
+        upgrade_alpha_in_place(&source, Some(&previous_identity)).unwrap();
+        drop(previous_identity);
         remove_verified_backup(&source, &original);
         drop(ProjectDb::open(&source).unwrap()); // Must not create a second backup.
         for path in [&native, &source, &target] {

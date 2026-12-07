@@ -3,7 +3,7 @@
 문서 기준 시각: 2026-09-08T21:24:30+09:00
 
 Date: 2026-09-08
-Status: Accepted
+Status: Superseded by [ADR-0067: 그림별 편집 창과 쓰기 잠금](ADR-0067-document-windows.md)
 
 ## Problem
 

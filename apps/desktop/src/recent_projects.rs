@@ -1,17 +1,15 @@
 use std::{
     ffi::OsString,
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, Read},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
 };
 
 const MAGIC: &[u8; 8] = b"NYREC001";
 const MAX_PROJECTS: usize = 20;
 const MAX_PATH_UNITS: usize = 32_768;
 const MAX_BYTES: u64 = 8 + 2 + (4 + MAX_PATH_UNITS as u64 * 2) * MAX_PROJECTS as u64;
-static RECENT: OnceLock<Mutex<Result<Vec<PathBuf>, String>>> = OnceLock::new();
 
 fn settings_path() -> Option<PathBuf> {
     if cfg!(test) {
@@ -20,20 +18,11 @@ fn settings_path() -> Option<PathBuf> {
     crate::layout_store::settings_path().map(|path| path.with_extension("recent"))
 }
 
-fn cache() -> &'static Mutex<Result<Vec<PathBuf>, String>> {
-    RECENT.get_or_init(|| {
-        Mutex::new(settings_path().map_or_else(
-            || Ok(Vec::new()),
-            |path| load(&path).map_err(|error| error.to_string()),
-        ))
-    })
-}
-
 pub(crate) fn list() -> Result<Vec<PathBuf>, String> {
-    cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    settings_path().map_or_else(
+        || Ok(Vec::new()),
+        |path| load(&path).map_err(|error| error.to_string()),
+    )
 }
 
 pub(crate) fn last_existing() -> Option<PathBuf> {
@@ -51,7 +40,20 @@ pub(crate) fn record_opened(path: PathBuf) -> Result<(), String> {
         return Ok(());
     };
     let path = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
-    let mut paths = list()?;
+    let parent = settings
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(settings.with_extension("recent.lock"))
+        .map_err(|error| error.to_string())?;
+    lock.lock().map_err(|error| error.to_string())?;
+    let mut paths = load(&settings).map_err(|error| error.to_string())?;
     if paths.first() == Some(&path) {
         return Ok(());
     }
@@ -63,9 +65,6 @@ pub(crate) fn record_opened(path: PathBuf) -> Result<(), String> {
         &encode(&paths).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    *cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Ok(paths);
     Ok(())
 }
 

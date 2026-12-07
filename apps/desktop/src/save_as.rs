@@ -1,11 +1,10 @@
 //! Closed-database Save As. This code never replaces an existing destination.
-use std::os::windows::fs::OpenOptionsExt as _;
 use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
 };
 
-use nyatidraw_project_redb::ProjectDb;
+use nyatidraw_project_redb::{LockedProjectFile, ProjectDb};
 
 pub(crate) fn validate_target(path: &Path) -> Result<(), String> {
     if !path
@@ -40,15 +39,10 @@ impl Drop for Staging {
 }
 
 /// Caller must first drain and destroy the source's writer and export worker.
-/// An OS read handle then excludes new writers during the byte-for-byte copy.
+/// The window retains the original file's lock from open through publication.
 /// Complete immutable history branches are retained, not just the visible head.
-pub(crate) fn copy_closed_project(source: &Path, target: &Path) -> Result<(), String> {
+pub(crate) fn copy_closed_project(source: &LockedProjectFile, target: &Path) -> Result<(), String> {
     validate_target(target)?;
-    let mut options = OpenOptions::new();
-    options.read(true).share_mode(1); // FILE_SHARE_READ: excludes writers and deletion.
-    let mut source_file = options
-        .open(source)
-        .map_err(|error| format!("원본 잠금: {error}"))?;
     let sequence = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?
@@ -66,11 +60,13 @@ pub(crate) fn copy_closed_project(source: &Path, target: &Path) -> Result<(), St
         .create_new(true)
         .open(&project)
         .map_err(|error| error.to_string())?;
-    std::io::copy(&mut source_file, &mut copied)
+    source
+        .copy_closed_to(&mut copied)
         .map_err(|error| format!("프로젝트 복사: {error}"))?;
     copied.sync_all().map_err(|error| error.to_string())?;
     drop(copied);
-    let database = ProjectDb::open(&project).map_err(|error| format!("복사본 검증: {error}"))?;
+    let (database, _publication_lock, _) = ProjectDb::open_owned(&project, || Ok(()))
+        .map_err(|error| format!("복사본 검증: {error}"))?;
     let reopened = database
         .load_reopened()
         .map_err(|error| error.to_string())?;
@@ -120,20 +116,71 @@ pub(crate) fn copy_closed_project(source: &Path, target: &Path) -> Result<(), St
         .open(&png)
         .and_then(|file| file.sync_all())
         .map_err(|error| error.to_string())?;
-    // No replacement operation: hard_link atomically refuses all collisions.
-    // Publish PNG first: an exposed project always has its rendered sibling.
-    // A crash/late collision may leave a complete PNG; never delete a final
-    // destination, which another process could already have adopted.
-    fs::hard_link(&png, target.with_extension("png"))
-        .map_err(|error| format!("PNG 게시 실패 (원본 유지): {error}"))?;
-    fs::hard_link(&project, target)
-        .map_err(|error| format!("프로젝트 게시 실패 (완료된 PNG는 유지): {error}"))?;
+    publish_pair(&project, &png, target)
+}
+
+fn publish_pair(project: &Path, png: &Path, target: &Path) -> Result<(), String> {
+    // Claim the project name with the locked, complete file before touching
+    // its paired PNG. Never roll back a published file another app may adopt.
+    fs::hard_link(project, target)
+        .map_err(|error| format!("프로젝트 게시 실패 (원본 및 대상 유지): {error}"))?;
+    fs::hard_link(png, target.with_extension("png"))
+        .map_err(|error| format!("PNG 게시 실패 (원본과 프로젝트 복사본 유지): {error}"))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_save_as_collisions_never_publish_into_another_open_pair() {
+        let directory = std::env::temp_dir().join(format!(
+            "nyatidraw-publish-{}-{}",
+            std::process::id(),
+            crate::native_canvas::system_timestamp_ns()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let copy = directory.join("staged.ntdr");
+        let png = copy.with_extension("png");
+        let target = directory.join("contested.ntdr");
+        let (db, publication_lock, _) = ProjectDb::open_owned(&copy, || Ok(())).unwrap();
+        let canvas = nyatidraw_api::CanvasSpec {
+            width_px: 33,
+            ..Default::default()
+        };
+        db.persist_canvas_spec(canvas).unwrap();
+        drop(db);
+        fs::write(&png, b"staged export").unwrap();
+        let other = ProjectDb::open(&target).unwrap();
+        assert!(publish_pair(&copy, &png, &target).is_err());
+        assert!(!target.with_extension("png").exists());
+        assert_eq!(
+            other.load_canvas_spec().unwrap(),
+            nyatidraw_api::CanvasSpec::DEFAULT
+        );
+        drop(other);
+        fs::remove_file(&target).unwrap();
+        fs::write(target.with_extension("png"), b"other artist's export").unwrap();
+        assert!(publish_pair(&copy, &png, &target).is_err());
+        assert!(matches!(
+            ProjectDb::open(&target),
+            Err(nyatidraw_project::ProjectOpenError::Locked { .. })
+        ));
+        drop(publication_lock);
+        assert_eq!(
+            ProjectDb::open(&target)
+                .unwrap()
+                .load_canvas_spec()
+                .unwrap(),
+            canvas
+        );
+        assert_eq!(
+            fs::read(target.with_extension("png")).unwrap(),
+            b"other artist's export"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn save_as_never_overwrites_collisions_and_accepts_untouched_documents() {
@@ -149,7 +196,7 @@ mod tests {
         ));
         fs::create_dir(&directory).unwrap();
         let source = directory.join("source.ntdr");
-        let database = ProjectDb::open(&source).unwrap();
+        let (database, owner, _) = ProjectDb::open_owned(&source, || Ok(())).unwrap();
         database
             .persist_canvas_spec(nyatidraw_api::CanvasSpec {
                 width_px: 16,
@@ -164,7 +211,8 @@ mod tests {
             .persist_active_layer(nyatidraw_api::LayerId(23))
             .unwrap();
         drop(database); // Untouched project deliberately has no layer metadata.
-        let original = fs::read(&source).unwrap();
+        let mut original = Vec::new();
+        owner.copy_closed_to(&mut original).unwrap();
         for (index, extension, bytes) in [
             (0, "ntdr", b"invalid".as_slice()),
             (1, "ntdr", b"".as_slice()),
@@ -173,13 +221,14 @@ mod tests {
             let target = directory.join(format!("case-{index}.ntdr"));
             let collision = target.with_extension(extension);
             fs::write(&collision, bytes).unwrap();
-            assert!(copy_closed_project(&source, &target).is_err());
+            assert!(copy_closed_project(&owner, &target).is_err());
             assert_eq!(fs::read(&collision).unwrap(), bytes);
-            assert_eq!(fs::read(&source).unwrap(), original);
             fs::remove_file(collision).unwrap();
         }
         let target = directory.join("untouched.ntdr");
-        copy_closed_project(&source, &target).unwrap();
+        copy_closed_project(&owner, &target).unwrap();
+        drop(owner);
+        assert_eq!(fs::read(&source).unwrap(), original);
         let reopened = ProjectDb::open(&target).unwrap();
         assert!(reopened.load_reopened().unwrap().is_none());
         assert_eq!(

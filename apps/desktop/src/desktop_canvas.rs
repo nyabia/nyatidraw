@@ -46,7 +46,6 @@ use crate::{
     live_ink::{CanvasViewportSnapshot, CloseStatus, LiveInkBridge},
     native_canvas::SharedGpuCanvas,
     render_host::{Geometry, RenderHost, RenderLifetime},
-    single_instance::{ActivationInbox, PrimaryInstance},
 };
 
 mod composition_surface;
@@ -55,7 +54,6 @@ mod picker_overlay;
 mod present_trace;
 
 const WM_NAYATI_REDRAW: u32 = WM_APP + 0x4e1;
-// 0x4e2 belongs to the single-instance activation inbox.
 const WM_NAYATI_CLOSE: u32 = WM_APP + 0x4e3;
 const WM_NAYATI_REOPEN: u32 = WM_APP + 0x4e4;
 const WM_NAYATI_SAVE_AS: u32 = WM_APP + 0x4e5;
@@ -67,21 +65,16 @@ const CLOSE_TIMER: usize = 0x4e59;
 pub(crate) struct DesktopCanvasHandle {
     hwnd: HWND,
     live_ink: LiveInkBridge,
-    activation: ActivationInbox,
     lifetime: Arc<RenderLifetime>,
 }
 
 impl DesktopCanvasHandle {
-    pub(crate) fn create(
-        parent: HWND,
-        live_ink: &LiveInkBridge,
-        instance: PrimaryInstance,
-    ) -> Result<Self, String> {
+    pub(crate) fn create(parent: HWND, live_ink: &LiveInkBridge) -> Result<Self, String> {
         register_canvas_class()?;
 
         // WM_NCCREATE takes this Option exactly once. If creation later fails,
         // WM_NCDESTROY owns the taken box; if NCCREATE never ran, we still own it.
-        let mut transfer = Some(Box::new(CanvasWindowState::new(live_ink.clone(), instance)));
+        let mut transfer = Some(Box::new(CanvasWindowState::new(live_ink.clone())));
         let instance = module_instance()?;
         // SAFETY: `transfer` stays live throughout synchronous window creation.
         // The registered `canvas_wnd_proc` takes its box only at WM_NCCREATE;
@@ -115,7 +108,6 @@ impl DesktopCanvasHandle {
         let host = RenderHost::new(hwnd.0 as isize, live_ink.clone());
         state.host = Some(host.clone());
 
-        state.activation.attach_windows(parent, hwnd);
         let close = Box::into_raw(Box::new(CloseWindowState {
             child: hwnd,
             live_ink: live_ink.clone(),
@@ -175,7 +167,6 @@ impl DesktopCanvasHandle {
         Ok(Self {
             hwnd,
             live_ink: live_ink.clone(),
-            activation: state.activation.clone(),
             lifetime: Arc::new(RenderLifetime(host)),
         })
     }
@@ -304,36 +295,6 @@ impl DesktopCanvasHandle {
                 state.clear_pen_hover();
             }
         }
-    }
-
-    pub(crate) fn open_path(&self, path: std::path::PathBuf) -> Result<(), String> {
-        if self.live_ink.is_closing() {
-            return Err("저장을 마친 뒤 파일을 열어주세요".into());
-        }
-        self.activation.open_from_dialog(path)
-    }
-
-    pub(crate) fn new_drawing(&self, canvas: nyatidraw_api::CanvasSpec) -> Result<(), String> {
-        if self.live_ink.is_closing() || self.live_ink.is_saving_as() {
-            return Err("현재 저장 작업이 끝난 뒤 새 그림을 시작해주세요.".into());
-        }
-        let pixels = u64::from(canvas.width_px) * u64::from(canvas.height_px);
-        let edge_limit = wgpu::Limits::default().max_texture_dimension_2d;
-        if canvas.validate().is_err()
-            || canvas.width_px > edge_limit
-            || canvas.height_px > edge_limit
-            || pixels > nyatidraw_tiles::MAX_FLATTENED_PIXELS
-        {
-            return Err("새 그림 크기가 출력 한도를 넘거나 잘못되었습니다.".into());
-        }
-        let path = crate::sketchbook::reserve_new_drawing()?;
-        if canvas != nyatidraw_api::CanvasSpec::DEFAULT {
-            let db = nyatidraw_project_redb::ProjectDb::open(&path)
-                .map_err(|error| format!("새 그림을 준비하지 못했습니다: {error}"))?;
-            db.persist_canvas_spec(canvas)
-                .map_err(|error| format!("새 그림 크기를 저장하지 못했습니다: {error}"))?;
-        }
-        self.open_path(path)
     }
 
     pub(crate) fn save_as(&self, path: std::path::PathBuf) -> Result<(), String> {
@@ -513,9 +474,6 @@ struct CanvasWindowState {
     overlay_hidden: bool,
     raw_mouse_hook: Option<nyatidraw_input_platform::WindowsRawMouseHook>,
     live_ink: LiveInkBridge,
-    // The HWND owns the single-instance guard for its full lifetime.
-    _instance: PrimaryInstance,
-    activation: ActivationInbox,
     viewport: WindowsViewportInput,
     mouse: WindowsMouseInput,
     touch: WindowsMouseInput,
@@ -529,8 +487,7 @@ struct CanvasWindowState {
 }
 
 impl CanvasWindowState {
-    fn new(live_ink: LiveInkBridge, instance: PrimaryInstance) -> Self {
-        let activation = instance.inbox();
+    fn new(live_ink: LiveInkBridge) -> Self {
         Self {
             dock_drag: false,
             overlay_hidden: false,
@@ -544,8 +501,6 @@ impl CanvasWindowState {
             pen_contact: None,
             pen: WindowsPenInput::new(live_ink.clone()),
             live_ink,
-            _instance: instance,
-            activation,
             host: None,
             reopening: false,
         }
@@ -591,26 +546,6 @@ impl CanvasWindowState {
             host.wake();
         }
         self.poll_close(hwnd);
-    }
-
-    fn process_activations(&mut self) {
-        while let Some(path) = self.activation.take_activation() {
-            if self.live_ink.is_closing() || self.live_ink.is_saving_as() {
-                self.live_ink.publish_activation_notice(
-                    "저장 후 종료 중입니다. 종료가 끝난 뒤 파일을 다시 열어주세요".into(),
-                );
-                continue;
-            }
-            let Some(host) = self.host.as_ref() else {
-                self.live_ink.publish_activation_notice(
-                    "캔버스가 아직 준비되지 않아 파일을 열 수 없습니다".into(),
-                );
-                return;
-            };
-            if let Err(error) = host.activate(path) {
-                self.live_ink.publish_activation_notice(error);
-            }
-        }
     }
 
     fn begin_close(&mut self, hwnd: HWND) {
@@ -961,11 +896,6 @@ unsafe extern "system" fn canvas_wnd_proc(
                 // SAFETY: invalidate this live child without synchronous paint
                 // or background erasure; WM_PAINT owns BeginPaint/EndPaint.
                 let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
-                return LRESULT(0);
-            }
-            message if message == crate::single_instance::activation_message() => {
-                state.process_activations();
-                state.render(hwnd);
                 return LRESULT(0);
             }
             WM_NAYATI_SAVE_AS => {
@@ -1899,18 +1829,6 @@ impl CanvasSurfaceRenderer {
         self.configure_surface()?;
         self.configured = true;
         Ok(())
-    }
-
-    pub(crate) fn activate_project(&mut self, path: std::path::PathBuf) -> Result<(), String> {
-        self.clear_retained_frame();
-        self.mask_present_trace.stop();
-        self.canvas.activate_project(
-            &self.device,
-            &self.queue,
-            path,
-            [self.config.width, self.config.height],
-            self.scale,
-        )
     }
 
     pub(crate) fn save_as(&mut self, path: std::path::PathBuf) -> Result<(), String> {

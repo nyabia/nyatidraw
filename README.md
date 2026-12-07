@@ -21,6 +21,7 @@ Linux/macOS 설치판·고급 텍스처/습식 브러시·벡터 기능은 후�
 - **새 그림**은 파일 이름·경로를 정하지 않고 시작합니다. **열기**는 PNG 또는 `.ntdr`를 엽니다.
 - **저장**은 프로젝트를 저장하고 같은 이름의 PNG를 옆에 내보냅니다.
   PNG 옆에 `.ntdr`가 있으면 이후 열기에서 편집 가능한 프로젝트를 우선합니다.
+- **로컬 Windows 개발판:** 새 그림을 만들거나 다른 그림을 열면 기존 그림은 원래 창에 남습니다. 같은 그림은 한 창에서만 편집할 수 있습니다. `player.png`와 옆의 `player.ntdr`은 같은 그림입니다.
 - 새 알파판을 받으면 **저장 후 업데이트**로 적용하고 현재 그림을 다시 엽니다.
   다운로드 실패 시 기존 앱은 계속 사용할 수 있습니다.
 
@@ -36,7 +37,7 @@ Linux/macOS 설치판·고급 텍스처/습식 브러시·벡터 기능은 후�
 - 무한 작업공간 좌표와 출력 페이지 crop
 - sparse signed tiles, raster layer/group, undo/history
 - `.ntdr` 저장·재실행·복구 ([저장 형식](docs/project-format.md))
-- colocated PNG import/export와 single-instance activation
+- 같은 폴더의 PNG 가져오기·내보내기와 `.ntdr`별 쓰기 잠금
 - 사용자별 Windows 개발판 설치 및 `.ntdr`/PNG Open With 등록
 
 검증된 범위와 아직 미검증인 하드웨어·플랫폼 증거는

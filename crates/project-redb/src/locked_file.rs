@@ -1,0 +1,162 @@
+use std::{
+    fs::{File, OpenOptions, TryLockError},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use redb::{Database, DatabaseError, StorageBackend, backends::FileBackend};
+use same_file::Handle;
+
+use super::{ProjectDatabase, ProjectDb, ProjectOpenError};
+
+/// Exclusive ownership of the actual project file, independent of a rendering
+/// surface or redb session. No lockfile or process/profile identity is needed.
+#[derive(Debug)]
+pub struct LockedProjectFile {
+    path: PathBuf,
+    backend: Arc<FileBackend>,
+}
+
+// redb closes each database session; the file lock must instead survive until
+// both the window and its last durable writer release the same file handle.
+#[derive(Debug)]
+struct SessionBackend(Arc<FileBackend>);
+
+impl StorageBackend for SessionBackend {
+    fn len(&self) -> io::Result<u64> {
+        self.0.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        self.0.read(offset, out)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.0.set_len(len)
+    }
+    fn sync_data(&self) -> io::Result<()> {
+        self.0.sync_data()
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write(offset, data)
+    }
+}
+
+pub(super) fn io_error(path: &Path, error: io::Error) -> ProjectOpenError {
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(32 | 33)) {
+        return ProjectOpenError::Locked { path: path.into() };
+    }
+    ProjectOpenError::Io {
+        path: path.into(),
+        message: error.to_string(),
+    }
+}
+
+pub(super) fn lock_error(path: &Path, error: TryLockError) -> ProjectOpenError {
+    match error {
+        TryLockError::WouldBlock => ProjectOpenError::Locked { path: path.into() },
+        TryLockError::Error(error) => io_error(path, error),
+    }
+}
+
+impl LockedProjectFile {
+    pub(super) fn acquire(
+        path: &Path,
+        create: bool,
+        validated: Option<&Handle>,
+    ) -> Result<Option<Self>, ProjectOpenError> {
+        let io = |error| io_error(path, error);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .open(path)
+            .map_err(io)?;
+        let identity = Handle::from_file(file.try_clone().map_err(io)?).map_err(io)?;
+        let backend = FileBackend::new(file).map_err(|error| match error {
+            DatabaseError::DatabaseAlreadyOpen => ProjectOpenError::Locked { path: path.into() },
+            error => ProjectOpenError::Io {
+                path: path.into(),
+                message: error.to_string(),
+            },
+        })?;
+        let current = Handle::from_file(File::open(path).map_err(io)?).map_err(io)?;
+        if current != identity || validated.is_some_and(|handle| *handle != identity) {
+            return Ok(None); // A migration published a different inode during open.
+        }
+        // redb 4.2 permits unlocked FileBackend instances on unsupported filesystems.
+        // An independent handle must actually be excluded before any writer starts.
+        match current.as_file().try_lock_shared() {
+            Err(TryLockError::WouldBlock) => (),
+            Err(TryLockError::Error(error)) => return Err(io(error)),
+            Ok(()) => {
+                return Err(io(io::Error::other(
+                    "exclusive project locking is not enforced on this filesystem",
+                )));
+            }
+        }
+        Ok(Some(Self {
+            path: path.into(),
+            backend: Arc::new(backend),
+        }))
+    }
+
+    pub(super) fn empty(&self) -> Result<bool, ProjectOpenError> {
+        self.backend
+            .len()
+            .map(|length| length == 0)
+            .map_err(|error| io_error(&self.path, error))
+    }
+
+    fn require_closed(&self) -> io::Result<()> {
+        if Arc::strong_count(&self.backend) == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::other("project writer is still active"))
+        }
+    }
+
+    pub(super) fn database(&mut self) -> Result<ProjectDb, ProjectOpenError> {
+        self.require_closed()
+            .map_err(|error| io_error(&self.path, error))?;
+        let db = Database::builder()
+            .create_with_backend(SessionBackend(self.backend.clone()))
+            .map_err(|error| ProjectOpenError::Io {
+                path: self.path.clone(),
+                message: error.to_string(),
+            })?;
+        Ok(ProjectDb {
+            db: ProjectDatabase::Writable(db),
+            path: self.path.clone(),
+        })
+    }
+
+    /// Reopens the same initialized file without releasing its ownership.
+    /// # Errors
+    /// Fails if the previous writer has not closed or the project is invalid.
+    pub fn reopen(&mut self) -> Result<ProjectDb, ProjectOpenError> {
+        let db = self.database()?;
+        db.validate_existing()?;
+        Ok(db)
+    }
+
+    /// Streams a fully closed redb image through the original locked handle.
+    /// # Errors
+    /// Refuses live database copies and propagates all source/destination errors.
+    pub fn copy_closed_to(&self, destination: &mut impl Write) -> io::Result<()> {
+        self.require_closed()?;
+        let length = self.backend.len()?;
+        let mut buffer = [0; 16 * 1024];
+        let mut offset = 0;
+        while offset < length {
+            let size = usize::try_from(length - offset)
+                .unwrap_or(usize::MAX)
+                .min(buffer.len());
+            self.backend.read(offset, &mut buffer[..size])?;
+            destination.write_all(&buffer[..size])?;
+            offset += size as u64;
+        }
+        Ok(())
+    }
+}

@@ -9,6 +9,8 @@ mod canvas_history;
 mod editor_state;
 mod history_retention;
 mod layer_history;
+mod locked_file;
+pub use locked_file::LockedProjectFile;
 mod masks;
 #[cfg(test)]
 mod masks_tests;
@@ -185,98 +187,115 @@ impl ProjectDb {
     /// marked project whose committed graph fails validation, and `Io` for
     /// storage failures.
     pub fn open(path: &Path) -> Result<Self, ProjectOpenError> {
-        Self::open_inner(path, true)
+        Self::open_owned(path, || Ok(())).map(|(db, _, _)| db)
     }
 
-    fn open_inner(path: &Path, allow_retention: bool) -> Result<Self, ProjectOpenError> {
-        let mode = open_mode(path)?;
-        if mode == OpenMode::OpenExisting {
-            match redb::ReadOnlyDatabase::open(path) {
-                Ok(db) => {
-                    let check = Self {
-                        db: ProjectDatabase::Validation(db),
-                        path: path.to_owned(),
-                    };
-                    check.validate_existing()?;
+    /// Opens and retains exclusive ownership independently of the database
+    /// session. `prepare` runs only for a locked, exactly empty file and before
+    /// any redb initialization, so failed imports never mask their source PNG.
+    /// # Errors
+    /// Returns the same errors as [`Self::open`] or the initializer's error.
+    pub fn open_owned<T>(
+        path: &Path,
+        prepare: impl FnOnce() -> Result<T, ProjectOpenError>,
+    ) -> Result<(Self, LockedProjectFile, Option<T>), ProjectOpenError> {
+        Self::open_inner(path, true, prepare)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_inner<T>(
+        path: &Path,
+        allow_retention: bool,
+        prepare: impl FnOnce() -> Result<T, ProjectOpenError>,
+    ) -> Result<(Self, LockedProjectFile, Option<T>), ProjectOpenError> {
+        loop {
+            let mode = open_mode(path)?;
+            let validated = (mode == OpenMode::OpenExisting)
+                .then(|| same_file::Handle::from_path(path))
+                .transpose()
+                .map_err(|error| locked_file::io_error(path, error))?;
+            if mode == OpenMode::OpenExisting {
+                match redb::ReadOnlyDatabase::open(path) {
+                    Ok(db) => {
+                        let check = Self {
+                            db: ProjectDatabase::Validation(db),
+                            path: path.to_owned(),
+                        };
+                        check.validate_existing()?;
+                        #[cfg(feature = "legacy-migration")]
+                        if allow_retention && migration::needs_repack(&check)? {
+                            drop(check);
+                            migration::upgrade_alpha_in_place(path, validated.as_ref())?;
+                            continue;
+                        }
+                    }
                     #[cfg(feature = "legacy-migration")]
-                    if allow_retention && migration::needs_repack(&check)? {
-                        drop(check);
-                        migration::upgrade_alpha_in_place(path)?;
-                        return Self::open_inner(path, allow_retention);
+                    Err(DatabaseError::UpgradeRequired(_)) => {
+                        migration::upgrade_alpha_in_place(path, validated.as_ref())?;
+                        continue;
+                    }
+                    // A crash may require redb to repair its allocator. Its normal
+                    // writer path below retains the existing recovery semantics.
+                    Err(DatabaseError::RepairAborted) => {}
+                    Err(DatabaseError::DatabaseAlreadyOpen) => {
+                        return Err(ProjectOpenError::Locked {
+                            path: path.to_owned(),
+                        });
+                    }
+                    #[cfg(not(feature = "legacy-migration"))]
+                    Err(DatabaseError::UpgradeRequired(_)) => {
+                        return Err(ProjectOpenError::LegacyContainer {
+                            path: path.to_owned(),
+                        });
+                    }
+                    Err(DatabaseError::Storage(redb::StorageError::Io(error)))
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                        ) || cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) =>
+                    {
+                        return Err(locked_file::io_error(path, error));
+                    }
+                    Err(_) => {
+                        return Err(ProjectOpenError::InvalidNonEmpty {
+                            path: path.to_owned(),
+                        });
                     }
                 }
-                #[cfg(feature = "legacy-migration")]
-                Err(DatabaseError::UpgradeRequired(_)) => {
-                    migration::upgrade_alpha_in_place(path)?;
-                    return Self::open_inner(path, allow_retention);
-                }
-                // A crash may require redb to repair its allocator. Its normal
-                // writer path below retains the existing recovery semantics.
-                Err(DatabaseError::RepairAborted) => {}
-                Err(DatabaseError::DatabaseAlreadyOpen) => {
-                    return Err(ProjectOpenError::Locked {
-                        path: path.to_owned(),
-                    });
-                }
-                #[cfg(not(feature = "legacy-migration"))]
-                Err(DatabaseError::UpgradeRequired(_)) => {
-                    return Err(ProjectOpenError::LegacyContainer {
-                        path: path.to_owned(),
-                    });
-                }
-                Err(_) => {
-                    return Err(ProjectOpenError::InvalidNonEmpty {
-                        path: path.to_owned(),
-                    });
-                }
             }
-        }
-        let db = match mode {
-            OpenMode::Initialize => Database::create(path).map_err(|error| match error {
-                DatabaseError::DatabaseAlreadyOpen => ProjectOpenError::Locked {
-                    path: path.to_owned(),
-                },
-                error => ProjectOpenError::Io {
-                    path: path.to_owned(),
-                    message: error.to_string(),
-                },
-            })?,
-            OpenMode::OpenExisting => Database::open(path).map_err(|error| match error {
-                DatabaseError::UpgradeRequired(_) => ProjectOpenError::LegacyContainer {
-                    path: path.to_owned(),
-                },
-                DatabaseError::DatabaseAlreadyOpen => ProjectOpenError::Locked {
-                    path: path.to_owned(),
-                },
-                _ => ProjectOpenError::InvalidNonEmpty {
-                    path: path.to_owned(),
-                },
-            })?,
-        };
-        let mut this = Self {
-            db: ProjectDatabase::Writable(db),
-            path: path.to_owned(),
-        };
-        if mode == OpenMode::Initialize {
-            this.write_marker()?;
-            // Only a newly initialized, tiny metadata-only DB is compacted.
-            // redb can otherwise retain a ~1MiB first-transaction allocation.
-            // Never run this on ordinary Save/Open/Close of existing artwork.
-            if let ProjectDatabase::Writable(db) = &mut this.db {
-                db.compact().map_err(|error| ProjectOpenError::Io {
-                    path: path.to_owned(),
-                    message: error.to_string(),
-                })?;
+            let initialize = mode == OpenMode::Initialize;
+            let Some(mut file) = LockedProjectFile::acquire(path, initialize, validated.as_ref())?
+            else {
+                continue;
+            };
+            if initialize != file.empty()? {
+                continue;
             }
-        } else {
+            if initialize {
+                let prepared = prepare()?;
+                let mut this = file.database()?;
+                this.write_marker()?;
+                // Only a newly initialized, tiny metadata-only DB is compacted.
+                // redb can otherwise retain a ~1MiB first-transaction allocation.
+                // Never run this on ordinary Save/Open/Close of existing artwork.
+                if let ProjectDatabase::Writable(db) = &mut this.db {
+                    db.compact().map_err(|error| ProjectOpenError::Io {
+                        path: path.to_owned(),
+                        message: error.to_string(),
+                    })?;
+                }
+                return Ok((this, file, Some(prepared)));
+            }
+            let this = file.database()?;
             this.validate_existing()?;
             // The read-only preflight can defer to writable crash recovery.
             // Once repaired and validated, apply the same one-time alpha repack.
             #[cfg(feature = "legacy-migration")]
             if allow_retention && migration::needs_repack(&this)? {
                 drop(this);
-                migration::upgrade_alpha_in_place(path)?;
-                return Self::open_inner(path, allow_retention);
+                drop(file);
+                migration::upgrade_alpha_in_place(path, validated.as_ref())?;
+                continue;
             }
             // Validate old artwork/metadata before a destructive retention
             // migration. Invalid projects must remain untouched.
@@ -290,8 +309,8 @@ impl ProjectDb {
                 this.retain_history(&transaction)?;
                 transaction.commit().map_err(|error| this.io(error))?;
             }
+            return Ok((this, file, None));
         }
-        Ok(this)
     }
 
     fn validate_existing(&self) -> Result<(), ProjectOpenError> {
@@ -1889,6 +1908,79 @@ mod tests {
     use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey};
 
     use super::*;
+
+    #[test]
+    fn empty_bootstrap_and_suspended_document_exclude_other_processes() {
+        const CHILD: &str = "NYATIDRAW_TEST_BUSY_PROJECT";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let path = PathBuf::from(path);
+            assert!(matches!(
+                ProjectDb::open(&path),
+                Err(ProjectOpenError::Locked { .. })
+            ));
+            let other = path.with_extension("other.ntdr");
+            ProjectDb::open(&other)
+                .unwrap()
+                .persist_canvas_spec(CanvasSpec {
+                    width_px: 31,
+                    ..CanvasSpec::DEFAULT
+                })
+                .unwrap();
+            return;
+        }
+        let path = temp("exclusive-bootstrap");
+        let alias = path.with_extension("alias.ntdr");
+        let compete = |path: &Path| {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tests::empty_bootstrap_and_suspended_document_exclude_other_processes"
+                    ])
+                    .env(CHILD, path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        let (db, mut owner, _) = ProjectDb::open_owned(&path, || {
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+            compete(&path);
+            Ok(())
+        })
+        .unwrap();
+        let canvas = CanvasSpec {
+            height_px: 48,
+            ..CanvasSpec::DEFAULT
+        };
+        db.persist_canvas_spec(canvas).unwrap();
+        assert!(owner.copy_closed_to(&mut std::io::sink()).is_err());
+        drop(db); // Surface suspended: the DB is closed but the drawing isn't.
+        std::fs::hard_link(&path, &alias).unwrap();
+        compete(&alias);
+        assert_eq!(owner.reopen().unwrap().load_canvas_spec().unwrap(), canvas);
+        drop(owner);
+        assert_eq!(
+            ProjectDb::open(&alias).unwrap().load_canvas_spec().unwrap(),
+            canvas
+        );
+        for other in [
+            path.with_extension("other.ntdr"),
+            alias.with_extension("other.ntdr"),
+        ] {
+            assert_eq!(
+                ProjectDb::open(&other)
+                    .unwrap()
+                    .load_canvas_spec()
+                    .unwrap()
+                    .width_px,
+                31
+            );
+            std::fs::remove_file(other).unwrap();
+        }
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn temp(name: &str) -> PathBuf {
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);

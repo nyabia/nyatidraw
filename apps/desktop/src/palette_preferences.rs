@@ -1,7 +1,7 @@
 //! Pinned palette slots are user preferences, outside artwork and history.
 use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc::SyncSender},
     thread::JoinHandle,
@@ -65,7 +65,7 @@ impl PalettePreferences {
                         let result = path
                             .as_deref()
                             .ok_or_else(|| std::io::Error::other("palette preference path missing"))
-                            .and_then(|path| replace(path, &encode(&pins)));
+                            .and_then(|path| crate::layout_store::replace(path, &encode(&pins)));
                         let notice = result.err().map(|error| {
                             eprintln!("desktop-palette event=save-failed error={error}");
                             "고정색을 저장하지 못했습니다. 고정 상태를 다시 바꾸면 재시도합니다."
@@ -179,56 +179,4 @@ fn encode(pins: &Pins) -> Vec<u8> {
         bytes.extend(pin.unwrap_or([0; 4]));
     }
     bytes
-}
-
-fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(std::io::Error::other)?
-        .as_nanos();
-    let temporary = parent.join(format!(
-        ".nyatidraw-colors-{}-{nonce}.tmp",
-        std::process::id()
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = result.and_then(|()| replace_file(&temporary, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
-fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt as _;
-    use windows::{
-        Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        },
-        core::PCWSTR,
-    };
-    let source: Vec<_> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destination: Vec<_> = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    // SAFETY: both owned buffers are NUL-terminated and live through the call.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(source.as_ptr()),
-            PCWSTR(destination.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    }
-    .map_err(std::io::Error::other)
 }

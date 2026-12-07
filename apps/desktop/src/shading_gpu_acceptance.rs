@@ -232,17 +232,7 @@ fn actor_shading_alpha_stroke_history_and_fresh_reopen_match() {
         .unwrap();
     if let Some(path) = std::env::var_os(REOPEN) {
         let path = PathBuf::from(path);
-        let location = ProjectLocation::from_positional_path(path.with_extension("png"))
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(
-                &location,
-                ProjectLocation::Explicit { path: resolved, bootstrap_png: None }
-                    if std::fs::canonicalize(resolved).unwrap() == std::fs::canonicalize(&path).unwrap()
-            ),
-            "paired PNG activation must reopen its layered project, not bootstrap a flat image"
-        );
+        let location = ProjectLocation::from_positional_path(path.with_extension("png")).unwrap();
         {
             let (_, pixels, tree, canvas, _, sink) =
                 open_materialization_session(&location).unwrap();

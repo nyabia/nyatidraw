@@ -70,7 +70,7 @@ use nyatidraw_paint_gpu::{
     LiveStrokeDisposition, LiveStrokeToken, SignedDirtyRect,
 };
 use nyatidraw_project::{ProjectOpenError, ReopenedProject};
-use nyatidraw_project_redb::ProjectDb;
+use nyatidraw_project_redb::{LockedProjectFile, ProjectDb};
 use nyatidraw_stroke::{MAX_SAMPLES_PER_STROKE, StrokeColor, StrokeCommitError};
 use nyatidraw_tiles::{TILE_BYTE_LEN, TILE_EDGE, TileKey, TileSnapshot};
 
@@ -203,6 +203,7 @@ mod export_receipt;
 mod frame_previews;
 mod mask_probe;
 mod masks;
+mod project_open;
 mod scaled_export;
 mod sprite_export;
 mod tool_state;
@@ -441,25 +442,27 @@ pub(crate) enum ProjectLocation {
 }
 
 impl ProjectLocation {
-    fn from_environment_or_args() -> Self {
-        if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {
-            match Self::from_positional_path(path) {
-                Ok(Some(location)) => return location,
-                Ok(None) => {}
-                Err(error) => eprintln!("native-canvas event=activation-ignored error={error}"),
-            }
+    fn from_environment_or_args() -> (Self, bool) {
+        if let Some(location) = std::env::args_os()
+            .nth(1)
+            .and_then(|path| Self::from_positional_path(path.into()))
+        {
+            return (location, false);
         }
         if let Some(path) = std::env::var_os(PROJECT_PATH_ENV) {
-            return Self::Explicit {
-                path: absolute_activation_path(PathBuf::from(path)),
-                bootstrap_png: None,
-            };
+            return (
+                Self::Explicit {
+                    path: absolute_activation_path(PathBuf::from(path)),
+                    bootstrap_png: None,
+                },
+                false,
+            );
         }
 
         if let Some(path) = crate::recent_projects::last_existing()
-            && let Ok(Some(location)) = Self::from_positional_path(path)
+            && let Some(location) = Self::from_positional_path(path)
         {
-            return location;
+            return (location, true);
         }
 
         if let Some(directory) = crate::sketchbook::directory() {
@@ -468,7 +471,10 @@ impl ProjectLocation {
                 // visible; do not silently fall back to a disposable document.
                 eprintln!("native-canvas event=sketchbook-directory-failed error={error}");
             }
-            return Self::from_project_path(directory.join("작업 중.ntdr"));
+            return (
+                Self::from_project_path(directory.join("작업 중.ntdr")),
+                true,
+            );
         }
 
         let sequence = std::time::SystemTime::now()
@@ -482,7 +488,7 @@ impl ProjectLocation {
             "native-canvas event=untitled-recovery-configured path={} lifetime=canvas-runtime retention=process-exit-no-cleanup",
             path.display(),
         );
-        Self::UntitledRecovery(path)
+        (Self::UntitledRecovery(path), true)
     }
 
     fn from_project_path(path: PathBuf) -> Self {
@@ -495,50 +501,25 @@ impl ProjectLocation {
         }
     }
 
-    /// Resolves exactly the positional `.png`/`.ntdr` activation contract.
-    /// The only filesystem decision is whether an exact sibling project is
-    /// missing/empty; permission and metadata failures are not mistaken for a
-    /// missing project and therefore cannot bootstrap over user data.
-    pub(crate) fn from_positional_path(path: PathBuf) -> Result<Option<Self>, String> {
+    /// Source PNGs are decoded only after acquiring an exactly empty sibling.
+    fn from_positional_path(path: PathBuf) -> Option<Self> {
         let path = absolute_activation_path(path);
         let extension = path
             .extension()
             .map(|value| value.to_string_lossy().to_ascii_lowercase());
         match extension.as_deref() {
-            Some("ntdr") => Ok(Some(Self::from_project_path(path))),
-            Some("png") => {
-                let project = path.with_extension("ntdr");
-                let bootstrap_png = match std::fs::metadata(&project) {
-                    Ok(metadata) if metadata.len() > 0 => None,
-                    Ok(_) => Some(path),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(path),
-                    Err(error) => {
-                        return Err(format!(
-                            "activation metadata path={}: error={error}",
-                            project.display()
-                        ));
-                    }
-                };
-                Ok(Some(Self::Explicit {
-                    path: project,
-                    bootstrap_png,
-                }))
-            }
+            Some("ntdr") => Some(Self::from_project_path(path)),
+            Some("png") => Some(Self::Explicit {
+                path: path.with_extension("ntdr"),
+                bootstrap_png: Some(path),
+            }),
             _ => {
                 eprintln!(
                     "native-canvas event=activation-ignored path={} reason=unsupported-extension expected=png-or-ntdr",
                     path.display(),
                 );
-                Ok(None)
+                None
             }
-        }
-    }
-
-    fn same_storage(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Explicit { path: left, .. }, Self::Explicit { path: right, .. })
-            | (Self::UntitledRecovery(left), Self::UntitledRecovery(right)) => left == right,
-            _ => false,
         }
     }
 
@@ -560,48 +541,6 @@ impl ProjectLocation {
     }
 }
 
-/// Validates an incoming target while the current document is still live.
-/// It never creates a missing/empty `.ntdr`; the real open does so only after
-/// the current writer has been drained and released. This keeps invalid pair
-/// activation from replacing the current document.
-fn preflight_project_activation(location: &ProjectLocation) -> Result<(), String> {
-    let (path, bootstrap_png) = match location {
-        ProjectLocation::Explicit {
-            path,
-            bootstrap_png,
-        } => (path, bootstrap_png.as_ref()),
-        ProjectLocation::UntitledRecovery(path) => (path, None),
-    };
-    if let Some(source) = bootstrap_png {
-        nyatidraw_png_io::decode_png(source, LIVE_LAYER)
-            .map_err(|error| format!("png activation decode path={}: {error}", source.display()))?;
-    }
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.len() > 0 => {
-            let db = ProjectDb::open(path).map_err(|error| {
-                format!(
-                    "project activation preflight path={}: {error}: invalid-non-empty-preserved=true",
-                    path.display()
-                )
-            })?;
-            db.load_layer_tree().map_err(|error| {
-                format!("activation layer tree path={}: {error}", path.display())
-            })?;
-            db.load_canvas_spec()
-                .map_err(|error| format!("activation canvas path={}: {error}", path.display()))?;
-            db.load_reopened()
-                .map_err(|error| format!("activation history path={}: {error}", path.display()))?;
-            Ok(())
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "activation project metadata path={}: {error}",
-            path.display()
-        )),
-    }
-}
-
 fn absolute_activation_path(path: PathBuf) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(&path) {
         return canonical;
@@ -615,17 +554,11 @@ fn absolute_activation_path(path: PathBuf) -> PathBuf {
 
 type SaveAsWorker = (JoinHandle<()>, Receiver<Result<PathBuf, String>>);
 
-struct AdmissionGuard(LiveInkBridge);
-
-impl Drop for AdmissionGuard {
-    fn drop(&mut self) {
-        self.0.finish_save_as();
-    }
-}
-
 pub(crate) struct SharedGpuCanvas {
     live_ink: LiveInkBridge,
     project_location: ProjectLocation,
+    project_file: Option<Arc<LockedProjectFile>>,
+    scratch_if_busy: bool,
     state: CanvasState,
     rendered_frames: u64,
     geometry_epoch: u64,
@@ -640,15 +573,12 @@ impl SharedGpuCanvas {
     }
 
     pub(crate) fn new(live_ink: LiveInkBridge) -> Self {
-        let project_location = ProjectLocation::from_environment_or_args();
-        match &project_location {
-            ProjectLocation::Explicit { path, .. } | ProjectLocation::UntitledRecovery(path) => {
-                crate::updates::set_project_path(path.clone());
-            }
-        }
+        let (project_location, scratch_if_busy) = ProjectLocation::from_environment_or_args();
         Self {
             live_ink,
             project_location,
+            project_file: None,
+            scratch_if_busy,
             state: CanvasState::Suspended,
             rendered_frames: 0,
             geometry_epoch: 0,
@@ -656,6 +586,36 @@ impl SharedGpuCanvas {
             save_as_worker: None,
             performance_probe: None,
         }
+    }
+
+    fn open_current(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<ActiveCanvas, String> {
+        let drawing = if let Some(owner) = &mut self.project_file {
+            let file = Arc::get_mut(owner).ok_or("프로젝트 복사가 아직 끝나지 않았습니다.")?;
+            project_open::Drawing::reopen(file)?
+        } else {
+            let (drawing, file) = project_open::startup(
+                &mut self.project_location,
+                std::mem::take(&mut self.scratch_if_busy),
+                std::env::var(crate::gpui_host::NEW_CANVAS_SPEC_ENV)
+                    .ok()
+                    .as_deref(),
+                crate::sketchbook::reserve_new_drawing,
+            )?;
+            self.project_file = Some(Arc::new(file));
+            crate::updates::set_project_path(self.project_location.path().into());
+            drawing
+        };
+        ActiveCanvas::with_drawing(
+            device,
+            queue,
+            &self.live_ink,
+            &self.project_location,
+            drawing,
+        )
     }
 
     /// Creates the renderer-owned scene against a presentation host's device.
@@ -677,8 +637,10 @@ impl SharedGpuCanvas {
             adapter.name,
             adapter.device_type,
         );
-        self.state = match ActiveCanvas::new(device, queue, &self.live_ink, &self.project_location)
-        {
+        if self.live_ink.workspace_failed() {
+            return;
+        }
+        self.state = match self.open_current(device, queue) {
             Ok(canvas) => CanvasState::Active(Box::new(canvas)),
             Err(error) => {
                 eprintln!(
@@ -713,6 +675,10 @@ impl SharedGpuCanvas {
         }
         let state = std::mem::replace(&mut self.state, CanvasState::Suspended);
         let CanvasState::Active(mut canvas) = state else {
+            if self.project_file.is_none() {
+                self.live_ink.publish_close_status(CloseStatus::Ready);
+                return;
+            }
             self.publish_close_result();
             return;
         };
@@ -789,7 +755,7 @@ impl SharedGpuCanvas {
             return;
         }
         self.live_ink.reopen_after_close_failure();
-        match ActiveCanvas::new(device, queue, &self.live_ink, &self.project_location) {
+        match self.open_current(device, queue) {
             Ok(canvas) => self.state = CanvasState::Active(Box::new(canvas)),
             Err(error) => {
                 self.live_ink.publish_workspace_error(error);
@@ -834,11 +800,11 @@ impl SharedGpuCanvas {
             .persist_tool_state(canvas.drawing);
         let state = std::mem::replace(&mut self.state, CanvasState::Suspended);
         self.performance_probe.take();
-        let source = match &self.project_location {
-            ProjectLocation::Explicit { path, .. } | ProjectLocation::UntitledRecovery(path) => {
-                path.clone()
-            }
-        };
+        let source = Arc::clone(
+            self.project_file
+                .as_ref()
+                .expect("active canvas owns its file"),
+        );
         let live_ink = self.live_ink.clone();
         let (sent, received) = sync_channel(1);
         let worker = thread::Builder::new()
@@ -869,7 +835,7 @@ impl SharedGpuCanvas {
                     self.live_ink.reset_for_project_activation();
                     self.live_ink
                         .restore_export_failure_after_reopen(previous_export);
-                    match ActiveCanvas::new(device, queue, &self.live_ink, &self.project_location) {
+                    match self.open_current(device, queue) {
                         Ok(canvas) => self.state = CanvasState::Active(Box::new(canvas)),
                         Err(error) => {
                             self.live_ink.publish_workspace_error(error);
@@ -898,7 +864,6 @@ impl SharedGpuCanvas {
         if let Some((worker, _)) = self.save_as_worker.take() {
             let _ = worker.join();
         }
-        let previous = self.project_location.clone();
         // The source export has finished by this join. Keep its failure if
         // copy/open fails and the source remains the active project.
         let previous_export = self.live_ink.export_status_snapshot();
@@ -910,152 +875,49 @@ impl SharedGpuCanvas {
                 .publish_activation_notice(result.err().unwrap_or_else(|| "원본 저장 실패".into()));
             return;
         }
-        let (target, mut failure) = match result {
-            Ok(path) => (
-                ProjectLocation::Explicit {
-                    path,
-                    bootstrap_png: None,
-                },
-                None,
-            ),
-            Err(error) => (previous.clone(), Some(error)),
-        };
         self.live_ink.reset_for_project_activation();
-        match ActiveCanvas::new(device, queue, &self.live_ink, &target) {
-            Ok(canvas) => {
-                self.state = CanvasState::Active(Box::new(canvas));
-                self.project_location = target;
-            }
-            Err(error) => {
-                failure = Some(format!("복사본 열기 실패 (완료된 파일 유지): {error}"));
-                self.live_ink.reset_for_project_activation();
-                match ActiveCanvas::new(device, queue, &self.live_ink, &previous) {
-                    Ok(canvas) => self.state = CanvasState::Active(Box::new(canvas)),
-                    Err(error) => {
-                        self.state = CanvasState::Failed;
-                        self.live_ink
-                            .publish_workspace_error(format!("원본 다시 열기 실패: {error}"));
-                    }
+        let target = result.and_then(|path| {
+            let target = ProjectLocation::Explicit {
+                path,
+                bootstrap_png: None,
+            };
+            let open_copy = || {
+                let (drawing, file) = project_open::Drawing::acquire(&target, None)
+                    .map_err(project_open::describe)?;
+                let canvas =
+                    ActiveCanvas::with_drawing(device, queue, &self.live_ink, &target, drawing)?;
+                Ok::<_, String>((file, canvas))
+            };
+            let (file, canvas) = open_copy()
+                .map_err(|error| format!("저장한 복사본을 열지 못했습니다 (원본 유지): {error}"))?;
+            Ok((target, file, canvas))
+        });
+        let failure = if let Ok((target, file, canvas)) = target {
+            self.project_location = target;
+            self.project_file = Some(Arc::new(file));
+            self.state = CanvasState::Active(Box::new(canvas));
+            None
+        } else {
+            let failure = target.err();
+            self.live_ink.reset_for_project_activation();
+            match self.open_current(device, queue) {
+                Ok(canvas) => self.state = CanvasState::Active(Box::new(canvas)),
+                Err(error) => {
+                    self.state = CanvasState::Failed;
+                    self.live_ink
+                        .publish_workspace_error(format!("원본 다시 열기 실패: {error}"));
                 }
             }
-        }
-        if self.project_location.same_storage(&previous) {
             self.live_ink
                 .restore_export_failure_after_reopen(previous_export);
-        }
+            failure
+        };
         if let ProjectLocation::Explicit { path, .. } = &self.project_location {
             crate::updates::set_project_path(path.clone());
         }
         self.live_ink.finish_save_as();
         if let Some(error) = failure {
             self.live_ink.publish_activation_notice(error);
-        }
-    }
-
-    /// Replaces the durable document only on the child HWND's UI thread.
-    /// Dropping the old active canvas synchronously drains its bounded writer
-    /// FIFO and joins export work before its redb lock is released. A target
-    /// is preflighted first, and a failed post-drain open restores the prior
-    /// project rather than leaving the primary without a document.
-    pub(crate) fn activate_project(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        path: PathBuf,
-        size: [u32; 2],
-        scale: f64,
-    ) -> Result<(), String> {
-        if self.live_ink.is_saving_as() || self.live_ink.workspace_failed() {
-            return Err("저장 작업 또는 원본 저장 오류를 먼저 확인해주세요".into());
-        }
-        let target = ProjectLocation::from_positional_path(path)?
-            .ok_or_else(|| "unsupported activation extension".to_owned())?;
-        if self.project_location.same_storage(&target) {
-            println!("native-canvas event=activation-reused-current-project");
-            return Ok(());
-        }
-        preflight_project_activation(&target)?;
-        // Reuse the same atomic admission boundary as Save As so neither lane
-        // can append behind the final render/drain and disappear on reset.
-        let target_path = match &target {
-            ProjectLocation::Explicit { path, .. } | ProjectLocation::UntitledRecovery(path) => {
-                path.clone()
-            }
-        };
-        self.live_ink.queue_save_as(target_path)?;
-        self.live_ink.take_save_as();
-        let _admission = AdmissionGuard(self.live_ink.clone());
-        if let CanvasState::Active(canvas) = &mut self.state {
-            canvas.render(size[0], size[1], scale, self.geometry_epoch);
-        }
-        self.performance_probe.take();
-        let previous = self.project_location.clone();
-        println!(
-            "native-canvas event=activation-quiescing current={} target={}",
-            previous.title(),
-            target.title(),
-        );
-        // Assignment drops `ActiveCanvas` before accepting any target writer.
-        self.state = CanvasState::Suspended;
-        if self.live_ink.workspace_failed() {
-            self.state = CanvasState::Failed;
-            return Err("원본 프로젝트 저장에 실패했습니다. 원본 경로와 오류를 유지합니다".into());
-        }
-        if matches!(
-            self.live_ink.export_status_snapshot(),
-            ExportStatus::Failed { .. }
-        ) {
-            // Preserve both the source identity and its independent PNG error.
-            self.live_ink
-                .restore_export_failure_after_reopen(self.live_ink.export_status_snapshot());
-            match ActiveCanvas::new(device, queue, &self.live_ink, &previous) {
-                Ok(canvas) => self.state = CanvasState::Active(Box::new(canvas)),
-                Err(error) => {
-                    self.live_ink.publish_workspace_error(error);
-                    self.state = CanvasState::Failed;
-                }
-            }
-            return Err(
-                "원본 PNG 저장에 실패했습니다. 재시도하거나 다른 이름으로 저장해주세요".into(),
-            );
-        }
-        self.live_ink.reset_for_project_activation();
-        self.project_location = target;
-        match ActiveCanvas::new(device, queue, &self.live_ink, &self.project_location) {
-            Ok(canvas) => {
-                self.state = CanvasState::Active(Box::new(canvas));
-                if let ProjectLocation::Explicit { path, .. } = &self.project_location {
-                    crate::updates::set_project_path(path.clone());
-                }
-                println!(
-                    "native-canvas event=activation-opened project={}",
-                    self.project_location.title()
-                );
-                Ok(())
-            }
-            Err(error) => {
-                eprintln!(
-                    "native-canvas event=activation-open-failed target={} error={} recovery=previous-project",
-                    self.project_location.title(),
-                    error
-                );
-                self.live_ink.reset_for_project_activation();
-                self.project_location = previous;
-                match ActiveCanvas::new(device, queue, &self.live_ink, &self.project_location) {
-                    Ok(canvas) => {
-                        self.state = CanvasState::Active(Box::new(canvas));
-                        Err(error)
-                    }
-                    Err(recovery_error) => {
-                        let summary = format!(
-                            "Activation failed ({error}); reopening the previous project also failed ({recovery_error})"
-                        );
-                        self.live_ink.publish_workspace_error(summary.clone());
-                        self.state = CanvasState::Failed;
-                        Err(summary)
-                    }
-                }
-            }
         }
     }
 
@@ -1209,14 +1071,28 @@ struct ActiveCanvas {
 }
 
 impl ActiveCanvas {
-    #[allow(clippy::too_many_lines)]
+    #[cfg(test)]
     fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         live_ink: &LiveInkBridge,
-        project_location: &ProjectLocation,
+        location: &ProjectLocation,
     ) -> Result<Self, String> {
-        let materialization = MaterializationWorker::start(live_ink.clone(), project_location)?;
+        let (drawing, _) =
+            project_open::Drawing::acquire(location, None).map_err(project_open::describe)?;
+        Self::with_drawing(device, queue, live_ink, location, drawing)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn with_drawing(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        live_ink: &LiveInkBridge,
+        project_location: &ProjectLocation,
+        drawing: project_open::Drawing,
+    ) -> Result<Self, String> {
+        let materialization =
+            MaterializationWorker::with_drawing(live_ink.clone(), project_location, drawing)?;
         let tree = materialization.initial_tree.clone();
         let initial_active_layer = materialization.initial_active_layer;
         let canvas_spec = materialization.initial_canvas;
@@ -5769,44 +5645,33 @@ impl std::fmt::Display for WorkerCommitError {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+type MaterializationSession = (
+    HeadlessStrokeSession,
+    TileSnapshot,
+    LayerTree,
+    CanvasSpec,
+    u128,
+    ProjectSink,
+);
+
+#[cfg(test)]
 fn open_materialization_session(
+    location: &ProjectLocation,
+) -> Result<MaterializationSession, String> {
+    let (drawing, _) =
+        project_open::Drawing::acquire(location, None).map_err(project_open::describe)?;
+    materialization_session(location, drawing)
+}
+
+#[allow(clippy::too_many_lines)]
+fn materialization_session(
     project_location: &ProjectLocation,
-) -> Result<
-    (
-        HeadlessStrokeSession,
-        TileSnapshot,
-        LayerTree,
-        CanvasSpec,
-        u128,
-        ProjectSink,
-    ),
-    String,
-> {
+    project_open::Drawing { db, imported }: project_open::Drawing,
+) -> Result<MaterializationSession, String> {
     let (path, mode) = match project_location {
         ProjectLocation::Explicit { path, .. } => (path, "durable"),
         ProjectLocation::UntitledRecovery(path) => (path, "untitled-recovery"),
     };
-    let imported = match project_location {
-        ProjectLocation::Explicit {
-            bootstrap_png: Some(source),
-            ..
-        } => Some(
-            nyatidraw_png_io::decode_png(source, LIVE_LAYER)
-                .map_err(|error| format!("png-import:path={}:error={error}", source.display()))?,
-        ),
-        ProjectLocation::Explicit {
-            bootstrap_png: None,
-            ..
-        }
-        | ProjectLocation::UntitledRecovery(_) => None,
-    };
-    let db = ProjectDb::open(path).map_err(|error| {
-        format!(
-            "project-open:mode={mode}:path={}:error={error}:invalid-non-empty-preserved=true",
-            path.display()
-        )
-    })?;
     let stored_layer_tree = db
         .load_layer_tree()
         .map_err(|error| format!("layer-tree-reopen:path={}:error={error}", path.display()))?;
@@ -5992,12 +5857,23 @@ fn finish_materialization_worker(
 }
 
 impl MaterializationWorker {
+    #[cfg(test)]
     fn start(
         live_ink: LiveInkBridge,
         project_location: &ProjectLocation,
     ) -> Result<MaterializationBootstrap, String> {
+        let (drawing, _) = project_open::Drawing::acquire(project_location, None)
+            .map_err(project_open::describe)?;
+        Self::with_drawing(live_ink, project_location, drawing)
+    }
+
+    fn with_drawing(
+        live_ink: LiveInkBridge,
+        project_location: &ProjectLocation,
+        drawing: project_open::Drawing,
+    ) -> Result<MaterializationBootstrap, String> {
         let (session, initial_tiles, initial_tree, initial_canvas, next_id, sink) =
-            open_materialization_session(project_location)?;
+            materialization_session(project_location, drawing)?;
         let db = match &sink {
             ProjectSink::UntitledRecovery { db, .. } | ProjectSink::ExplicitProject { db, .. } => {
                 db
@@ -7791,7 +7667,7 @@ mod tests {
         enqueue_synthetic_durability_probe(&live_ink).unwrap();
         drop(StrokePipeline::new(live_ink.clone(), bootstrap.worker));
         assert!(!live_ink.workspace_failed());
-        let database = ProjectDb::open(&source).unwrap();
+        let (database, owner, _) = ProjectDb::open_owned(&source, || Ok(())).unwrap();
         let reopened = database.load_reopened().unwrap().unwrap();
         let session = HeadlessStrokeSession::from_reopened(reopened);
         let undo = session.prepare_undo_cursor().unwrap();
@@ -7805,8 +7681,10 @@ mod tests {
             .unwrap();
         let expected = database.load_reopened().unwrap().unwrap().into_parts();
         drop(database);
-        let original = std::fs::read(&source).unwrap();
-        crate::save_as::copy_closed_project(&source, &target).unwrap();
+        let mut original = Vec::new();
+        owner.copy_closed_to(&mut original).unwrap();
+        crate::save_as::copy_closed_project(&owner, &target).unwrap();
+        drop(owner);
         assert_eq!(
             std::fs::read(&source).unwrap(),
             original,

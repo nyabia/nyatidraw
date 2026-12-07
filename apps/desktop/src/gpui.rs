@@ -43,8 +43,6 @@ mod save_as;
 #[cfg(windows)]
 mod scaled_export;
 #[cfg(windows)]
-mod single_instance;
-#[cfg(windows)]
 mod sketchbook;
 #[cfg(windows)]
 mod sprite_export;
@@ -65,7 +63,7 @@ pub(crate) fn elapsed_since_launch() -> u128 {
 }
 
 #[cfg(windows)]
-fn main() -> Result<(), String> {
+fn main() -> std::process::ExitCode {
     velopack::VelopackApp::build()
         .on_after_install_fast_callback(|_| file_associations::register())
         .on_after_update_fast_callback(|_| file_associations::register())
@@ -73,12 +71,28 @@ fn main() -> Result<(), String> {
         .set_auto_apply_on_startup(false)
         .run();
     elapsed_since_launch();
-    if let single_instance::InstanceDisposition::Primary(guard) =
-        single_instance::acquire_or_route()?
-    {
-        gpui_host::launch(guard)?;
+    match updates::admit().and_then(|()| gpui_host::launch()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(reason) => {
+            use windows::{
+                Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW},
+                core::{PCWSTR, w},
+            };
+
+            eprintln!("NyatiDraw: {reason}");
+            let message: Vec<u16> = reason.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: both strings are null-terminated and live throughout the call.
+            unsafe {
+                MessageBoxW(
+                    None,
+                    PCWSTR(message.as_ptr()),
+                    w!("NyatiDraw"),
+                    MB_ICONERROR,
+                )
+            };
+            std::process::ExitCode::FAILURE
+        }
     }
-    Ok(())
 }
 
 #[cfg(not(windows))]

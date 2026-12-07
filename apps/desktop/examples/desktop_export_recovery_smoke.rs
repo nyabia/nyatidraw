@@ -1,5 +1,6 @@
 //! Scratch-only PNG pairing, process-kill and failed-Close desktop acceptance.
 //! Set `NAYATI_DESKTOP_SMOKE_BINARY` to exercise the DX release bundle.
+//! `--document-locks` runs only the paired-PNG and failed-Close cases.
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -18,12 +19,13 @@ mod windows_probe {
     };
     use nyatidraw_document::{GroupNode, LayerNode, LayerTree, LayerTreeNode};
     use nyatidraw_editor::HeadlessStrokeSession;
+    use nyatidraw_project::ProjectOpenError;
     use nyatidraw_project_redb::ProjectDb;
     use nyatidraw_tiles::{FlattenedRgba8, TILE_BYTE_LEN, TileKey, TileSnapshot};
     use std::{
         fs,
         io::{BufRead as _, BufReader},
-        os::windows::fs::OpenOptionsExt as _,
+        os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
         path::{Path, PathBuf},
         process::{Child, Command, Stdio},
         sync::mpsc::{Receiver, channel},
@@ -44,6 +46,7 @@ mod windows_probe {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const TIMEOUT: Duration = Duration::from_secs(45);
+    const SETTINGS_FILE: &str = "smoke.layout";
 
     pub(super) fn run() -> Result<()> {
         let executable = if let Some(path) = std::env::var_os("NAYATI_DESKTOP_SMOKE_BINARY") {
@@ -78,23 +81,34 @@ mod windows_probe {
     }
 
     fn run_cases(executable: &Path, root: &Path) -> Result<()> {
-        layer_history_case(executable, &root.join("layer-history"))?;
-        if std::env::args().any(|argument| argument == "--layers-only") {
-            return Ok(());
+        let document_locks = std::env::args().any(|argument| argument == "--document-locks");
+        if !document_locks {
+            layer_history_case(executable, &root.join("layer-history"))?;
+            if std::env::args().any(|argument| argument == "--layers-only") {
+                return Ok(());
+            }
+            history_branches_case(executable, &root.join("history-branches"))?;
+            initial_import_history_case(executable, &root.join("initial-history"))?;
         }
-        history_branches_case(executable, &root.join("history-branches"))?;
-        initial_import_history_case(executable, &root.join("initial-history"))?;
         for sibling in ["absent", "zero-byte"] {
             png_pair_case(executable, &root.join(sibling), sibling)?;
         }
-        invalid_pair_case(executable, &root.join("invalid-pair"))?;
-        for stage in ["encoded", "synced", "before-replace", "after-replace"] {
-            crash_case(executable, &root.join(stage), stage)?;
+        if !document_locks {
+            invalid_pair_case(executable, &root.join("invalid-pair"))?;
+            for stage in ["encoded", "synced", "before-replace", "after-replace"] {
+                crash_case(executable, &root.join(stage), stage)?;
+            }
+            superseded_case(executable, &root.join("superseded"))?;
         }
-        superseded_case(executable, &root.join("superseded"))?;
         failed_close_case(executable, &root.join("failed-close"))?;
+        if document_locks {
+            println!(
+                "desktop-export-recovery-smoke document-locks=passed same_pair=locked different_pair=independent recents=merged failed_close=lock-retained"
+            );
+            return Ok(());
+        }
         println!(
-            "desktop-export-recovery-smoke status=passed png_pair=absent-zero-valid-invalid activation=same-primary crash_boundaries=4 supersession=encoded-old-job-discarded failed_close=reopened-and-retried physical_pen_proof=false power_loss_proof=false"
+            "desktop-export-recovery-smoke status=passed png_pair=absent-zero-valid-invalid same_pair=locked different_pair=independent crash_boundaries=4 supersession=encoded-old-job-discarded failed_close=reopened-and-retried physical_pen_proof=false power_loss_proof=false"
         );
         Ok(())
     }
@@ -440,19 +454,41 @@ mod windows_probe {
         app.until("event=png-imported")?;
         app.until("event=first-native-wgpu-present")?;
         if fs::metadata(&project)?.len() == 0 || fs::read(&png)? != source_bytes {
-            return Err("PNG activation did not preserve source and bootstrap its project".into());
+            return Err(
+                "opening the PNG did not preserve its source and bootstrap its project".into(),
+            );
         }
-        for activation in [&png, &project] {
-            app.seen.clear();
-            let mut secondary = Desktop::start(executable, activation, false, None)?;
-            secondary.until("event=activation-routed target=existing-primary")?;
-            secondary.success()?;
-            app.until("event=activation-reused-current-project")?;
-            if app.child.try_wait()?.is_some() {
-                return Err("same-pair activation lost its primary".into());
+        for target in [&png, &project] {
+            let mut duplicate = Desktop::start(executable, target, true, None)?;
+            duplicate.until("event=project-locked")?;
+            let window = find_window(duplicate.child.id())?;
+            responsive(window)?;
+            if app.child.try_wait()?.is_some() || fs::read(&png)? != source_bytes {
+                return Err("a same-pair open interrupted its writer or changed its PNG".into());
             }
+            post(window, WM_CLOSE, 0)?;
+            duplicate.success()?;
         }
+        let other = if sibling == "absent" {
+            let other = directory.join("other artwork.ntdr");
+            let mut second = Desktop::start(executable, &other, true, None)?;
+            second.until("event=png-export-finished")?;
+            second.until("event=first-native-wgpu-present")?;
+            responsive(find_window(app.child.id())?)?;
+            second.close()?;
+            let (_, pixels) = durable_artwork(&other)?;
+            verify_png(&other.with_extension("png"), &pixels)?;
+            if fs::read(&png)? != source_bytes {
+                return Err("saving an independent window changed the original PNG".into());
+            }
+            Some(other)
+        } else {
+            None
+        };
         app.close()?;
+        if let Some(other) = other {
+            verify_recent_projects(directory, [&project, &other])?;
+        }
         let (imported_tiles, imported_pixels) = durable_artwork(&project)?;
         verify_png(&png, &imported_pixels)?;
         if fs::read(&png)? != source_bytes {
@@ -495,8 +531,31 @@ mod windows_probe {
             return Err("paired process restart lost off-page artwork".into());
         }
         println!(
-            "desktop-png-pair status=passed sibling={sibling}-then-valid source_before_save=exact restart=exact activation=same-primary off_page_artwork=durable png=page-cropped physical_pen_proof=false"
+            "desktop-png-pair status=passed sibling={sibling}-then-valid source_before_save=exact restart=exact same_pair=locked off_page_artwork=durable png=page-cropped physical_pen_proof=false"
         );
+        Ok(())
+    }
+
+    fn verify_recent_projects(directory: &Path, projects: [&Path; 2]) -> Result<()> {
+        let encode_entry = |path: &Path| -> Result<Vec<u8>> {
+            let path = path.canonicalize()?;
+            let mut entry = vec![0; 4];
+            entry.extend(path.as_os_str().encode_wide().flat_map(u16::to_le_bytes));
+            let length = u32::try_from((entry.len() - 4) / 2)?;
+            entry[..4].copy_from_slice(&length.to_le_bytes());
+            Ok(entry)
+        };
+        let first = encode_entry(projects[0])?;
+        let second = encode_entry(projects[1])?;
+        let recent = fs::read(directory.join(SETTINGS_FILE).with_extension("recent"))?;
+        let body = recent
+            .strip_prefix(b"NYREC001\x02\0")
+            .ok_or("shared recent list did not retain exactly two entries")?;
+        if body.strip_prefix(first.as_slice()) != Some(second.as_slice())
+            && body.strip_prefix(second.as_slice()) != Some(first.as_slice())
+        {
+            return Err("shared recent list lost one of the independently opened paths".into());
+        }
         Ok(())
     }
 
@@ -616,7 +675,24 @@ mod windows_probe {
         if app.child.try_wait()?.is_some() || fs::read(&png)? != old {
             return Err("failed Close lost window or old PNG".into());
         }
-        let (tiles, expected) = durable_artwork(&project)?;
+        if !matches!(
+            ProjectDb::open(&project),
+            Err(ProjectOpenError::Locked { .. })
+        ) {
+            return Err("failed Close released the project's writer lock before recovery".into());
+        }
+        let stroke = "event=stroke-materialized source=native-input durability=redb-immediate";
+        app.until(stroke)?;
+        let durable_root = app
+            .seen
+            .iter()
+            .find(|line| line.contains(stroke))
+            .and_then(|line| {
+                line.split_ascii_whitespace()
+                    .find_map(|field| field.strip_prefix("root="))
+            })
+            .ok_or("materialized stroke did not report a durable root")?;
+        let durable_root = u128::from_str_radix(durable_root, 16)?;
         drop(lock);
         // Invoke the same child handler as the dialog's reopen button.
         let child = unsafe { FindWindowExW(Some(window), None, w!("NyatiDrawWgpuCanvas"), None) }?;
@@ -626,15 +702,16 @@ mod windows_probe {
         // ordinary native keyboard/semantic path. Startup probes run only once.
         post(child, WM_KEYDOWN, usize::from(b'S'))?;
         app.until("event=png-export-finished")?;
-        verify_png(&png, &expected)?;
         post(window, WM_CLOSE, 0)?;
         app.until("event=close-ready")?;
         app.success()?;
-        if durable_artwork(&project)?.0 != tiles {
+        let (tiles, expected) = durable_artwork(&project)?;
+        if tiles.root().id.0 != durable_root {
             return Err("retry changed project artwork".into());
         }
+        verify_png(&png, &expected)?;
         println!(
-            "desktop-export-failed-close status=passed project=durable old_png=preserved recovery=reopen-save window=responsive"
+            "desktop-export-failed-close status=passed project=durable lock=retained old_png=preserved recovery=reopen-save window=responsive"
         );
         Ok(())
     }
@@ -737,15 +814,21 @@ mod windows_probe {
                 "NAYATI_EXPORT_PROBE_DIR",
                 "NAYATI_HISTORY_PROBE",
                 "NAYATI_LAYER_DRAG_PROBE",
+                "NAYATI_NEW_CANVAS_SPEC",
             ] {
                 command.env_remove(name);
             }
             command
                 .env_remove("NAYATI_PROJECT_PATH")
-                // A user's inactive Layers tab would prevent the drag probe
-                // component from mounting. Keep every acceptance run on its
-                // own default layout and never read/write user preferences.
-                .env("NAYATI_LAYOUT_PATH", project.with_extension("smoke.layout"))
+                // Each fixture has its own settings; concurrent windows in the
+                // same fixture observe the same recent drawing list.
+                .env(
+                    "NAYATI_LAYOUT_PATH",
+                    project
+                        .parent()
+                        .ok_or("missing scratch parent")?
+                        .join(SETTINGS_FILE),
+                )
                 .arg(project)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());

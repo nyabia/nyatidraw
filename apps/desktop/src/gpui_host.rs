@@ -3,6 +3,9 @@ mod close;
 
 use std::{
     cell::{Cell, RefCell},
+    os::windows::process::CommandExt as _,
+    path::Path,
+    process::{Command, Stdio},
     rc::Rc,
     sync::Arc,
 };
@@ -13,21 +16,23 @@ use gpui_kit::{
     StyledImage as _, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, px, size,
 };
 use nyatidraw_api::{
-    EditCommand, EditorCommand, LayerId, ProjectCommand, Revision, TransformCommand, UiProjection,
+    CanvasSpec, EditCommand, EditorCommand, LayerId, ProjectCommand, Revision, TransformCommand,
+    UiProjection,
 };
 use nyatidraw_editor_gpui::{EditorHost, EditorView, FileAction};
 use nyatidraw_editor_ui::layout_store::PanelHeights;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::{Foundation::HWND, System::Threading::DETACHED_PROCESS};
 
 use crate::{
     desktop_canvas::DesktopCanvasHandle,
     live_ink::{CloseStatus, LiveInkBridge},
     palette_preferences::{PalettePreferences, Pins},
-    single_instance::PrimaryInstance,
 };
 
-pub(crate) fn launch(instance: PrimaryInstance) -> Result<(), String> {
+pub(crate) const NEW_CANVAS_SPEC_ENV: &str = "NAYATI_NEW_CANVAS_SPEC";
+
+pub(crate) fn launch() -> Result<(), String> {
     let error = Rc::new(RefCell::new(None));
     let launch_error = error.clone();
     gpui_kit::application().run(move |cx| {
@@ -51,7 +56,7 @@ pub(crate) fn launch(instance: PrimaryInstance) -> Result<(), String> {
         };
         let mut startup_error = None;
         let opened = cx.open_window(options, |window, cx| {
-            let host = WindowsHost::new(window, cx, live_ink, instance, legacy_heights);
+            let host = WindowsHost::new(window, cx, live_ink, legacy_heights);
             let content: gpui_kit::AnyView = match host {
                 Ok(host) => Rc::new(host).start(window, cx).into(),
                 Err(reason) => {
@@ -211,7 +216,6 @@ impl WindowsHost {
         window: &Window,
         cx: &App,
         ink: LiveInkBridge,
-        instance: PrimaryInstance,
         legacy_heights: Option<PanelHeights>,
     ) -> Result<Self, String> {
         let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)
@@ -228,7 +232,7 @@ impl WindowsHost {
             eprintln!("desktop-input event=raw-mouse-registration-unavailable reason={reason}");
             None
         });
-        let canvas = DesktopCanvasHandle::create(parent, &ink, instance)?;
+        let canvas = DesktopCanvasHandle::create(parent, &ink)?;
         let notify_ink = ink.clone();
         let (palette, pins) = PalettePreferences::open(Arc::new(move || notify_ink.notify_ui()));
         Ok(Self {
@@ -286,11 +290,13 @@ impl WindowsHost {
                         return Ok(());
                     };
                     let mut path = file.path().to_owned();
-                    if epoch != ink.project_epoch() || ink.is_closing() {
+                    if ink.is_closing()
+                        || (action != FileAction::Open && epoch != ink.project_epoch())
+                    {
                         return Err("그림이 바뀌어 파일 작업을 취소했습니다.".to_owned());
                     }
                     match action {
-                        FileAction::Open => canvas.open_path(path),
+                        FileAction::Open => launch_drawing(&path, None),
                         FileAction::SaveAs => {
                             if path.extension().is_none() {
                                 path.set_extension("ntdr");
@@ -368,6 +374,47 @@ impl WindowsHost {
     }
 }
 
+fn launch_drawing(path: &Path, new_canvas: Option<CanvasSpec>) -> Result<(), String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("NyatiDraw 실행 파일을 찾지 못했습니다: {error}"))?;
+    let mut command = Command::new(executable);
+    command
+        .arg(path)
+        .creation_flags(DETACHED_PROCESS.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(canvas) = new_canvas {
+        command.env(
+            NEW_CANVAS_SPEC_ENV,
+            format!(
+                "{},{},{}",
+                canvas.width_px, canvas.height_px, canvas.pixels_per_inch,
+            ),
+        );
+    } else {
+        command.env_remove(NEW_CANVAS_SPEC_ENV);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("새 창에서 {} 열기 실패: {error}", path.display()))
+}
+
+fn new_drawing(canvas: CanvasSpec) -> Result<(), String> {
+    let pixels = u64::from(canvas.width_px) * u64::from(canvas.height_px);
+    let edge_limit = wgpu::Limits::default().max_texture_dimension_2d;
+    if canvas.validate().is_err()
+        || canvas.width_px > edge_limit
+        || canvas.height_px > edge_limit
+        || pixels > nyatidraw_tiles::MAX_FLATTENED_PIXELS
+    {
+        return Err("새 그림 크기가 출력 한도를 넘거나 잘못되었습니다.".into());
+    }
+    let path = crate::sketchbook::reserve_new_drawing()?;
+    launch_drawing(&path, Some(canvas))
+}
+
 async fn select_path(dialog: rfd::AsyncFileDialog, action: FileAction) -> Option<rfd::FileHandle> {
     match action {
         FileAction::Open => {
@@ -440,7 +487,7 @@ impl EditorHost for WindowsHost {
         if matches.next().is_some() {
             return Err("이름이 같은 경로가 있습니다. 파일 열기를 사용해주세요.".into());
         }
-        self.canvas.open_path(path)
+        launch_drawing(&path, None)
     }
 
     fn input_mode(&self) -> nyatidraw_input::CanvasInputMode {
@@ -598,6 +645,17 @@ impl EditorHost for WindowsHost {
         if let Some(button) = self.update_control() {
             area = area.child(button);
         }
+        if self.ink.workspace_failed()
+            && let nyatidraw_api::WorkspaceProjection::Error { summary } =
+                self.ink.protocol_snapshot().0.workspace
+        {
+            area = area.child(
+                div()
+                    .id("desktop-workspace-error")
+                    .role(gpui_kit::Role::Alert)
+                    .child(summary),
+            );
+        }
         area.children(
             self.ink
                 .activation_notice_snapshot()
@@ -687,7 +745,7 @@ impl EditorHost for WindowsHost {
 
     fn file_action(&self, action: FileAction) -> Result<(), String> {
         match action {
-            FileAction::New(canvas) => self.canvas.new_drawing(canvas),
+            FileAction::New(canvas) => new_drawing(canvas),
             FileAction::Save => send(&self.ink, EditorCommand::Project(ProjectCommand::Save)),
             FileAction::CopyPng => send(&self.ink, EditorCommand::Project(ProjectCommand::CopyPng)),
             other => self.select_file(other),
