@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [ValidatePattern('^\d+\.\d+\.\d+-alpha\.\d+$')] [string] $Version,
+    [Parameter(Mandatory)] [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')] [string] $Version,
     [string] $Dotnet = 'dotnet'
 )
 $ErrorActionPreference = 'Stop'
@@ -56,8 +56,7 @@ foreach ($name in @('LICENSE-MIT', 'LICENSE-APACHE')) {
 }
 $versionText = (Get-Item -LiteralPath $tool).VersionInfo.ProductVersion
 if ($versionText -notmatch '^1\.2\.0(?:\+|$)') { throw 'Expected Velopack packager 1.2.0.' }
-# Keep the new identity off the legacy Alpha feed: its shipped updater does not
-# filter package IDs. Alpha is a release maturity label, not an install identity.
+# Installed NyatiDraw copies use this feed name. Never reuse the legacy NyatiDraw.Alpha feed.
 & $Dotnet $tool pack --packId NyatiDraw --packVersion $Version --packDir $stage --mainExe nyatidraw.exe --packTitle NyatiDraw --packAuthors nyabia --channel nyatidraw-alpha --runtime win-x64 --delta None --shortcuts StartMenuRoot --icon (Join-Path $repositoryRoot 'apps/desktop/assets/nyatidraw.ico') --outputDir $output
 if ($LASTEXITCODE -ne 0) { throw 'Installer packaging failed.' }
 $setup = Get-ChildItem -LiteralPath $output -Filter '*Setup.exe' -File | Select-Object -First 1

@@ -85,7 +85,10 @@ if (-not $Offline) {
     $headers = @{ Accept = 'application/vnd.github+json' }
     if ($env:GITHUB_TOKEN) { $headers.Authorization = 'Bearer ' + $env:GITHUB_TOKEN }
     $releases = Invoke-RestMethod 'https://api.github.com/repos/nyabia/nyatidraw/releases?per_page=30' -Headers $headers
-    $release = $releases | Where-Object { -not $_.draft -and $_.tag_name -match '^v\d+\.\d+\.\d+-alpha\.\d+$' } | Select-Object -First 1
+    $release = $releases | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' } | Select-Object -First 1
+    if (-not $release) {
+        $release = $releases | Where-Object { -not $_.draft -and $_.tag_name -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$' } | Select-Object -First 1
+    }
     if ($release) {
         $asset = $release.assets | Where-Object name -EQ 'NyatiDraw-win-Setup.exe' | Select-Object -First 1
         # Historical published releases keep their existing download until a new

@@ -139,7 +139,7 @@ impl CanvasViewportSnapshot {
         Some(self.recorder_mapping()?.document_point(point))
     }
 
-    fn window_viewport_transform(self) -> Option<ViewportTransform> {
+    pub(crate) fn window_viewport_transform(self) -> Option<ViewportTransform> {
         let transform = ViewportTransform {
             revision: self.revision,
             window_origin_physical: self.origin_client_px?,
@@ -268,6 +268,7 @@ struct RawInputState {
     pending_transitions: VecDeque<StylusSample>,
     transition_capacity: usize,
     begin_layers: VecDeque<(u64, LayerId, bool, u64)>,
+    legacy_mouse_ends: VecDeque<u64>,
     admission_layer: LayerId,
     admitted_active: bool,
     admitted_temporary_picker: bool,
@@ -299,6 +300,7 @@ pub(crate) struct AdmittedSample {
     /// The authoritative active layer observed when this Begin was admitted.
     /// Non-Begin samples intentionally carry no UI/editor state.
     pub(crate) begin_layer: Option<LayerId>,
+    pub(crate) legacy_mouse_end: bool,
     /// Begin-only intent, ordered with the raw sample rather than UI commands.
     pub(crate) temporary_picker: bool,
     pub(crate) picker_epoch: u64,
@@ -402,6 +404,7 @@ impl LiveInkBridge {
                     pending_transitions: VecDeque::with_capacity(capacity),
                     transition_capacity: capacity,
                     begin_layers: VecDeque::with_capacity(capacity.saturating_mul(2)),
+                    legacy_mouse_ends: VecDeque::new(),
                     admission_layer: initial_layer,
                     admitted_active: false,
                     admitted_temporary_picker: false,
@@ -506,6 +509,15 @@ impl LiveInkBridge {
         sample: StylusSample,
         temporary_picker: bool,
     ) -> Result<bool, PushError> {
+        self.push_native_input(sample, temporary_picker, false)
+    }
+
+    pub(crate) fn push_native_input(
+        &self,
+        sample: StylusSample,
+        temporary_picker: bool,
+        legacy_mouse_end: bool,
+    ) -> Result<bool, PushError> {
         let performance_start = crate::performance::start();
         if sample.phase == PointerPhase::Cancel {
             self.invalidate_picker();
@@ -582,6 +594,9 @@ impl LiveInkBridge {
                 self.picker_epoch(),
             ));
         } else if matches!(sample.phase, PointerPhase::End | PointerPhase::Cancel) {
+            if legacy_mouse_end {
+                raw.legacy_mouse_ends.push_back(sample.sequence);
+            }
             raw.admitted_active = false;
             raw.temporary_read_pending = (sample.phase == PointerPhase::End
                 && raw.admitted_temporary_picker)
@@ -839,6 +854,19 @@ impl LiveInkBridge {
         self.notify_ui();
     }
 
+    pub(crate) fn is_unsmoothed_brush(&self) -> bool {
+        use nyatidraw_api::DrawingTool::{Brush, Eraser, Pen, Pencil};
+        let protocol = self
+            .inner
+            .protocol
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(
+            protocol.projection.drawing_tool,
+            Pencil | Pen | Brush | Eraser
+        ) && protocol.projection.brush_settings.smoothing == 0
+    }
+
     pub(crate) fn protocol_snapshot(&self) -> (UiProjection, Option<EventEnvelope>) {
         let protocol = self
             .inner
@@ -963,6 +991,7 @@ impl LiveInkBridge {
             while raw.queue.pop().is_some() {}
             raw.pending_transitions.clear();
             raw.begin_layers.clear();
+            raw.legacy_mouse_ends.clear();
             raw.performance_batch_start = None;
             raw.discontinuity = None;
             raw.admitted_active = false;
@@ -1555,6 +1584,7 @@ impl LiveInkBridge {
             output.push(AdmittedSample {
                 queued,
                 begin_layer: None,
+                legacy_mouse_end: false,
                 temporary_picker: false,
                 picker_epoch: 0,
             });
@@ -1567,11 +1597,20 @@ impl LiveInkBridge {
                     sample,
                 },
                 begin_layer: None,
+                legacy_mouse_end: false,
                 temporary_picker: false,
                 picker_epoch: 0,
             });
         }
         for admitted in &mut output[first..] {
+            let sample = admitted.queued.sample;
+            if sample.phase == PointerPhase::End
+                && sample.device_id == u64::MAX
+                && raw.legacy_mouse_ends.front() == Some(&sample.sequence)
+            {
+                raw.legacy_mouse_ends.pop_front();
+                admitted.legacy_mouse_end = true;
+            }
             if admitted.queued.sample.phase != PointerPhase::Begin {
                 continue;
             }

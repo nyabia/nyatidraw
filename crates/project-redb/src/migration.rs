@@ -99,14 +99,14 @@ fn migrate_inner(
         // byte-range lock below serializes cooperating DB openers/converters.
         options.share_mode(if replace_alpha { 5 } else { 1 });
     }
-    let source_io = |error| super::locked_file::io_error(source, error);
+    let source_io = |error| super::locked_file::io_error(source, &error);
     let mut input = options.open(source).map_err(source_io)?;
     if replace_alpha {
         input.try_lock()
     } else {
         input.try_lock_shared()
     }
-    .map_err(|error| super::locked_file::lock_error(source, error))?;
+    .map_err(|error| super::locked_file::lock_error(source, &error))?;
     let identity =
         same_file::Handle::from_file(input.try_clone().map_err(source_io)?).map_err(source_io)?;
     if expected.is_some_and(|handle| *handle != identity)

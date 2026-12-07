@@ -438,7 +438,7 @@ impl DynamicWorkspaceParams {
             label: Some("nayati-workspace-tile-layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
@@ -1133,38 +1133,45 @@ impl GpuCompositeScene {
         dabs: &[BrushDab],
     ) -> Result<PaintSubmission, LiveStrokeError> {
         self.validate_live_token(token)?;
-        let mut batch_keys = signed_dab_keys(token.layer, dabs);
-        if let Some([width, height]) = painter.selection.dimensions() {
-            let [left, top] = painter.selection.mask_origin().map(i64::from);
-            batch_keys.retain(|key| {
-                let (x, y) = key.pixel_origin();
-                x < left + i64::from(width)
-                    && y < top + i64::from(height)
-                    && x + i64::from(TILE_EDGE) > left
-                    && y + i64::from(TILE_EDGE) > top
-            });
-        }
-        if batch_keys.is_empty() {
+        let batch = bin_live_dabs(
+            token.layer,
+            dabs,
+            self.document_size,
+            &painter.selection,
+            self.sparse_atlas.slots.len() / 2,
+        )?;
+        if batch.is_empty() {
             return Ok(PaintSubmission::default());
         }
-        let page_prepared = {
-            let surface = self
-                .rasters
-                .get(&token.layer)
-                .ok_or(LiveStrokeError::UnknownLayer(token.layer))?;
-            GpuRoundDabPainter::prepare_live(&surface.tile, dabs)
-        };
 
         let new_coordinates: Vec<_> = {
             let active = self.live_stroke.as_ref().expect("token validated");
-            batch_keys
-                .iter()
+            batch
+                .keys()
                 .filter_map(|&key| {
                     (!active.dirty_tiles.contains(&key)).then_some((key, key.coordinate()))
                 })
                 .collect()
         };
-        if !new_coordinates.is_empty() {
+        let has_sparse = batch.values().any(|indices| !indices.is_empty());
+        let mut protected = BTreeSet::new();
+        if has_sparse {
+            protected = self.protected_sparse_surfaces();
+            for &(key, coordinate) in &new_coordinates {
+                if tile_requires_sparse(coordinate, self.document_size) {
+                    protected.insert(SparseSurfaceKey::Raster(key));
+                    protected.insert(SparseSurfaceKey::LiveBackup(key));
+                }
+            }
+            if protected.len() > self.sparse_atlas.slots.len() {
+                return Err(LiveStrokeError::SparseAtlasExhausted);
+            }
+        }
+        let mut page_regions = new_coordinates
+            .iter()
+            .filter_map(|(_, coordinate)| tile_region(*coordinate, self.document_size))
+            .peekable();
+        if page_regions.peek().is_some() {
             let source = &self
                 .rasters
                 .get(&token.layer)
@@ -1176,10 +1183,7 @@ impl GpuCompositeScene {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("nayati-live-stroke-backup-copy"),
                 });
-            for (_, coordinate) in &new_coordinates {
-                let Some((origin, extent)) = tile_region(*coordinate, self.document_size) else {
-                    continue;
-                };
+            for (origin, extent) in page_regions {
                 let origin = wgpu::Origin3d {
                     x: origin[0],
                     y: origin[1],
@@ -1213,45 +1217,49 @@ impl GpuCompositeScene {
             .dirty_tiles
             .extend(new_coordinates.iter().map(|(key, _)| *key));
 
-        let mut submission = {
+        let mut submission = if batch
+            .keys()
+            .any(|key| tile_region(key.coordinate(), self.document_size).is_some())
+        {
             let surface = self
                 .rasters
                 .get(&token.layer)
                 .ok_or(LiveStrokeError::UnknownLayer(token.layer))?;
-            painter.apply_prepared(&surface.tile, &page_prepared)
+            painter.apply(&surface.tile, dabs)
+        } else {
+            PaintSubmission::default()
         };
-        let protected = self.protected_sparse_surfaces();
-        let document_size = self.document_size;
-        for key in batch_keys
-            .iter()
-            .copied()
-            .filter(|key| tile_requires_sparse(key.coordinate(), document_size))
-        {
+        for (&key, indices) in &batch {
+            if indices.is_empty() {
+                continue;
+            }
             self.ensure_sparse_raster(key, &protected)
                 .map_err(|()| LiveStrokeError::SparseAtlasExhausted)?;
             if new_coordinates
-                .iter()
-                .any(|(candidate, _)| *candidate == key)
+                .binary_search_by_key(&key, |(candidate, _)| *candidate)
+                .is_ok()
             {
                 self.backup_sparse_live_tile(key, &protected)
                     .map_err(|()| LiveStrokeError::SparseAtlasExhausted)?;
             }
-            let translated = translated_dabs(key, dabs);
             let sparse_submission = {
                 let surface = self
                     .sparse_atlas
                     .surface(SparseSurfaceKey::Raster(key))
                     .expect("sparse raster ensured above");
-                let prepared = GpuRoundDabPainter::prepare_live(&surface.tile, &translated);
                 let (x, y) = key.pixel_origin();
+                let prepared = crate::PreparedDabs::new(
+                    &surface.tile,
+                    indices.iter().map(|&index| dabs[index].to_local(x, y)),
+                );
                 painter.apply_prepared_at_origin(&surface.tile, &prepared, [x, y])
             };
             submission.dab_count = submission
                 .dab_count
                 .saturating_add(sparse_submission.dab_count);
         }
-        submission.document_dirty = signed_dirty_for_keys(&batch_keys);
-        for key in batch_keys {
+        submission.document_dirty = signed_dirty_for_keys(batch.keys().copied());
+        for key in batch.into_keys() {
             if tile_requires_sparse(key.coordinate(), self.document_size) {
                 self.sparse_coordinates.insert(key.coordinate());
             }
@@ -2339,7 +2347,7 @@ impl GpuCompositeScene {
                         &self.workspace_params.bind_group,
                         &[self.workspace_params.dynamic_offset(index)?],
                     );
-                    pass.draw(0..3, 0..1);
+                    pass.draw(0..6, 0..1);
                 }
             }
             // Submit before the next batch can overwrite an atlas slot or its uniforms.
@@ -3545,35 +3553,69 @@ fn visible_sparse_coordinates(
         .collect()
 }
 
-fn signed_dab_keys(layer: LayerId, dabs: &[BrushDab]) -> Vec<TileKey> {
-    let mut keys = BTreeSet::new();
-    for dab in dabs {
+fn bin_live_dabs(
+    layer: LayerId,
+    dabs: &[BrushDab],
+    document_size: [u32; 2],
+    selection: &crate::selection::SelectionBinding,
+    max_sparse_tiles: usize,
+) -> Result<BTreeMap<TileKey, Vec<usize>>, LiveStrokeError> {
+    let (clip_min, clip_max) =
+        selection
+            .dimensions()
+            .map_or(([i32::MIN; 2], [i32::MAX; 2]), |dimensions| {
+                let origin = selection.mask_origin().map(f64::from);
+                let min = origin.map(tile_coordinate_from_document);
+                let max = std::array::from_fn(|i| {
+                    tile_coordinate_from_document(origin[i] + f64::from(dimensions[i]) - 1.0)
+                });
+                (min, max)
+            });
+    let mut sparse_count = 0;
+    let mut tiles = BTreeMap::<_, Vec<_>>::new();
+    for (index, dab) in dabs.iter().enumerate() {
         let radius = f64::from(dab.radius_px);
         let opacity = (dab.opacity.clamp(0.0, 1.0) * dab.flow.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         if !dab.center.x.is_finite()
             || !dab.center.y.is_finite()
             || !radius.is_finite()
             || radius <= 0.0
+            || !opacity.is_finite()
             || opacity <= 0.0
         {
             continue;
         }
-        let min_x = tile_coordinate_from_document((dab.center.x - radius).floor());
-        let min_y = tile_coordinate_from_document((dab.center.y - radius).floor());
-        let max_x = tile_coordinate_from_document((dab.center.x + radius).ceil() - 1.0);
-        let max_y = tile_coordinate_from_document((dab.center.y + radius).ceil() - 1.0);
+        let min_x = tile_coordinate_from_document((dab.center.x - radius).floor()).max(clip_min[0]);
+        let min_y = tile_coordinate_from_document((dab.center.y - radius).floor()).max(clip_min[1]);
+        let max_x =
+            tile_coordinate_from_document((dab.center.x + radius).ceil() - 1.0).min(clip_max[0]);
+        let max_y =
+            tile_coordinate_from_document((dab.center.y + radius).ceil() - 1.0).min(clip_max[1]);
+        if min_x > max_x {
+            continue;
+        }
         for y in min_y..=max_y {
             for x in min_x..=max_x {
-                keys.insert(TileKey {
+                let key = TileKey {
                     layer,
                     mip: 0,
                     x,
                     y,
-                });
+                };
+                let indices = tiles.entry(key).or_default();
+                if tile_requires_sparse(key.coordinate(), document_size) {
+                    if indices.is_empty() {
+                        sparse_count += 1;
+                        if sparse_count > max_sparse_tiles {
+                            return Err(LiveStrokeError::SparseAtlasExhausted);
+                        }
+                    }
+                    indices.push(index);
+                }
             }
         }
     }
-    keys.into_iter().collect()
+    Ok(tiles)
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -3583,17 +3625,8 @@ fn tile_coordinate_from_document(value: f64) -> i32 {
         .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn translated_dabs(key: TileKey, dabs: &[BrushDab]) -> Vec<BrushDab> {
-    let (origin_x, origin_y) = key.pixel_origin();
-    dabs.iter()
-        .copied()
-        .map(|dab| dab.to_local(origin_x, origin_y))
-        .collect()
-}
-
-fn signed_dirty_for_keys(keys: &[TileKey]) -> Option<crate::SignedDirtyRect> {
-    keys.iter().copied().fold(None, |bounds, key| {
+fn signed_dirty_for_keys(keys: impl Iterator<Item = TileKey>) -> Option<crate::SignedDirtyRect> {
+    keys.fold(None, |bounds, key| {
         let (min_x, min_y) = key.pixel_origin();
         let tile = crate::SignedDirtyRect {
             min_x,
@@ -3652,8 +3685,8 @@ fn viewport_uniform_values(
         0.0,
         document_size[0] as f32,
         document_size[1] as f32,
-        0.0,
-        0.0,
+        viewport.physical_size[0] as f32,
+        viewport.physical_size[1] as f32,
     ])
 }
 

@@ -241,7 +241,7 @@ impl Updater {
     }
 
     fn check_and_download(&self) {
-        let source = GithubSource::new("https://github.com/nyabia/nyatidraw", None, true);
+        let source = GithubSource::new("https://github.com/nyabia/nyatidraw", None, false);
         let Ok(manager) = UpdateManager::new(source, None, None) else {
             self.publish(Status::Development);
             return;

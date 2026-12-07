@@ -1,9 +1,10 @@
-// CSS-pixel coordinates. A rounded location specifies a cell, not a vertex.
+// One display pixel is one unit. A rounded location specifies a cell, not a vertex.
 const CELL_RADIUS: f64 = 0.5 + 1e-9;
 const GRID_EPSILON: f64 = 1.0 / 4096.0;
 const MAX_SPLITS_DEEP: u32 = 12;
 
-pub(super) fn same_grid(anchor: [f64; 2], point: [f64; 2]) -> bool {
+#[must_use]
+pub fn same_grid(anchor: [f64; 2], point: [f64; 2]) -> bool {
     sub(point, anchor)
         .into_iter()
         .all(|delta| (delta - delta.round()).abs() <= GRID_EPSILON)
@@ -11,7 +12,7 @@ pub(super) fn same_grid(anchor: [f64; 2], point: [f64; 2]) -> bool {
 
 /// Fits an exact chord where possible, otherwise reconstructs traversed rows.
 /// Corners and breaks split the span; work beyond the split bound stays raw.
-pub(super) fn reconstruct(points: &mut [[f64; 2]]) -> bool {
+pub fn reconstruct(points: &mut [[f64; 2]]) -> bool {
     fit_span(points, 0)
 }
 

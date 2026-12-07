@@ -2,6 +2,7 @@
 
 mod canvas_mode;
 mod curve;
+pub mod mouse_grid;
 mod smoothing;
 
 pub use canvas_mode::CanvasInputMode;

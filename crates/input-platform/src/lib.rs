@@ -307,7 +307,7 @@ mod windows_raw_mouse;
 
 #[cfg(windows)]
 pub use windows_raw_mouse::{
-    WindowsRawMouseHook, WindowsRawMousePacket, WindowsRawMouseRegistration,
+    WindowsRawMouseHook, WindowsRawMousePacket, WindowsRawMouseRegistration, WindowsRawMouseStart,
     windows_mouse_motion_policy,
 };
 

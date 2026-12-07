@@ -1,4 +1,4 @@
-use std::{cell::Cell, mem::size_of, rc::Rc};
+use std::{cell::Cell, collections::VecDeque, mem::size_of, rc::Rc};
 
 use nyatidraw_input::Point;
 use windows::Win32::{
@@ -23,6 +23,8 @@ use windows::Win32::{
 use crate::MouseMotionPolicy;
 
 const RAW_MOUSE_SUBCLASS: usize = 0x4e59_524d;
+const DOWN_MATCH_WINDOW_MS: u32 = 32;
+const MAX_BEFORE_LEGACY_DOWN: usize = 64;
 
 thread_local! {
     static ACTIVE_RAW_MOUSE_RECEIVER: Cell<Option<isize>> = const { Cell::new(None) };
@@ -42,16 +44,101 @@ pub struct WindowsRawMousePacket {
 }
 
 impl WindowsRawMousePacket {
-    #[must_use]
-    pub fn matches_legacy_down(self, timestamp_ms: u32, position_screen_px: Point) -> bool {
-        self.device_id != 0
-            && self.relative
-            && !self.promoted
-            && self.left_down
-            && !self.left_up
-            && timestamp_ms.wrapping_sub(self.timestamp_ms) <= 32
+    fn is_relative_mouse(self) -> bool {
+        self.device_id != 0 && self.relative && !self.promoted
+    }
+
+    fn is_down(self) -> bool {
+        self.is_relative_mouse() && self.left_down && !self.left_up
+    }
+
+    fn matches_legacy_down(self, timestamp_ms: u32, position_screen_px: Point) -> bool {
+        self.is_down()
+            && timestamp_ms
+                .wrapping_sub(self.timestamp_ms)
+                .min(self.timestamp_ms.wrapping_sub(timestamp_ms))
+                <= DOWN_MATCH_WINDOW_MS
             && (self.position_screen_px.x - position_screen_px.x).abs() <= 2.0
             && (self.position_screen_px.y - position_screen_px.y).abs() <= 2.0
+    }
+}
+
+/// Matches raw and legacy Down in either dispatch order. Only legacy owns the
+/// stroke transition; raw can still claim motion until the first legacy move.
+#[derive(Default)]
+pub struct WindowsRawMouseStart {
+    raw_down: Option<WindowsRawMousePacket>,
+    legacy_down: Option<(u32, Point)>,
+    early_motion: VecDeque<WindowsRawMousePacket>,
+}
+
+impl WindowsRawMouseStart {
+    pub fn reset(&mut self) {
+        self.raw_down = None;
+        self.legacy_down = None;
+        self.early_motion.clear();
+    }
+
+    #[must_use]
+    pub const fn awaiting_raw_down(&self) -> bool {
+        self.legacy_down.is_some()
+    }
+
+    #[must_use]
+    pub fn legacy_down(
+        &mut self,
+        timestamp_ms: u32,
+        position_screen_px: Point,
+    ) -> Option<WindowsRawMousePacket> {
+        let raw_down = self
+            .raw_down
+            .take()
+            .filter(|packet| packet.matches_legacy_down(timestamp_ms, position_screen_px));
+        self.legacy_down = if raw_down.is_some() {
+            None
+        } else {
+            self.early_motion.clear();
+            Some((timestamp_ms, position_screen_px))
+        };
+        raw_down
+    }
+
+    #[must_use]
+    pub fn observe_raw(&mut self, packet: WindowsRawMousePacket) -> Option<WindowsRawMousePacket> {
+        if packet.promoted {
+            return None;
+        }
+        if packet.left_down {
+            self.raw_down = None;
+            self.early_motion.clear();
+            if !packet.is_down() {
+                return None;
+            }
+            if let Some((time, position)) = self.legacy_down.take() {
+                return packet.matches_legacy_down(time, position).then_some(packet);
+            }
+            self.raw_down = Some(packet);
+        } else if let Some(down) = self.raw_down
+            && !self.early_motion.back().is_some_and(|tail| tail.left_up)
+        {
+            if packet.timestamp_ms.wrapping_sub(down.timestamp_ms) > DOWN_MATCH_WINDOW_MS
+                || !packet.is_relative_mouse()
+                || packet.device_id != down.device_id
+            {
+                self.reset();
+            } else if packet.left_up || packet.delta.x != 0.0 || packet.delta.y != 0.0 {
+                if self.early_motion.len() == MAX_BEFORE_LEGACY_DOWN {
+                    self.reset();
+                } else {
+                    self.early_motion.push_back(packet);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn pop_early_motion(&mut self) -> Option<WindowsRawMousePacket> {
+        self.early_motion.pop_front()
     }
 }
 
@@ -400,7 +487,7 @@ mod tests {
                 ..down
             },
             WindowsRawMousePacket {
-                timestamp_ms: 1,
+                timestamp_ms: DOWN_MATCH_WINDOW_MS + 1,
                 ..down
             },
             WindowsRawMousePacket {
@@ -414,5 +501,44 @@ mod tests {
         ] {
             assert!(!packet.matches_legacy_down(0, screen));
         }
+    }
+
+    #[test]
+    fn paired_down_keeps_first_real_motion_in_either_dispatch_order() {
+        let position = Point { x: -12.0, y: 50.0 };
+        let down = WindowsRawMousePacket {
+            device_id: 1,
+            timestamp_ms: u32::MAX,
+            position_screen_px: position,
+            delta: Point { x: 0.0, y: 0.0 },
+            relative: true,
+            promoted: false,
+            left_down: true,
+            left_up: false,
+        };
+        let early_move = WindowsRawMousePacket {
+            left_down: false,
+            timestamp_ms: 0,
+            position_screen_px: Point { x: -9.0, y: 51.0 },
+            delta: Point { x: 4.0, y: 1.0 },
+            ..down
+        };
+        let mut start = WindowsRawMouseStart::default();
+        assert!(start.observe_raw(down).is_none());
+        assert!(start.observe_raw(early_move).is_none());
+        assert_eq!(start.legacy_down(0, position).unwrap().device_id, 1);
+        let first_move = start.pop_early_motion().expect("the first stroke segment");
+        assert_eq!(first_move.position_screen_px, early_move.position_screen_px);
+        assert_eq!(first_move.delta, early_move.delta);
+        assert!(start.pop_early_motion().is_none());
+
+        assert!(start.legacy_down(u32::MAX, position).is_none());
+        assert!(start.observe_raw(early_move).is_none());
+        let late_down = WindowsRawMousePacket {
+            timestamp_ms: 0,
+            ..down
+        };
+        assert_eq!(start.observe_raw(late_down).unwrap().device_id, 1);
+        assert!(start.pop_early_motion().is_none());
     }
 }

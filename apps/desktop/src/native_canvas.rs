@@ -10,6 +10,11 @@ use std::{
     time::Instant,
 };
 
+mod mouse_grid;
+
+#[cfg(test)]
+mod sparse_preview_tests;
+
 #[cfg(test)]
 #[path = "signed_selection_acceptance.rs"]
 mod signed_selection_acceptance;
@@ -67,17 +72,20 @@ use nyatidraw_paint_cpu::{
 };
 use nyatidraw_paint_gpu::{
     CompositeRenderError, GpuCompositeScene, GpuRoundDabPainter, LayerUploadError,
-    LiveStrokeDisposition, LiveStrokeToken, SignedDirtyRect,
+    LiveStrokeDisposition, LiveStrokeError, LiveStrokeToken,
 };
 use nyatidraw_project::{ProjectOpenError, ReopenedProject};
 use nyatidraw_project_redb::{LockedProjectFile, ProjectDb};
 use nyatidraw_stroke::{MAX_SAMPLES_PER_STROKE, StrokeColor, StrokeCommitError};
-use nyatidraw_tiles::{TILE_BYTE_LEN, TILE_EDGE, TileKey, TileSnapshot};
+use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey, TileSnapshot};
 
 use crate::{
     edit_worker::{EditFailure, EditOutcome},
     elapsed_since_launch,
-    live_ink::{AdmittedSample, CloseStatus, ExportStatus, InputDiscontinuity, LiveInkBridge},
+    live_ink::{
+        AdmittedSample, CanvasViewportSnapshot, CloseStatus, ExportStatus, InputDiscontinuity,
+        LiveInkBridge,
+    },
     performance::{HistoryTiming, HistoryWorkerStep, HistoryWorkerTiming, Span, Stage},
     preview::{
         LAYER_THUMBNAIL_MAX_HEIGHT, LAYER_THUMBNAIL_MAX_WIDTH, MAX_LAYER_THUMBNAILS,
@@ -1985,10 +1993,25 @@ impl ActiveCanvas {
                 .background_colors(),
         );
         crate::performance::frame_mark(crate::performance::FrameMark::ViewportBegin);
-        let rendered = self.scene.render_viewport(viewport);
+        let mut rendered = self.scene.render_viewport(viewport);
+        if matches!(rendered, Err(CompositeRenderError::SparseAtlasExhausted))
+            && let Some((generation, token, _, _)) = self.gpu_live_generation
+        {
+            if !self.defer_live_preview(generation, token) {
+                return None;
+            }
+            self.apply_materialized_tiles();
+            rendered = self.scene.render_viewport(viewport);
+        }
         crate::performance::frame_mark(crate::performance::FrameMark::ViewportEnd);
         let stats = match rendered {
             Ok(stats) => stats,
+            // The writer wakes the renderer when a committed preview can be paged out.
+            Err(CompositeRenderError::SparseAtlasExhausted)
+                if !self.latest_preview_generation.is_empty() =>
+            {
+                return None;
+            }
             Err(error) => {
                 eprintln!("native-canvas event=viewport-render-failed error={error:?}");
                 if error == CompositeRenderError::SparseAtlasExhausted {
@@ -3655,58 +3678,49 @@ impl ActiveCanvas {
         let latest_history = adopt_materialized_completions(
             &mut self.cpu_tiles,
             &mut self.deferred_uploads,
+            &self.latest_preview_generation,
             completed,
-            |bytes| trace.add_cpu_clone(bytes),
         );
         let active_layer = self.scene.active_live_stroke().map(LiveStrokeToken::layer);
-        let mut deferred = Vec::new();
-        for completion in self.deferred_uploads.drain(..) {
-            let mut remaining = Vec::new();
-            for (key, pixels) in completion.tiles {
+        self.deferred_uploads.retain_mut(|completion| {
+            completion.tiles.retain(|&key| {
                 let newer_preview = self
                     .latest_preview_generation
                     .get(&key)
                     .is_some_and(|generation| *generation > completion.stroke_generation);
                 if newer_preview {
-                    continue;
+                    return false;
                 }
                 if active_layer == Some(key.layer) {
                     trace.add_deferred();
-                    remaining.push((key, pixels));
-                    continue;
+                    return true;
                 }
                 if self.scene.tree().raster(key.layer).is_none() {
-                    continue;
+                    return false;
                 }
                 trace.add_upload_attempt();
-                match self.scene.upload_closed_tile(key, &pixels) {
+                let pixels = self
+                    .cpu_tiles
+                    .get(&key)
+                    .map_or(TRANSPARENT_HISTORY_TILE.as_slice(), Vec::as_slice);
+                match self.scene.upload_closed_tile(key, pixels) {
                     Ok(()) => {
                         trace.add_upload_success();
-                        if self.latest_preview_generation.get(&key)
-                            == Some(&completion.stroke_generation)
-                        {
-                            self.latest_preview_generation.remove(&key);
-                        }
+                        self.latest_preview_generation.remove(&key);
                     }
                     Err(LayerUploadError::LiveStrokeActive(_)) => {
                         trace.add_deferred();
-                        remaining.push((key, pixels));
+                        return true;
                     }
                     Err(error) => eprintln!(
                         "live-ink event=closed-tile-display-upload-failed stroke={} error={error:?}",
                         completion.ordinal,
                     ),
                 }
-            }
-            if !remaining.is_empty() {
-                deferred.push(DeferredTileUpload {
-                    ordinal: completion.ordinal,
-                    stroke_generation: completion.stroke_generation,
-                    tiles: remaining,
-                });
-            }
-        }
-        self.deferred_uploads = deferred;
+                false
+            });
+            !completion.tiles.is_empty()
+        });
         if let Some(history) = latest_history {
             self.projection.stage_history(history);
             self.publish_current_projection();
@@ -3785,13 +3799,6 @@ impl ActiveCanvas {
                     }
                     match self.scene.replace_live_stroke(layer) {
                         Ok(replacement) => {
-                            if replacement.cancelled.is_some()
-                                && let Some((previous_generation, _, _, _)) =
-                                    self.gpu_live_generation
-                            {
-                                self.latest_preview_generation
-                                    .retain(|_, latest| *latest != previous_generation);
-                            }
                             // A discontinuity can discard an admitted Begin
                             // before GPU submission. Semantic generations and
                             // device-local tokens therefore need not coincide.
@@ -3835,11 +3842,6 @@ impl ActiveCanvas {
                     };
                     match self.scene.apply_live_dabs(painter, token, &dabs) {
                         Ok(submission) => {
-                            if let Some(dirty) = submission.document_dirty {
-                                for key in paint_dirty_tiles(token.layer(), dirty) {
-                                    self.latest_preview_generation.insert(key, generation);
-                                }
-                            }
                             if submission.dab_count > 0 {
                                 self.gpu_batches = self.gpu_batches.saturating_add(1);
                                 if self.gpu_batch_logs_remaining > 0 {
@@ -3855,6 +3857,11 @@ impl ActiveCanvas {
                                         elapsed_since_launch(),
                                     );
                                 }
+                            }
+                        }
+                        Err(LiveStrokeError::SparseAtlasExhausted) => {
+                            if !self.defer_live_preview(generation, token) {
+                                break;
                             }
                         }
                         Err(error) => {
@@ -3881,9 +3888,12 @@ impl ActiveCanvas {
                         continue;
                     }
                     match self.scene.finish_live_stroke(token, disposition) {
-                        Ok(_) if disposition == LiveStrokeDisposition::Cancel => {
-                            self.latest_preview_generation
-                                .retain(|_, preview_generation| *preview_generation != generation);
+                        Ok(outcome) if disposition == LiveStrokeDisposition::Commit => {
+                            // While active, the layer defers all closed uploads. Only a
+                            // committed preview can supersede an earlier durable payload.
+                            self.latest_preview_generation.extend(
+                                outcome.dirty_tiles.into_iter().map(|key| (key, generation)),
+                            );
                         }
                         Ok(_) => {}
                         Err(error) => {
@@ -3901,6 +3911,23 @@ impl ActiveCanvas {
         }
     }
 
+    fn defer_live_preview(&mut self, generation: u64, token: LiveStrokeToken) -> bool {
+        self.gpu_live_generation = None;
+        if let Err(error) = self
+            .scene
+            .finish_live_stroke(token, LiveStrokeDisposition::Cancel)
+        {
+            self.fail_gpu_transaction("preview-rollback", generation, None, &error);
+            return false;
+        }
+        // Only the speculative GPU copy was cancelled. End and Cancel still
+        // act on the full input path, including samples before this rollback.
+        self.stroke.live_ink.publish_activation_notice(
+            "미리보기 공간이 부족합니다. 펜이나 마우스 버튼을 놓으면 획 전체가 표시됩니다.".into(),
+        );
+        true
+    }
+
     fn fail_gpu_transaction(
         &mut self,
         stage: &str,
@@ -3911,21 +3938,15 @@ impl ActiveCanvas {
         let token = failed_token
             .or_else(|| self.gpu_live_generation.map(|(_, token, _, _)| token))
             .or_else(|| self.scene.active_live_stroke());
-        let failed_generation = self
-            .gpu_live_generation
-            .map_or(generation, |(active, _, _, _)| active);
         self.gpu_live_generation = None;
-        if let Some(token) = token {
-            self.latest_preview_generation
-                .retain(|_, preview_generation| *preview_generation != failed_generation);
-            if let Err(cancel_error) = self
+        if let Some(token) = token
+            && let Err(cancel_error) = self
                 .scene
                 .finish_live_stroke(token, LiveStrokeDisposition::Cancel)
-            {
-                eprintln!(
-                    "native-canvas event=gpu-live-cancel-after-failure-failed generation={generation} error={cancel_error:?}"
-                );
-            }
+        {
+            eprintln!(
+                "native-canvas event=gpu-live-cancel-after-failure-failed generation={generation} error={cancel_error:?}"
+            );
         }
         self.stroke.fail_closed("gpu-transaction-failed");
         self.stroke.gpu_ops.clear();
@@ -4650,11 +4671,10 @@ impl StrokePipeline {
                 }
                 continue;
             }
-            let mut begin_path = (sample.phase == PointerPhase::Begin).then(|| {
-                StrokePath::with_scale(
-                    drawing.smoothing_for_stroke(sample.eraser),
-                    self.live_ink.canvas_viewport_snapshot().zoom,
-                )
+            let begin_view = (sample.phase == PointerPhase::Begin)
+                .then(|| self.live_ink.canvas_viewport_snapshot());
+            let mut begin_path = begin_view.map(|view| {
+                StrokePath::with_scale(drawing.smoothing_for_stroke(sample.eraser), view.zoom)
             });
             let evaluated = if let Some(path) = &mut begin_path {
                 path.process(sample)
@@ -4749,6 +4769,15 @@ impl StrokePipeline {
                         });
                         append_gpu_dabs(&mut self.gpu_ops, generation, &mut self.scratch_dabs);
                         self.active = Some(LiveStroke {
+                            mouse_grid_view: begin_view
+                                .filter(|view| {
+                                    sample.device_id == u64::MAX
+                                        && sample.viewport_revision == view.revision
+                                        && view.zoom * view.scale < 1.0
+                                        && drawing.smoothing_for_stroke(sample.eraser) == 0
+                                        && self.selected_mask.is_none()
+                                })
+                                .and_then(CanvasViewportSnapshot::window_viewport_transform),
                             mask_work,
                             mask: self.selected_mask,
                             token,
@@ -4891,6 +4920,9 @@ impl StrokePipeline {
                                     disposition: LiveStrokeDisposition::Commit,
                                 });
                                 let request = ClosedStrokeRequest {
+                                    mouse_grid_view: active
+                                        .mouse_grid_view
+                                        .filter(|_| admitted.legacy_mouse_end),
                                     mask: active.mask,
                                     ordinal: self.closed_strokes,
                                     stroke_generation: active.generation,
@@ -5188,6 +5220,8 @@ impl StrokePipeline {
         self.closed_strokes = self.closed_strokes.saturating_add(1);
         let sample_count = recorded.sample_count;
         let request = ClosedStrokeRequest {
+            // Without a physical Up the input source is not yet sealed.
+            mouse_grid_view: None,
             mask: active.mask,
             ordinal: self.closed_strokes,
             stroke_generation: active.generation,
@@ -5357,6 +5391,7 @@ impl Drop for ActiveCanvas {
 }
 
 struct LiveStroke {
+    mouse_grid_view: Option<ViewportTransform>,
     mask_work: nyatidraw_paint_cpu::MaskStrokeBudget,
     mask: Option<nyatidraw_document::LayerMask>,
     alpha_locked: bool,
@@ -5417,22 +5452,6 @@ fn append_gpu_dabs(
     });
 }
 
-fn paint_dirty_tiles(layer: LayerId, dirty: SignedDirtyRect) -> impl Iterator<Item = TileKey> {
-    let tile_edge = i64::from(TILE_EDGE);
-    let min_x = dirty.min_x.div_euclid(tile_edge);
-    let min_y = dirty.min_y.div_euclid(tile_edge);
-    let max_x = dirty.max_x.saturating_sub(1).div_euclid(tile_edge);
-    let max_y = dirty.max_y.saturating_sub(1).div_euclid(tile_edge);
-    (min_y..=max_y).flat_map(move |y| {
-        (min_x..=max_x).map(move |x| TileKey {
-            layer,
-            mip: 0,
-            x: i32::try_from(x).expect("signed dirty tile x fits i32"),
-            y: i32::try_from(y).expect("signed dirty tile y fits i32"),
-        })
-    })
-}
-
 impl LiveStroke {
     fn retain_sample(&mut self, sample: StylusSample) {
         if self.samples.len() < MAX_SAMPLES_PER_STROKE {
@@ -5447,6 +5466,7 @@ impl LiveStroke {
 }
 
 struct ClosedStrokeRequest {
+    mouse_grid_view: Option<ViewportTransform>,
     mask: Option<nyatidraw_document::LayerMask>,
     alpha_locked: bool,
     selection: Option<Arc<nyatidraw_paint_cpu::SelectionMask>>,
@@ -6130,31 +6150,43 @@ struct ClosedStrokeCompletion {
 struct DeferredTileUpload {
     ordinal: u64,
     stroke_generation: u64,
-    tiles: Vec<(TileKey, Vec<u8>)>,
+    tiles: Vec<TileKey>,
 }
 
 /// Adopt every fresh durable payload, even when a newer GPU preview hides it.
-/// Append after older GPU work: uploading a new generation first could remove
-/// its preview guard and let an older deferred upload overwrite it afterward.
+/// Retire the union of authoritative changes and that generation's GPU-only
+/// tiles (including zero-coverage corners); an absent CPU tile is transparent.
 fn adopt_materialized_completions(
     cpu_tiles: &mut BTreeMap<TileKey, Vec<u8>>,
     pending_uploads: &mut Vec<DeferredTileUpload>,
+    preview_generations: &BTreeMap<TileKey, u64>,
     completed: impl IntoIterator<Item = ClosedStrokeCompletion>,
-    mut record_cpu_clone: impl FnMut(usize),
 ) -> Option<HistoryProjection> {
     let mut latest_history = None;
     for completion in completed {
         if let Some(history) = completion.history {
             latest_history = Some(history);
         }
-        for (key, pixels) in &completion.tiles {
-            record_cpu_clone(pixels.len());
-            cpu_tiles.insert(*key, pixels.clone());
+        let generation = completion.stroke_generation;
+        let mut tiles = Vec::with_capacity(completion.tiles.len());
+        for (key, pixels) in completion.tiles {
+            cpu_tiles.insert(key, pixels);
+            if preview_generations
+                .get(&key)
+                .is_none_or(|&latest| latest < generation)
+            {
+                tiles.push(key);
+            }
         }
+        tiles.extend(
+            preview_generations
+                .iter()
+                .filter_map(|(&key, &latest)| (latest == generation).then_some(key)),
+        );
         pending_uploads.push(DeferredTileUpload {
             ordinal: completion.ordinal,
             stroke_generation: completion.stroke_generation,
-            tiles: completion.tiles,
+            tiles,
         });
     }
     latest_history
@@ -6290,7 +6322,7 @@ fn materialization_loop(
             continue;
         }
         let edit_tree = animation_state.edit_tree(&preview_tree);
-        let request = match work {
+        let mut request = match work {
             WorkerRequest::TransformPose { .. } => {
                 unreachable!("handled before frame tree projection")
             }
@@ -7031,6 +7063,9 @@ fn materialization_loop(
         let queue_wait_micros = started_at.duration_since(request.enqueued_at).as_micros();
         let snapshot_id = SnapshotId(next_id);
         let replay_timing = Span::new(Stage::Replay);
+        if let Some(view) = request.mouse_grid_view {
+            mouse_grid::refine(view, &request.brush.preset, &mut request.samples);
+        }
         let result = session.prepare_round_stroke_with_options(
             snapshot_id,
             HistoryNodeId(next_id),
@@ -7497,6 +7532,7 @@ pub(crate) fn system_timestamp_ns() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nyatidraw_tiles::TILE_EDGE;
 
     #[test]
     fn flipped_pen_eraser_snapshot_preserves_the_next_painted_stroke() {
@@ -7594,27 +7630,39 @@ mod tests {
             let mut pending = vec![DeferredTileUpload {
                 ordinal: 1,
                 stroke_generation: 1,
-                tiles: vec![(key, vec![1; TILE_BYTE_LEN])],
+                tiles: vec![key],
             }];
+            let preview_only = TileKey { x: -2, ..key };
+            let superseded = TileKey { x: -3, ..key };
+            let preview_generations =
+                BTreeMap::from([(key, 2), (preview_only, 2), (superseded, 3)]);
             let fresh = (2..2 + fresh_count).map(|generation| {
                 let mut history = HistoryProjection::initial();
                 history.has_older_entries = generation == 3;
+                let mut tiles = vec![(key, vec![u8::try_from(generation).unwrap(); TILE_BYTE_LEN])];
+                if generation == 2 {
+                    tiles.push((superseded, vec![9; TILE_BYTE_LEN]));
+                }
                 ClosedStrokeCompletion {
                     coverage: None,
                     ordinal: generation,
                     stroke_generation: generation,
-                    tiles: vec![(key, vec![u8::try_from(generation).unwrap(); TILE_BYTE_LEN])],
+                    tiles,
                     history: Some(history),
                 }
             });
-            let mut copied = Vec::new();
-            let history = adopt_materialized_completions(&mut cpu, &mut pending, fresh, |bytes| {
-                copied.push(bytes);
-            });
-            assert_eq!(
-                copied,
-                vec![TILE_BYTE_LEN; usize::try_from(fresh_count).unwrap()]
-            );
+            let history =
+                adopt_materialized_completions(&mut cpu, &mut pending, &preview_generations, fresh);
+            if fresh_count != 0 {
+                let mut retire = pending[1].tiles.clone();
+                retire.sort_unstable();
+                assert_eq!(retire, [preview_only, key]);
+                assert!(!cpu.contains_key(&preview_only));
+                assert_eq!(cpu[&superseded], vec![9; TILE_BYTE_LEN]);
+                if fresh_count == 2 {
+                    assert!(pending[2].tiles.contains(&superseded));
+                }
+            }
             assert_eq!(
                 cpu[&key],
                 vec![u8::try_from(1 + fresh_count).unwrap(); TILE_BYTE_LEN]
@@ -7634,15 +7682,12 @@ mod tests {
             // Another render can retry all pending GPU work; none of it is
             // accepted as fresh CPU/history authority or copied a second time.
             let before = cpu.clone();
-            let copied_before = copied.len();
             assert!(
-                adopt_materialized_completions(&mut cpu, &mut pending, [], |bytes| copied
-                    .push(bytes))
-                .is_none()
+                adopt_materialized_completions(&mut cpu, &mut pending, &preview_generations, [])
+                    .is_none()
             );
             assert_eq!(cpu, before);
-            assert_eq!(copied.len(), copied_before);
-            assert_eq!(pending.first().unwrap().tiles[0].1, vec![1; TILE_BYTE_LEN]);
+            assert_eq!(pending.first().unwrap().tiles, [key]);
         }
     }
 
@@ -9658,6 +9703,7 @@ mod tests {
             let mut token = begin_round_stroke(&mut evaluator, &LIVE_BRUSH, begin, &mut dabs);
             evaluator.push(&mut token, &[end], &mut dabs);
             ClosedStrokeRequest {
+                mouse_grid_view: None,
                 mask: None,
                 selection: None,
                 alpha_locked: false,

@@ -36,14 +36,43 @@ fn filtered_level(document: vec2<f32>, local: vec2<f32>, level: i32) -> vec4<f32
     );
 }
 
+// At coarse LODs several signed tiles contribute to the same aligned cell.
+// Its half-texel filter halo must survive clipping at every zoom and rotation.
+fn tile_bounds(footprint: f32) -> vec4<f32> {
+    if footprint <= 1.00001 {
+        return vec4(params.tile_origin.xy, params.tile_origin.xy + vec2(128.0));
+    }
+    let support = exp2(ceil(log2(footprint)));
+    let cell_origin = floor(params.tile_origin.xy / support) * support;
+    return vec4(cell_origin - vec2(support * 0.5),
+                cell_origin + vec2(max(128.0, support) + support * 0.5));
+}
+
 @vertex
 fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4<f32> {
-    let positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
+    let corners = array<vec2<f32>, 6>(
+        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
     );
-    return vec4<f32>(positions[vertex_index], 0.0, 1.0);
+    let corner = corners[vertex_index];
+    let dx = params.document_x.xy;
+    let dy = params.document_y.xy;
+    let det = dx.x * dy.y - dx.y * dy.x;
+    if det == 0.0 {
+        return vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+    }
+    let footprint = max(length(dx), length(dy));
+    let bounds = tile_bounds(footprint);
+    let offset = vec2(params.document_x.z, params.document_y.z);
+    let screen_size = params.document_size.zw;
+    // Round outward even when the fragment's document coordinate has a
+    // large exponent. The fragment remains authoritative at the boundary.
+    let magnitude = abs(offset) + vec2(dot(abs(dx), screen_size), dot(abs(dy), screen_size));
+    let pad = vec2(footprint) + magnitude * 0.000001;
+    let local = mix(bounds.xy - offset - pad, bounds.zw - offset + pad, corner);
+    let screen = vec2(dy.y * local.x - dx.y * local.y,
+                      dx.x * local.y - dy.x * local.x) / det;
+    return vec4(screen / screen_size * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
 }
 
 @fragment
@@ -85,11 +114,8 @@ fn fragment_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f3
     } else {
         let lod = log2(footprint);
         let low = i32(floor(lod));
-        let support = exp2(ceil(lod));
-        let cell_origin = floor(params.tile_origin.xy / support) * support;
-        let cell_size = max(128.0, support);
-        if any(document < cell_origin - vec2(support * 0.5))
-            || any(document >= cell_origin + vec2(cell_size + support * 0.5)) {
+        let bounds = tile_bounds(footprint);
+        if any(document < bounds.xy) || any(document >= bounds.zw) {
             discard;
         }
         artwork = mix(filtered_level(document, local, low), filtered_level(document, local, low + 1), fract(lod));

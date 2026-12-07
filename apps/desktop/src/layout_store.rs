@@ -280,12 +280,12 @@ fn load(path: &Path) -> std::io::Result<Option<DockTree>> {
 }
 
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let (temporary, mut file) = loop {
         let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let temporary = parent.join(format!(

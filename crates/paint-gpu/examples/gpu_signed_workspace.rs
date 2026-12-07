@@ -4,7 +4,9 @@ use nyatidraw_api::{ContentRootId, GroupId, LayerId, TileCoordinate};
 use nyatidraw_brush::BrushDab;
 use nyatidraw_document::{GroupNode, LayerNode, LayerTree, LayerTreeNode};
 use nyatidraw_input::{Point, ViewportTransform};
-use nyatidraw_paint_gpu::{GpuCompositeScene, GpuRoundDabPainter, LiveStrokeDisposition};
+use nyatidraw_paint_gpu::{
+    GpuCompositeScene, GpuRoundDabPainter, LiveStrokeDisposition, LiveStrokeError,
+};
 use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey};
 
 const SIZE: u32 = 256;
@@ -172,6 +174,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &readback(&scene, &device, &queue)?,
         physical.x.floor() as u32,
         physical.y.floor() as u32,
+        [255, 0, 0, 255],
+    )?;
+
+    // An oversized off-page batch must not dirty a page pixel, register
+    // unrestorable new keys, or invalidate the backup of the admitted prefix.
+    let overflow_token = scene.begin_live_stroke(LAYER).map_err(debug_error)?;
+    let dab = BrushDab {
+        center: Point { x: -64.0, y: 64.0 },
+        radius_px: 15.0,
+        opacity: 0.8,
+        flow: 1.0,
+        hardness: 0.2,
+        grain: None,
+    };
+    scene
+        .apply_live_dabs(&mut replacement, overflow_token, &[dab])
+        .map_err(debug_error)?;
+    let overflow: Vec<_> = (0..=device.limits().max_texture_array_layers.min(2048) / 2)
+        .map(|i| BrushDab {
+            center: Point {
+                x: -192.0 - 128.0 * f64::from(i),
+                y: 64.0,
+            },
+            ..dab
+        })
+        .collect();
+    if scene.apply_live_dabs(&mut replacement, overflow_token, &overflow)
+        != Err(LiveStrokeError::SparseAtlasExhausted)
+    {
+        return Err("oversized sparse live batch was not rejected".into());
+    }
+    let rollback = scene
+        .finish_live_stroke(overflow_token, LiveStrokeDisposition::Cancel)
+        .map_err(debug_error)?;
+    if rollback.dirty_tiles != [negative] {
+        return Err("rejected sparse batch changed transaction membership".into());
+    }
+    scene.render_viewport(viewport).map_err(debug_error)?;
+    require_pixel(
+        &readback(&scene, &device, &queue)?,
+        64,
+        64,
         [255, 0, 0, 255],
     )?;
 

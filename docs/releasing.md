@@ -1,7 +1,11 @@
-# Windows 알파판 배포
+# Windows 배포
 
 홈페이지: <https://nyabia.github.io/nyatidraw/>
 소스/배포: <https://github.com/nyabia/nyatidraw>
+
+## 버전과 업데이트
+
+0.1.28부터 `MAJOR.MINOR.PATCH`를 사용한다. 태그는 `v0.1.28`, Cargo와 설치 패키지 버전은 `0.1.28`이다. 같은 변경에 workspace 버전과 `docs/releases/<버전>.md`를 반영하고, 해당 커밋의 Windows CI와 웹 빌드가 성공한 뒤 태그를 붙인다. 과거 알파 태그와 설치 파일은 바꾸지 않는다.
 
 ## alpha.27 공개판 확인
 
@@ -376,20 +380,20 @@ Astro/Starlight 사용자 문서와 범용 유저스크립트는 Windows 버전�
 ## 자동화 범위
 
 - `Windows CI`: PR/main의 코드 변경에서 기존 핵심 테스트, fmt, Clippy, GPUI release 빌드.
-- `Website`: 홈페이지 변경/릴리스 게시 변경 및 릴리스 workflow의 직접 호출로 Pages 갱신.
+- `Website`: 홈페이지 변경과 Windows 릴리스 성공 후 `main`에서 Pages를 갱신한다.
   실행 파일은 Releases에서 받는다.
-- `Windows alpha release`: `v0.1.0-alpha.1` 형태의 태그 push로
+- `Windows release`: `v0.1.28` 형태의 태그 push로
   검증→GPUI release 빌드→설치 파일/업데이트 피드 생성→파일 업로드→
-  GitHub 사전 릴리스 자동 공개→Pages 다운로드 링크 갱신까지 진행한다.
+  GitHub 최신 릴리스 공개→Pages 다운로드 링크 갱신까지 진행한다.
   업로드 중에만 초안을 사용하며, 성공하면 별도 승인 없이 공개한다.
   테스트·빌드·패키징·업로드 실패 시 공개 단계로 진행하지 않는다.
   일반 main push는 Windows 설치판을 배포하지 않는다. 웹·공용 코드·사이트 경로 변경은
-  Website workflow를 통해 웹판과 문서를 게시한다. 정식 버전 태그는 아직 지원하지 않는다.
+  Website workflow를 통해 웹판과 문서를 게시한다.
 
 태그 push가 배포 승인이다. 아래 설치 확인과 버전별 필수 수정은 **태그 생성 전**에 끝낸다.
 CI 성공만으로 설치·실제 펜·GUI 검증을 대신하지 않는다.
-수동 실행도 기존 알파 태그를 ref로 지정해야 하며, 브랜치에서 실행하면 실패한다.
-예: `gh workflow run release.yml --ref v0.1.0-alpha.N` (N은 실제 버전 번호).
+수동 실행도 기존 버전 태그를 ref로 지정해야 하며, 브랜치에서 실행하면 실패한다.
+예: `gh workflow run release.yml --ref v0.1.28`.
 버전 입력으로 main의 코드를 임의의 새 태그에 배포하는 경로는 제공하지 않는다.
 이 workflow 변경이 포함된 커밋에 새 태그를 만들어야 새 동작이 적용된다.
 
@@ -408,7 +412,7 @@ GPUI 웹 UI는 Rust `nightly-2026-06-09`로 빌드하며, 웹과 복구 Worker�
 
 ```powershell
 ./tools/build-dev.ps1
-./tools/package-release.ps1 -Version 0.1.0-alpha.1
+./tools/package-release.ps1 -Version 0.1.28
 ```
 
 패키징에는 .NET 8 이상이 필요하지만 앱 사용자에게 .NET SDK를 요구하지 않는다.
@@ -425,11 +429,11 @@ Visual Studio의 C++ x64 재배포 구성 요소가 필요하다. 설치판·포
 
 1. 설치 파일에서 시작 메뉴 실행과 새 그림·PNG/ntdr 열기를 확인한다.
 2. 그리기→Save→정상 종료→별도 프로세스 재실행으로 작품과 PNG를 확인한다.
-3. 이전 알파판에서 새 알파판 다운로드→저장 후 업데이트→기존 작품 재열기를 확인한다.
+3. 이전 설치판에서 새 버전 다운로드→저장 후 업데이트→기존 작품 재열기를 확인한다.
 4. 오프라인/잘못된 다운로드/저장 실패 시 현재 앱이나 작품을 잃지 않는지 확인한다.
 5. 검증 결과, 지원 범위, 알려진 제한을 문서에 기록하고 필수 수정을 완료한 커밋에 태그를 단다.
 6. 태그를 push한 뒤 릴리스 workflow의 공개·Pages 갱신 성공과 다운로드 대상을 확인한다.
-   GITHUB_TOKEN의 release 이벤트에 의존하지 않고 재사용 Website workflow를 직접 호출한다.
+   `GITHUB_TOKEN`이 만든 릴리스 이벤트 대신 Windows 릴리스 작업의 성공으로 `main`의 Website 작업을 시작한다.
 
 아래는 초기 알파판 당시의 점검 목록이며 현재 미구현 목록이 아니다.
 당시 다음 버전 태그 전 필수 작업: NTDR 용량 개선, 투명 래스터 한 장으로 새 문서 시작,
@@ -444,7 +448,7 @@ NyatiDraw 로고, Alpha 별도 설치 정체성 제거, 사이드바 폭 조절.
 기존 `NyatiDraw.Alpha` 설치·레지스트리·기본 파일 연결은 자동으로 제거하거나 승계하지 않는다.
 기존 설치를 지우고 새 설치로 전환하는 실제 작업은 별도로 사용자가 선택한다.
 
-새 제품의 알파판은 `nyatidraw-alpha` 업데이트 채널을 사용한다.
+제품 `NyatiDraw`는 기존 설치본과 호환되도록 버전 표기에서 알파를 뺀 후에도 `nyatidraw-alpha` 업데이트 채널을 유지한다.
 이미 배포된 구 Alpha updater가 다른 제품 ID를 검사하지 않으므로 기존 `alpha` 피드와
 분리해 잘못된 교차 업데이트를 차단한다. 새 updater는 원격/캐시 패키지의 제품 ID도 검증한다.
 산출물은 `releases.nyatidraw-alpha.json`, `assets.nyatidraw-alpha.json`을 포함한다.
@@ -575,9 +579,7 @@ GitHub Windows runner에서 기존 테스트·Clippy·release 빌드까지 통�
 개발 도구나 WebView2가 없는 깨끗한 Windows 머신, 전원 차단 중 업데이트, 실제 펜·고주사율,
 탐색기 Open With는 미검증이다. 이 결과를 해당 환경의 증거로 확대하지 않는다.
 
-Pages 환경의 deployment branch 정책은 `main` 브랜치와 `v*-alpha.*` 태그를 허용한다.
-릴리스 이벤트의 실행 ref는 태그이므로 태그 정책이 없으면 checkout을 main으로 지정해도
-배포가 거절된다. 첫 릴리스에서 이를 확인하고 알파 태그 정책을 추가했다.
+Pages 배포는 `main`에서 실행한다. 태그 작업의 성공을 `workflow_run`으로 받아 다운로드 링크를 갱신하므로 버전 태그에 Pages 환경 권한을 부여할 필요가 없다. 수동으로 릴리스를 철회하거나 자산을 바꾼 경우에는 `main`의 `Website`를 다시 실행한다.
 
 ## 간단한 의존성 점검
 

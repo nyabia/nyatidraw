@@ -9,8 +9,7 @@ use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            BeginPaint, ClientToScreen, EndPaint, InvalidateRect, MapWindowPoints, PAINTSTRUCT,
-            ScreenToClient,
+            BeginPaint, ClientToScreen, EndPaint, MapWindowPoints, PAINTSTRUCT, ScreenToClient,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::HiDpi::GetDpiForWindow,
@@ -52,6 +51,9 @@ mod composition_surface;
 mod palm_rejection;
 mod picker_overlay;
 mod present_trace;
+#[cfg(test)]
+mod raw_ink_acceptance;
+mod raw_ink_path;
 
 const WM_NAYATI_REDRAW: u32 = WM_APP + 0x4e1;
 const WM_NAYATI_CLOSE: u32 = WM_APP + 0x4e3;
@@ -876,6 +878,13 @@ unsafe extern "system" fn canvas_wnd_proc(
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == CLOSE_TIMER => {
+                if state.mouse.precision.is_some()
+                    && state
+                        .mouse
+                        .flush_raw_path(current_message(hwnd, message, wparam, lparam).time, false)
+                {
+                    state.live_ink.request_redraw();
+                }
                 state.poll_close(hwnd);
                 return LRESULT(0);
             }
@@ -889,13 +898,9 @@ unsafe extern "system" fn canvas_wnd_proc(
                 return LRESULT(0);
             }
             WM_NAYATI_REDRAW => {
-                // Keep the bridge's pending bit set until WM_PAINT begins.
-                // Posted wakeups must not run a surface wait ahead of queued
-                // pointer messages. Windows coalesces the invalid region and
-                // paints after higher-priority input/posted messages drain.
-                // SAFETY: invalidate this live child without synchronous paint
-                // or background erasure; WM_PAINT owns BeginPaint/EndPaint.
-                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                // Ink is presented by the render actor, not by GDI. An occluded
+                // DirectComposition child may not receive WM_PAINT for this wake.
+                state.render(hwnd);
                 return LRESULT(0);
             }
             WM_NAYATI_SAVE_AS => {
@@ -1608,7 +1613,7 @@ fn observe_raw_mouse(
             || state.viewport.drag.is_some()
             || (state.mouse.active.is_some() && capture != hwnd);
         let admitted = if blocked || packet.is_none() {
-            state.mouse.recent_raw = None;
+            state.mouse.raw_start.reset();
             state.mouse.precision.is_some() && state.mouse.cancel(timestamp_ms)
         } else if let Some(packet) = packet {
             state.mouse.observe_raw(
@@ -2218,7 +2223,9 @@ impl TexturePresenter {
 #[derive(Clone, Copy)]
 struct MouseStroke {
     mapping: nyatidraw_input_platform::ViewportSnapshot,
+    begin_client_px: nyatidraw_input::Point,
     last_document_point: nyatidraw_input::Point,
+    refine_raw_ink: bool,
 }
 
 struct WindowsMouseInput {
@@ -2230,7 +2237,7 @@ struct WindowsMouseInput {
     next_sequence: u64,
     timestamp_epoch_ms: u64,
     last_timestamp_ms: Option<u32>,
-    recent_raw: Option<nyatidraw_input_platform::WindowsRawMousePacket>,
+    raw_start: nyatidraw_input_platform::WindowsRawMouseStart,
     precision: Option<MousePrecisionStroke>,
     trace_precision: bool,
 }
@@ -2238,7 +2245,8 @@ struct WindowsMouseInput {
 struct MousePrecisionStroke {
     device_id: usize,
     motion: nyatidraw_input_platform::CursorAlignedMouseMotion,
-    begin_timestamp_ms: u32,
+    path: Option<raw_ink_path::RawInkPath>,
+    raw_down_timestamp_ms: u32,
     released: bool,
     moved: bool,
     packets: u64,
@@ -2256,7 +2264,7 @@ impl WindowsMouseInput {
             next_sequence: 1_u64 << 63,
             timestamp_epoch_ms: 0,
             last_timestamp_ms: None,
-            recent_raw: None,
+            raw_start: nyatidraw_input_platform::WindowsRawMouseStart::default(),
             precision: None,
             trace_precision: std::env::var_os("NAYATI_MOUSE_INPUT_TRACE").is_some(),
         }
@@ -2271,24 +2279,13 @@ impl WindowsMouseInput {
     }
 
     fn observe(&mut self, message: &MSG) -> bool {
+        use nyatidraw_input_platform::WindowsMouseMessage;
+
         if message.message == WM_CAPTURECHANGED {
             return self.capture_lost(message.time);
         }
         if message.message == WM_MOUSEMOVE && self.precision.is_some() {
             return false;
-        }
-        if message.message == WM_LBUTTONDOWN
-            && self.recent_raw.is_some_and(|packet| {
-                !packet.matches_legacy_down(
-                    message.time,
-                    nyatidraw_input::Point {
-                        x: f64::from(message.pt.x),
-                        y: f64::from(message.pt.y),
-                    },
-                )
-            })
-        {
-            self.recent_raw = None;
         }
         // SAFETY: `message` is a live stack value for this call only.
         if let Err(error) = unsafe {
@@ -2303,7 +2300,29 @@ impl WindowsMouseInput {
         let mut admitted = false;
         for index in 0..self.batch.events().len() {
             let event = self.batch.events()[index];
-            admitted |= self.admit(event);
+            match event.message {
+                WindowsMouseMessage::Down => {
+                    admitted |= self.begin_legacy_mouse(
+                        event,
+                        nyatidraw_input::Point {
+                            x: f64::from(message.pt.x),
+                            y: f64::from(message.pt.y),
+                        },
+                    );
+                }
+                WindowsMouseMessage::Move => {
+                    if self.raw_start.awaiting_raw_down()
+                        && self.active.is_some_and(|stroke| {
+                            stroke.begin_client_px == event.position_client_px
+                        })
+                    {
+                        continue;
+                    }
+                    self.raw_start.reset();
+                    admitted |= self.move_to(event);
+                }
+                WindowsMouseMessage::Up => admitted |= self.end(event),
+            }
         }
         admitted
     }
@@ -2312,7 +2331,6 @@ impl WindowsMouseInput {
         // Drop the platform recorder's down/history state as well as the
         // stroke. A later hover/Up cannot resume or finish a cancelled stroke.
         self.batch = nyatidraw_input_platform::WindowsMouseMessageBuffer::default();
-        self.recent_raw = None;
         self.cancel(timestamp_ms)
     }
 
@@ -2322,6 +2340,72 @@ impl WindowsMouseInput {
             nyatidraw_input_platform::WindowsMouseMessage::Move => self.move_to(event),
             nyatidraw_input_platform::WindowsMouseMessage::Up => self.end(event),
         }
+    }
+
+    fn begin_legacy_mouse(
+        &mut self,
+        event: nyatidraw_input_platform::WindowsMouseEvent,
+        screen_px: nyatidraw_input::Point,
+    ) -> bool {
+        if !self.begin(event) {
+            self.raw_start.reset();
+            return false;
+        }
+        if let Some(packet) = self.raw_start.legacy_down(event.timestamp_ms, screen_px)
+            && !self.start_precision(packet)
+        {
+            self.raw_start.reset();
+        }
+        if self.trace_precision {
+            eprintln!(
+                "desktop-input event=mouse-stroke-begin mode={} alignment_bound_px=0.5",
+                if self.precision.is_some() {
+                    "cursor-aligned-raw"
+                } else if self.raw_start.awaiting_raw_down() {
+                    "awaiting-raw-down"
+                } else {
+                    "legacy"
+                }
+            );
+        }
+        while let Some(packet) = self.raw_start.pop_early_motion() {
+            self.observe_raw(
+                packet,
+                nyatidraw_input::Point {
+                    x: packet.position_screen_px.x - screen_px.x + event.position_client_px.x,
+                    y: packet.position_screen_px.y - screen_px.y + event.position_client_px.y,
+                },
+            );
+            if self.precision.is_none() {
+                self.raw_start.reset();
+                break;
+            }
+        }
+        true
+    }
+
+    fn start_precision(&mut self, packet: nyatidraw_input_platform::WindowsRawMousePacket) -> bool {
+        self.precision = self.active.and_then(|stroke| {
+            let policy = nyatidraw_input_platform::windows_mouse_motion_policy()?;
+            let motion = nyatidraw_input_platform::CursorAlignedMouseMotion::new(
+                stroke.begin_client_px,
+                packet.timestamp_ms,
+                policy,
+            )?;
+            Some(MousePrecisionStroke {
+                device_id: packet.device_id,
+                motion,
+                path: stroke.refine_raw_ink.then(|| {
+                    raw_ink_path::RawInkPath::new(stroke.begin_client_px, packet.timestamp_ms)
+                }),
+                raw_down_timestamp_ms: packet.timestamp_ms,
+                released: false,
+                moved: false,
+                packets: 0,
+                max_alignment_residual_px: 0.0,
+            })
+        });
+        self.precision.is_some()
     }
 
     fn begin(&mut self, event: nyatidraw_input_platform::WindowsMouseEvent) -> bool {
@@ -2343,35 +2427,13 @@ impl WindowsMouseInput {
         ) {
             self.active = Some(MouseStroke {
                 mapping,
+                begin_client_px: event.position_client_px,
                 last_document_point: document,
+                refine_raw_ink: self.device_id == u64::MAX
+                    && viewport.zoom * viewport.scale < 1.0
+                    && !alt_is_down()
+                    && self.live_ink.is_unsmoothed_brush(),
             });
-            self.precision = self.recent_raw.take().and_then(|packet| {
-                let policy = nyatidraw_input_platform::windows_mouse_motion_policy()?;
-                let motion = nyatidraw_input_platform::CursorAlignedMouseMotion::new(
-                    event.position_client_px,
-                    event.timestamp_ms,
-                    policy,
-                )?;
-                Some(MousePrecisionStroke {
-                    device_id: packet.device_id,
-                    motion,
-                    begin_timestamp_ms: event.timestamp_ms,
-                    released: false,
-                    moved: false,
-                    packets: 0,
-                    max_alignment_residual_px: 0.0,
-                })
-            });
-            if self.trace_precision {
-                eprintln!(
-                    "desktop-input event=mouse-stroke-begin mode={} alignment_bound_px=0.5",
-                    if self.precision.is_some() {
-                        "cursor-aligned-raw"
-                    } else {
-                        "legacy"
-                    }
-                );
-            }
             true
         } else {
             self.active = None;
@@ -2409,34 +2471,43 @@ impl WindowsMouseInput {
     }
 
     fn end(&mut self, mut event: nyatidraw_input_platform::WindowsMouseEvent) -> bool {
+        self.raw_start.reset();
         if self.active.is_some_and(|active| {
             self.live_ink.canvas_viewport_snapshot().revision != active.mapping.revision
         }) {
             return self.cancel(event.timestamp_ms);
         }
-        let Some(active) = self.active.take() else {
-            self.precision = None;
-            return false;
-        };
-        let precision = self.precision.take();
-        self.trace_precision_end("end", precision.as_ref());
-        if let Some(mut precision) = precision
+        if let Some(precision) = self.precision.as_mut()
             && precision.moved
             && let Some(position) = precision.motion.finish(event.position_client_px)
         {
             event.position_client_px = position;
+            if let Some(path) = &mut precision.path {
+                path.append(position, event.timestamp_ms);
+                self.flush_raw_path(event.timestamp_ms, true);
+            }
         }
-        self.push(
+        let Some(active) = self.active.take() else {
+            self.precision = None;
+            return false;
+        };
+        self.trace_precision_end("end", self.precision.as_ref());
+        if self.precision.is_some() {
+            event.timestamp_ms = self.raw_stroke_time(event.timestamp_ms);
+        }
+        let admitted = self.push(
             nyatidraw_input::PointerPhase::End,
             active.mapping.document_point(event.position_client_px),
             active.mapping.revision,
             event.timestamp_ms,
-        )
+        );
+        self.precision = None;
+        admitted
     }
 
     fn cancel(&mut self, timestamp_ms: u32) -> bool {
         let precision = self.precision.take();
-        self.recent_raw = None;
+        self.raw_start.reset();
         let Some(active) = self.active.take() else {
             return false;
         };
@@ -2445,7 +2516,11 @@ impl WindowsMouseInput {
             nyatidraw_input::PointerPhase::Cancel,
             active.last_document_point,
             active.mapping.revision,
-            timestamp_ms,
+            if precision.is_some() {
+                self.raw_stroke_time(timestamp_ms)
+            } else {
+                timestamp_ms
+            },
         )
     }
 
@@ -2457,28 +2532,24 @@ impl WindowsMouseInput {
         if packet.promoted {
             return false;
         }
-        if !packet.relative || packet.device_id == 0 {
-            self.recent_raw = None;
-            return self.precision.is_some() && self.cancel(packet.timestamp_ms);
-        }
         let Some(precision) = self.precision.as_mut() else {
-            if self.active.is_none() {
-                self.recent_raw = Some(packet);
+            if (self.active.is_none() || self.raw_start.awaiting_raw_down())
+                && let Some(down) = self.raw_start.observe_raw(packet)
+            {
+                self.start_precision(down);
             }
             return false;
         };
-        if packet
-            .timestamp_ms
-            .wrapping_sub(precision.begin_timestamp_ms)
-            > u32::MAX / 2
+        if precision.released
+            || packet
+                .timestamp_ms
+                .wrapping_sub(precision.raw_down_timestamp_ms)
+                > u32::MAX / 2
         {
             return false;
         }
-        if precision.device_id != packet.device_id {
+        if !packet.relative || precision.device_id != packet.device_id {
             return self.cancel(packet.timestamp_ms);
-        }
-        if precision.released {
-            return false;
         }
         precision.packets = precision.packets.saturating_add(1);
         // The legacy Down already contains any motion in the down packet.
@@ -2503,11 +2574,41 @@ impl WindowsMouseInput {
             .max_alignment_residual_px
             .max((position_client_px.x - anchor.x).abs())
             .max((position_client_px.y - anchor.y).abs());
+        if let Some(path) = &mut precision.path {
+            path.append(position_client_px, packet.timestamp_ms);
+            return self.flush_raw_path(packet.timestamp_ms, false);
+        }
         self.move_to(nyatidraw_input_platform::WindowsMouseEvent {
             message: nyatidraw_input_platform::WindowsMouseMessage::Move,
-            timestamp_ms: packet.timestamp_ms,
+            timestamp_ms: self.raw_stroke_time(packet.timestamp_ms),
             position_client_px,
         })
+    }
+
+    fn flush_raw_path(&mut self, now: u32, finishing: bool) -> bool {
+        let mut admitted = false;
+        while let Some((position_client_px, time)) = self
+            .precision
+            .as_mut()
+            .and_then(|precision| precision.path.as_mut())
+            .and_then(|path| path.pop_ready(now, finishing))
+        {
+            admitted |= self.move_to(nyatidraw_input_platform::WindowsMouseEvent {
+                message: nyatidraw_input_platform::WindowsMouseMessage::Move,
+                timestamp_ms: self.raw_stroke_time(time),
+                position_client_px,
+            });
+        }
+        admitted
+    }
+
+    fn raw_stroke_time(&self, timestamp_ms: u32) -> u32 {
+        // Raw and legacy messages can have different timestamps for the same
+        // phase boundary. Do not backdate a sample before the admitted Begin
+        // or the legacy End before the last admitted raw move.
+        self.last_timestamp_ms
+            .filter(|last| timestamp_ms.wrapping_sub(*last) > u32::MAX / 2)
+            .unwrap_or(timestamp_ms)
     }
 
     fn trace_precision_end(&self, reason: &str, precision: Option<&MousePrecisionStroke>) {
@@ -2570,9 +2671,12 @@ impl WindowsMouseInput {
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         self.live_ink
-            .push_with_temporary_picker(
+            .push_native_input(
                 sample,
                 phase == nyatidraw_input::PointerPhase::Begin && alt_is_down(),
+                phase == nyatidraw_input::PointerPhase::End
+                    && self.device_id == u64::MAX
+                    && self.precision.is_none(),
             )
             .is_ok()
     }
@@ -2718,5 +2822,85 @@ impl WindowsPenInput {
                     && self.temporary_picker,
             )
             .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod raw_stroke_tests {
+    use super::*;
+    use nyatidraw_input::{Point, PointerPhase};
+    use nyatidraw_input_platform::{WindowsMouseEvent, WindowsMouseMessage, WindowsRawMousePacket};
+
+    #[test]
+    fn measured_subpixel_motion_survives_both_down_orders_at_six_percent() {
+        for raw_first in [true, false] {
+            let bridge = LiveInkBridge::with_capacity(8, nyatidraw_api::LayerId(1));
+            bridge.publish_canvas_surface(100, 100, 1.0);
+            bridge
+                .publish_renderer_view(
+                    Point::default(),
+                    0.06,
+                    0.0,
+                    false,
+                    bridge.canvas_viewport_snapshot().geometry_epoch,
+                )
+                .unwrap();
+            let mut mouse = WindowsMouseInput::new(bridge.clone());
+            let start = Point { x: 10.0, y: 10.0 };
+            let anchor = Point { x: 13.0, y: 11.0 };
+            let down = WindowsRawMousePacket {
+                device_id: 1,
+                timestamp_ms: 10,
+                position_screen_px: start,
+                delta: Point::default(),
+                relative: true,
+                promoted: false,
+                left_down: true,
+                left_up: false,
+            };
+            let motion = WindowsRawMousePacket {
+                left_down: false,
+                delta: Point { x: 4.0, y: 1.0 },
+                position_screen_px: anchor,
+                timestamp_ms: 11,
+                ..down
+            };
+            if raw_first {
+                mouse.observe_raw(down, start);
+                mouse.observe_raw(motion, anchor);
+            }
+            assert!(mouse.begin_legacy_mouse(
+                WindowsMouseEvent {
+                    message: WindowsMouseMessage::Down,
+                    timestamp_ms: 10,
+                    position_client_px: start,
+                },
+                start
+            ));
+            if !raw_first {
+                mouse.observe_raw(down, start);
+                assert!(mouse.observe_raw(motion, anchor));
+            }
+            assert!(mouse.end(WindowsMouseEvent {
+                message: WindowsMouseMessage::Up,
+                timestamp_ms: 12,
+                position_client_px: anchor,
+            }));
+            let mut batch = Vec::new();
+            assert!(bridge.drain_into(&mut batch).is_none());
+            let [begin, moved, end] = batch.as_slice() else {
+                panic!("expected one move, not duplicate legacy motion");
+            };
+            assert_eq!(
+                [begin, moved, end].map(|s| s.queued.sample.phase),
+                [PointerPhase::Begin, PointerPhase::Move, PointerPhase::End]
+            );
+            let pos = moved.queued.sample.position_document;
+            let dy = pos.y * 0.06 - start.y;
+            assert!((0.6..0.9).contains(&dy));
+            assert!((pos.x * 0.06 - start.x - 4.0 * dy).abs() < 1e-8);
+            assert_eq!(pos, end.queued.sample.position_document);
+            assert!(!end.legacy_mouse_end);
+        }
     }
 }

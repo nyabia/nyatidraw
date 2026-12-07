@@ -28,6 +28,7 @@ impl MouseMotionPolicy {
 #[derive(Clone, Copy, Debug)]
 pub struct CursorAlignedMouseMotion {
     position: Point,
+    cursor_anchor: Point,
     timestamp_ms: u32,
     policy: MouseMotionPolicy,
 }
@@ -37,6 +38,7 @@ impl CursorAlignedMouseMotion {
     pub fn new(position: Point, timestamp_ms: u32, policy: MouseMotionPolicy) -> Option<Self> {
         finite(position).then_some(Self {
             position,
+            cursor_anchor: position,
             timestamp_ms,
             policy,
         })
@@ -57,24 +59,66 @@ impl CursorAlignedMouseMotion {
         if !finite(proposed) {
             return None;
         }
-        self.position = align(proposed, anchor);
+        let aligned = align(proposed, anchor);
+        // Correct the gain before clipping X and Y independently: independent
+        // clipping can draw a different direction from the actual raw packet.
+        let position = if aligned == proposed {
+            proposed
+        } else if let Some(gain) = aligned_gain(self.position, delta, anchor, gain) {
+            align(
+                Point {
+                    x: delta.x.mul_add(gain, self.position.x),
+                    y: delta.y.mul_add(gain, self.position.y),
+                },
+                anchor,
+            )
+        } else {
+            aligned
+        };
+        self.position = position;
+        self.cursor_anchor = anchor;
         self.timestamp_ms = timestamp_ms;
         Some(self.position)
     }
 
-    /// Keeps a final legacy-button position aligned without snapping its
-    /// surviving fractional component back to an integer.
+    /// Keeps the last raw point if legacy Up agrees with its cursor anchor.
+    /// If Up is the only report of the final displacement, use its exact point.
     pub fn finish(&mut self, anchor: Point) -> Option<Point> {
         if !finite(anchor) {
             return None;
         }
-        self.position = align(self.position, anchor);
+        if anchor != self.cursor_anchor {
+            self.position = anchor;
+            self.cursor_anchor = anchor;
+        }
         Some(self.position)
     }
 }
 
 fn finite(point: Point) -> bool {
     point.x.is_finite() && point.y.is_finite()
+}
+
+fn aligned_gain(position: Point, delta: Point, anchor: Point, gain: f64) -> Option<f64> {
+    let mut min_gain = 0.0_f64;
+    let mut max_gain = f64::INFINITY;
+    for (position, delta, anchor) in [
+        (position.x, delta.x, anchor.x),
+        (position.y, delta.y, anchor.y),
+    ] {
+        let lo = anchor - 0.5 - position;
+        let hi = anchor + 0.5 - position;
+        if delta == 0.0 {
+            if lo > 0.0 || hi < 0.0 {
+                return None;
+            }
+        } else {
+            let (a, b) = (lo / delta, hi / delta);
+            min_gain = min_gain.max(a.min(b));
+            max_gain = max_gain.min(a.max(b));
+        }
+    }
+    (min_gain <= max_gain && min_gain.is_finite()).then(|| gain.clamp(min_gain, max_gain))
 }
 
 fn align(point: Point, anchor: Point) -> Point {
@@ -87,6 +131,48 @@ fn align(point: Point, anchor: Point) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shallow_raw_stroke_keeps_its_direction_and_corner_at_deep_zoom() {
+        let origin = Point { x: -20.0, y: 7.0 };
+        let mut motion = CursorAlignedMouseMotion::new(
+            origin,
+            0,
+            MouseMotionPolicy {
+                speed: 10,
+                acceleration: 0,
+                thresholds: [6, 10],
+            },
+        )
+        .unwrap();
+        let mut corner = origin;
+        for time in 1_u32..=8 {
+            let step = f64::from(time);
+            let anchor = Point {
+                x: origin.x + 3.0 * step,
+                y: origin.y - (0.75 * step).round(),
+            };
+            corner = motion
+                .advance(Point { x: 4.0, y: -1.0 }, anchor, time)
+                .unwrap();
+            for zoom in [0.0625, 0.06] {
+                let dx = (corner.x - origin.x) / zoom;
+                let dy = (corner.y - origin.y) / zoom;
+                assert!((dy + dx * 0.25).abs() < 1e-9);
+            }
+            assert!((corner.x - anchor.x).abs() <= 0.5);
+            assert!((corner.y - anchor.y).abs() <= 0.5);
+        }
+        let anchor = Point { x: 4.0, y: 4.0 };
+        let end = motion.advance(Point { x: 0.0, y: 4.0 }, anchor, 9).unwrap();
+        assert!((end.x - corner.x).abs() < 1e-9);
+        assert!(end.y > corner.y);
+        assert_eq!(motion.finish(anchor), Some(end));
+
+        // A legacy Up can arrive before the raw packet carrying its motion.
+        let legacy_end = Point { x: 4.0, y: 5.0 };
+        assert_eq!(motion.finish(legacy_end), Some(legacy_end));
+    }
 
     #[test]
     fn fractional_motion_never_drifts_from_cursor_or_resets_at_integer_anchors() {

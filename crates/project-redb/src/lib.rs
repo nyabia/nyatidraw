@@ -213,7 +213,7 @@ impl ProjectDb {
             let validated = (mode == OpenMode::OpenExisting)
                 .then(|| same_file::Handle::from_path(path))
                 .transpose()
-                .map_err(|error| locked_file::io_error(path, error))?;
+                .map_err(|error| locked_file::io_error(path, &error))?;
             if mode == OpenMode::OpenExisting {
                 match redb::ReadOnlyDatabase::open(path) {
                     Ok(db) => {
@@ -254,7 +254,7 @@ impl ProjectDb {
                             std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
                         ) || cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) =>
                     {
-                        return Err(locked_file::io_error(path, error));
+                        return Err(locked_file::io_error(path, &error));
                     }
                     Err(_) => {
                         return Err(ProjectOpenError::InvalidNonEmpty {

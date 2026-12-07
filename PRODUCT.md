@@ -40,7 +40,7 @@ Raster editing comes first. Keep input queues bounded, load visible content befo
 
 ## Evidence on Hand
 
-[README](README.md) describes current use; the [platform table](docs/platform-support.md) distinguishes the Windows alpha, the experimental web editor and unverified hardware. [Architecture](docs/architecture.md) explains platform-specific implementation; [decisions](docs/decisions/README.md) explain choices. Use [performance measurements](docs/performance.md) and [versioned release notes](docs/releases/) when making claims about latency or shipped behavior.
+[README](README.md) describes current use; the [platform table](docs/platform-support.md) distinguishes the Windows release, the experimental web editor and unverified hardware. [Architecture](docs/architecture.md) explains platform-specific implementation; [decisions](docs/decisions/README.md) explain choices. Use [performance measurements](docs/performance.md) and [versioned release notes](docs/releases/) when making claims about latency or shipped behavior.
 
 ## Open Decisions
 

@@ -41,7 +41,7 @@ impl StorageBackend for SessionBackend {
     }
 }
 
-pub(super) fn io_error(path: &Path, error: io::Error) -> ProjectOpenError {
+pub(super) fn io_error(path: &Path, error: &io::Error) -> ProjectOpenError {
     #[cfg(windows)]
     if matches!(error.raw_os_error(), Some(32 | 33)) {
         return ProjectOpenError::Locked { path: path.into() };
@@ -52,7 +52,7 @@ pub(super) fn io_error(path: &Path, error: io::Error) -> ProjectOpenError {
     }
 }
 
-pub(super) fn lock_error(path: &Path, error: TryLockError) -> ProjectOpenError {
+pub(super) fn lock_error(path: &Path, error: &TryLockError) -> ProjectOpenError {
     match error {
         TryLockError::WouldBlock => ProjectOpenError::Locked { path: path.into() },
         TryLockError::Error(error) => io_error(path, error),
@@ -65,7 +65,7 @@ impl LockedProjectFile {
         create: bool,
         validated: Option<&Handle>,
     ) -> Result<Option<Self>, ProjectOpenError> {
-        let io = |error| io_error(path, error);
+        let io = |error| io_error(path, &error);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -106,7 +106,7 @@ impl LockedProjectFile {
         self.backend
             .len()
             .map(|length| length == 0)
-            .map_err(|error| io_error(&self.path, error))
+            .map_err(|error| io_error(&self.path, &error))
     }
 
     fn require_closed(&self) -> io::Result<()> {
@@ -119,7 +119,7 @@ impl LockedProjectFile {
 
     pub(super) fn database(&mut self) -> Result<ProjectDb, ProjectOpenError> {
         self.require_closed()
-            .map_err(|error| io_error(&self.path, error))?;
+            .map_err(|error| io_error(&self.path, &error))?;
         let db = Database::builder()
             .create_with_backend(SessionBackend(self.backend.clone()))
             .map_err(|error| ProjectOpenError::Io {

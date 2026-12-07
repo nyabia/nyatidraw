@@ -22,14 +22,10 @@ on:
       - 'tools/build-site.ps1'
       - 'tools/build-docs.ps1'
       - '.github/workflows/pages.yml'
-  release:
-    types: [published, unpublished, deleted, edited]
+  workflow_run:
+    workflows: ['Windows release']
+    types: [completed]
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      source_ref:
-        type: string
-        default: main
 permissions:
   contents: read
 concurrency:
@@ -37,6 +33,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -54,7 +51,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          ref: ${{ inputs.source_ref || 'main' }}
+          ref: main
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'

@@ -5,6 +5,7 @@ use nyatidraw_brush::{
 };
 use nyatidraw_input::{
     PenButtons, Point, PointerPhase, StrokePath, StrokePathError, StylusSample, ViewportTransform,
+    mouse_grid,
 };
 use nyatidraw_paint_cpu::{CpuCanvas, PremultipliedRgba8};
 
@@ -13,8 +14,6 @@ use crate::{
     TileKey, WebDocument, WebError, WebTool, difference, srgb8_to_linear_premultiplied,
     within_resident_tile_budget,
 };
-
-mod mouse_grid;
 
 const MAX_DABS_PER_UPDATE: u32 = 2048;
 const MAX_SAMPLES_PER_STROKE: u64 = 65_536;

@@ -674,12 +674,8 @@ impl GpuRoundDabPainter {
     ///
     /// No CPU readback or per-dab submission occurs.
     pub fn apply(&mut self, tile: &GpuWorkingTile, dabs: &[BrushDab]) -> PaintSubmission {
-        let prepared = PreparedDabs::new(tile, dabs);
+        let prepared = PreparedDabs::new(tile, dabs.iter().copied());
         self.apply_prepared(tile, &prepared)
-    }
-
-    pub(crate) fn prepare_live(tile: &GpuWorkingTile, dabs: &[BrushDab]) -> PreparedDabs {
-        PreparedDabs::new(tile, dabs)
     }
 
     pub(crate) fn apply_prepared(
@@ -770,7 +766,7 @@ impl PreparedDabs {
         clippy::cast_precision_loss,
         clippy::cast_sign_loss
     )]
-    fn new(tile: &GpuWorkingTile, dabs: &[BrushDab]) -> Self {
+    fn new(tile: &GpuWorkingTile, dabs: impl ExactSizeIterator<Item = BrushDab>) -> Self {
         let width = f64::from(tile.width);
         let height = f64::from(tile.height);
         let mut bytes = Vec::with_capacity(dabs.len().saturating_mul(BYTES_PER_INSTANCE));
@@ -822,7 +818,9 @@ impl PreparedDabs {
                     0.0
                 },
             ];
-            bytes.extend_from_slice(&encode_f32s(&instance));
+            for value in instance {
+                bytes.extend_from_slice(&value.to_ne_bytes());
+            }
             let grain = dab.grain.map_or([0; 3], |grain| {
                 [
                     (u32::from(grain.deposit) + 1)

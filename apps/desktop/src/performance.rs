@@ -540,8 +540,6 @@ struct MaterializedCounters {
     nanos: u128,
     calls: u64,
     completed: u64,
-    cpu_clones: u64,
-    cpu_bytes: u64,
     upload_attempts: u64,
     upload_successes: u64,
     deferred: u64,
@@ -553,8 +551,6 @@ impl MaterializedCounters {
         self.nanos = self.nanos.saturating_add(add.nanos);
         self.calls = self.calls.saturating_add(add.calls);
         self.completed = self.completed.saturating_add(add.completed);
-        self.cpu_clones = self.cpu_clones.saturating_add(add.cpu_clones);
-        self.cpu_bytes = self.cpu_bytes.saturating_add(add.cpu_bytes);
         self.upload_attempts = self.upload_attempts.saturating_add(add.upload_attempts);
         self.upload_successes = self.upload_successes.saturating_add(add.upload_successes);
         self.deferred = self.deferred.saturating_add(add.deferred);
@@ -601,16 +597,6 @@ impl MaterializedTrace {
                 .counts
                 .completed
                 .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
-        }
-    }
-
-    pub(crate) fn add_cpu_clone(&mut self, bytes: usize) {
-        if self.started.is_some() {
-            self.counts.cpu_clones = self.counts.cpu_clones.saturating_add(1);
-            self.counts.cpu_bytes = self
-                .counts
-                .cpu_bytes
-                .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         }
     }
 
@@ -758,7 +744,7 @@ impl FrameSample {
                 .map(|end| end.saturating_duration_since(input.admission).as_micros())
         });
         println!(
-            "performance-frame owner={owner} batch={} status={status} control_boundary={} export_at_wake={} offsets_us_render_scene_begin_scene_end_acquire_begin_acquire_end_present_begin_present_end={marks:?} end_us={} dequeues={} input_first_batch={:?} input_batches={:?} admission_offset_us={:?} first_dequeue_offset_us={:?} last_dequeue_offset_us={:?} export_at_first_dequeue={:?} crossed_control_boundary={:?} admission_to_present_us={admission_to_present:?} viewport_calls={} viewport_last_begin_us={viewport_begin:?} viewport_last_end_us={viewport_end:?} materialized_us={} materialized_calls={} materialized_completed={} materialized_cpu_clones={} materialized_cpu_bytes={} materialized_upload_attempts={} materialized_upload_successes={} materialized_deferred={} materialized_outside_scene_calls={} claim=cpu-api-correlation-not-artwork-proof",
+            "performance-frame owner={owner} batch={} status={status} control_boundary={} export_at_wake={} offsets_us_render_scene_begin_scene_end_acquire_begin_acquire_end_present_begin_present_end={marks:?} end_us={} dequeues={} input_first_batch={:?} input_batches={:?} admission_offset_us={:?} first_dequeue_offset_us={:?} last_dequeue_offset_us={:?} export_at_first_dequeue={:?} crossed_control_boundary={:?} admission_to_present_us={admission_to_present:?} viewport_calls={} viewport_last_begin_us={viewport_begin:?} viewport_last_end_us={viewport_end:?} materialized_us={} materialized_calls={} materialized_completed={} materialized_cpu_clones=0 materialized_cpu_bytes=0 materialized_upload_attempts={} materialized_upload_successes={} materialized_deferred={} materialized_outside_scene_calls={} claim=cpu-api-correlation-not-artwork-proof",
             self.id,
             self.control_boundary,
             self.exporting_at_wake,
@@ -775,8 +761,6 @@ impl FrameSample {
             materialized.nanos / 1000,
             materialized.calls,
             materialized.completed,
-            materialized.cpu_clones,
-            materialized.cpu_bytes,
             materialized.upload_attempts,
             materialized.upload_successes,
             materialized.deferred,
@@ -802,7 +786,7 @@ fn flush_frame_trace(owner: &str) {
     }
     let materialized = trace.materialized_totals;
     println!(
-        "performance-frames owner={owner} batches={} recorded={} omitted={} below_threshold={} pending_unpresented_batches={} unframed_dequeues_in_recorded_thread={} presented={} skipped={} control_only={} coalesced_presentations={} materialized_us={} materialized_calls={} materialized_completed={} materialized_cpu_clones={} materialized_cpu_bytes={} materialized_upload_attempts={} materialized_upload_successes={} materialized_deferred={} materialized_outside_scene_calls={} capacity={FRAME_TRACE_CAPACITY} threshold_us={FRAME_TRACE_TAIL_US} selection=first-qualifying wake=mailbox-observed scope=actor-thread-lifetime helper_threads=unobserved",
+        "performance-frames owner={owner} batches={} recorded={} omitted={} below_threshold={} pending_unpresented_batches={} unframed_dequeues_in_recorded_thread={} presented={} skipped={} control_only={} coalesced_presentations={} materialized_us={} materialized_calls={} materialized_completed={} materialized_cpu_clones=0 materialized_cpu_bytes=0 materialized_upload_attempts={} materialized_upload_successes={} materialized_deferred={} materialized_outside_scene_calls={} capacity={FRAME_TRACE_CAPACITY} threshold_us={FRAME_TRACE_TAIL_US} selection=first-qualifying wake=mailbox-observed scope=actor-thread-lifetime helper_threads=unobserved",
         trace.sequence,
         trace.stored,
         trace.omitted,
@@ -816,8 +800,6 @@ fn flush_frame_trace(owner: &str) {
         materialized.nanos / 1000,
         materialized.calls,
         materialized.completed,
-        materialized.cpu_clones,
-        materialized.cpu_bytes,
         materialized.upload_attempts,
         materialized.upload_successes,
         materialized.deferred,
