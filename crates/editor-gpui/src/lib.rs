@@ -57,6 +57,9 @@ pub trait EditorHost {
     fn file_status(&self) -> Option<(String, bool)> {
         None
     }
+    fn update_control(&self) -> Option<AnyElement> {
+        None
+    }
     fn input_mode(&self) -> nyatidraw_input::CanvasInputMode;
     fn set_input_mode(&self, mode: nyatidraw_input::CanvasInputMode) -> Result<(), String>;
     fn pressure_preset(&self) -> nyatidraw_input::PressurePreset;
@@ -197,8 +200,12 @@ impl EditorView {
     fn blocking_overlay(&self) -> bool {
         self.page.is_some()
             || self.settings.is_some()
-            || self.menu.is_some()
+            || self.recent_menu_open()
             || self.layer_menu_open()
+    }
+
+    fn recent_menu_open(&self) -> bool {
+        self.menu.as_ref().is_some_and(|menu| menu.recent_open)
     }
 
     fn send(&mut self, command: EditorCommand, cx: &mut Context<Self>) {
@@ -381,31 +388,19 @@ impl EditorView {
         bar.into_any_element()
     }
 
-    fn actions(&mut self, top: &[PanelKind], window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn drawing_actions(
+        &mut self,
+        top: &[PanelKind],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut bar = div()
-            .id("actions")
             .flex()
             .items_center()
             .min_h(px(36.))
             .flex_shrink_0()
             .whitespace_nowrap()
-            .gap_1()
-            .bg(rgb(theme::TOOLBAR))
-            .on_drop(cx.listener(|view, drag: &dock::PanelDrag, _, cx| {
-                if drag.0.is_toolbar() {
-                    view.send(
-                        EditorCommand::Dock(DockCommand::MoveToolbarToTop {
-                            panel: drag.0,
-                            before: None,
-                        }),
-                        cx,
-                    );
-                }
-            }))
-            .child(
-                action_control("메뉴", true)
-                    .on_click(cx.listener(|view, _, window, cx| view.open_work_menu(window, cx))),
-            );
+            .gap_1();
         for (label, action) in [
             ("새 그림", FileAction::New(self.host.new_canvas_spec())),
             ("열기", FileAction::Open),
@@ -463,6 +458,15 @@ impl EditorView {
                 );
             }
         }
+        bar
+    }
+
+    fn actions(&mut self, top: &[PanelKind], window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let bar = if let Some(menu) = &self.menu {
+            self.work_menu(menu, window, cx)
+        } else {
+            self.drawing_actions(top, window, cx)
+        };
         div()
             .relative()
             .flex()
@@ -470,9 +474,32 @@ impl EditorView {
             .min_w_0()
             .flex_shrink_0()
             .bg(rgb(theme::TOOLBAR))
+            .on_drop(cx.listener(|view, drag: &dock::PanelDrag, _, cx| {
+                if drag.0.is_toolbar() {
+                    view.send(
+                        EditorCommand::Dock(DockCommand::MoveToolbarToTop {
+                            panel: drag.0,
+                            before: None,
+                        }),
+                        cx,
+                    );
+                }
+            }))
+            .child(
+                action_control("메뉴", true)
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|v, _, w, cx| v.toggle_work_menu(w, cx))),
+            )
             .child(
                 div()
-                    .id("actions-scroll")
+                    .id(if self.menu.is_some() {
+                        "work-menu-scroll"
+                    } else {
+                        "actions-scroll"
+                    })
+                    .min_h(px(36.))
+                    .items_center()
+                    .whitespace_nowrap()
                     .flex()
                     .flex_1()
                     .min_w_0()
@@ -485,9 +512,9 @@ impl EditorView {
             .when_some(self.host.picker_label(), |bar, label| {
                 bar.child(
                     div()
-                        .absolute()
-                        .right_1()
-                        .top_1()
+                        .min_w_0()
+                        .max_w(px(180.))
+                        .truncate()
                         .px_2()
                         .py_1()
                         .rounded_sm()
@@ -497,6 +524,7 @@ impl EditorView {
                         .child(label),
                 )
             })
+            .children(self.host.update_control())
     }
 
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -504,11 +532,12 @@ impl EditorView {
         if self.handle_layer_key(e, window, cx) {
             return;
         }
-        if self.menu.is_some() {
-            if key == "escape" {
-                self.close_work_menu(window, cx);
-                cx.stop_propagation();
-            }
+        if self.recent_menu_open() {
+            return;
+        }
+        if key == "escape" && self.menu.is_some() {
+            self.close_work_menu(window, cx);
+            cx.stop_propagation();
             return;
         }
         if key == "escape" && self.panels.cancel_reference_contact() {
@@ -738,11 +767,13 @@ impl Render for EditorView {
         if !self.compact_workspace && self.timeline && !state.animation.frames.is_empty() {
             root = root.child(panels::animation(self, window, cx));
         }
-        let menu_open = self.menu.is_some() || self.layer_menu_open();
+        let recent_open = self.recent_menu_open();
+        let menu_open = recent_open || self.layer_menu_open();
         let show_canvas = self.canvas_drawn
             && self.page.is_none()
             && self.settings.is_none()
-            && (!menu_open || self.host.menus_over_live_canvas());
+            && !recent_open
+            && (!self.layer_menu_open() || self.host.menus_over_live_canvas());
         self.host.document_canvas_visible(show_canvas);
         self.host
             .document_canvas_dock_drag(cx.has_active_drag() || menu_open);
@@ -791,9 +822,6 @@ impl Render for EditorView {
                         }))),
                 ),
             );
-        }
-        if let Some(menu) = self.work_menu(window, cx) {
-            root = root.child(menu);
         }
         if let Some(menu) = self.render_layer_menu(window, cx) {
             root = root.child(menu);

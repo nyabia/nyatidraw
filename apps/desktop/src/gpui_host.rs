@@ -188,30 +188,6 @@ impl NavigatorImages {
 }
 
 impl WindowsHost {
-    fn update_control(&self) -> Option<AnyElement> {
-        use crate::updates::Status;
-        let status = crate::updates::status();
-        let label = match &status {
-            Status::Development => return None,
-            Status::Checking => "업데이트 확인 중".into(),
-            Status::Downloading => "업데이트 받는 중".into(),
-            Status::Current(version) => format!("업데이트 확인 · {version}"),
-            Status::Ready(version) => format!("저장 후 업데이트 · {version}"),
-            Status::Failed(error) => format!("업데이트 재시도 · {error}"),
-        };
-        let mut button = div().id("desktop-updates").child(label);
-        if !matches!(status, Status::Checking | Status::Downloading) {
-            let control = self.canvas.clone();
-            button = button.cursor_pointer().on_click(move |_, _, _| {
-                if matches!(crate::updates::status(), Status::Ready(_)) {
-                    control.request_close();
-                } else {
-                    crate::updates::check();
-                }
-            });
-        }
-        Some(button.into_any_element())
-    }
     fn new(
         window: &Window,
         cx: &App,
@@ -465,6 +441,38 @@ fn send(ink: &LiveInkBridge, command: EditorCommand) -> Result<(), String> {
 }
 
 impl EditorHost for WindowsHost {
+    fn update_control(&self) -> Option<AnyElement> {
+        use crate::updates::Status;
+        use gpui_kit::component::{Disableable, Sizable, button::Button};
+
+        let status = crate::updates::status();
+        let (label, detail) = match &status {
+            Status::Development => return None,
+            Status::Checking => ("업데이트 확인 중", None),
+            Status::Downloading => ("업데이트 받는 중", None),
+            Status::Current(version) => ("업데이트 확인", Some(version)),
+            Status::Ready(version) => ("저장 후 업데이트 및 재시작", Some(version)),
+            Status::Failed(error) => ("업데이트 재시도", Some(error)),
+        };
+        let ready = matches!(status, Status::Ready(_));
+        let control = self.canvas.clone();
+        let button = Button::new("desktop-updates")
+            .small()
+            .compact()
+            .flex_shrink_0()
+            .label(label)
+            .tooltip(detail.map_or_else(|| label.to_owned(), |value| format!("{label} · {value}")))
+            .disabled(matches!(status, Status::Checking | Status::Downloading))
+            .on_click(move |_, _, _| {
+                if ready && matches!(crate::updates::status(), Status::Ready(_)) {
+                    control.request_close();
+                } else if !ready {
+                    crate::updates::check();
+                }
+            });
+        Some(button.into_any_element())
+    }
+
     fn brush_preview(&self, projection: &UiProjection) -> Result<Arc<str>, String> {
         nyatidraw_editor_ui::brush_preview::render(
             crate::native_canvas::preset_for_ui_preview(projection),
@@ -642,9 +650,6 @@ impl EditorHost for WindowsHost {
         let backdrop = self.backdrop.clone();
         let ink = self.ink.clone();
         let mut area = div().size_full().flex().flex_col();
-        if let Some(button) = self.update_control() {
-            area = area.child(button);
-        }
         if self.ink.workspace_failed()
             && let nyatidraw_api::WorkspaceProjection::Error { summary } =
                 self.ink.protocol_snapshot().0.workspace
