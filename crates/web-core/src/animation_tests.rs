@@ -1,5 +1,7 @@
 use crate::WebDocument;
-use nyatidraw_api::{AnimationCommand as A, CanvasSpec, EditCommand, LayerCommand};
+use nyatidraw_api::{
+    AnimationCommand as A, CanvasSpec, EditCommand, FrameId, LayerCommand, LayerId, TrackId,
+};
 use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey, TileObject, TileSnapshot};
 
 #[test]
@@ -312,7 +314,26 @@ fn layer_track_edits_preserve_other_pixels_across_reorder_delete_and_history() {
             doc.snapshot().get(key(paper)).unwrap().pixels().as_ptr(),
         ));
     }
+    assert_exposure_delete_and_history(&mut doc, second, track, backing, ink, ink2, paper2);
+}
 
+fn assert_exposure_delete_and_history(
+    doc: &mut WebDocument,
+    second: FrameId,
+    track: TrackId,
+    backing: TrackId,
+    ink: LayerId,
+    ink2: LayerId,
+    paper2: LayerId,
+) {
+    let key = |layer| TileKey {
+        layer,
+        mip: 0,
+        x: 0,
+        y: 0,
+    };
+    let timeline = doc.animation_timeline().unwrap();
+    let second_cel = *timeline.cel_for_frame(second).unwrap();
     let before = doc.snapshot().clone();
     let frames = timeline.frames().to_vec();
     doc.apply_animation_command(A::DeleteExposure {

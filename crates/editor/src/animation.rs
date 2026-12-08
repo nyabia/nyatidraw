@@ -278,41 +278,18 @@ fn mutate(
         }
         AnimationCommand::SelectExposure { track, frame }
         | AnimationCommand::DeleteExposure { track, frame } => {
-            let index = frame_index(&frames, frame)?;
-            let mut cel = *timeline.cel_for_frame(frame).ok_or("없는 셀입니다.")?;
-            let delete = matches!(command, AnimationCommand::DeleteExposure { .. });
-            if delete || timeline.layer_for_track(cel.id, track).is_none() {
-                let shared = frames
-                    .iter()
-                    .any(|entry| entry.id != frame && entry.cel == cel.id);
-                if !delete || shared {
-                    *next = next_identity(&tree, Some(timeline), *next)?;
-                }
-                if shared {
-                    cel = tracks::copy_cel(
-                        &mut tree,
-                        &mut tiles,
-                        timeline,
-                        cel,
-                        &mut exposures,
-                        next,
-                        None,
-                        canvas,
-                    )?;
-                    cels.push(cel);
-                    frames[index].cel = cel.id;
-                }
-                tracks::edit_cell(
-                    track,
-                    cel,
-                    delete,
-                    &mut tree,
-                    &mut tiles,
-                    &mut exposures,
-                    next,
-                )?;
-            }
-            selected = frame;
+            selected = edit_exposure(
+                (track, frame),
+                matches!(command, AnimationCommand::DeleteExposure { .. }),
+                timeline,
+                &mut tree,
+                &mut tiles,
+                &mut frames,
+                &mut cels,
+                &mut exposures,
+                canvas,
+                next,
+            )?;
         }
         AnimationCommand::InsertBlank { after } | AnimationCommand::Duplicate(after) => {
             let index = frame_index(&frames, after)?;
@@ -388,6 +365,39 @@ fn mutate(
         AnimationTimeline::with_exposures(frames, cels, exposures, &tree).map_err(failure)?;
     frame_index(timeline.frames(), selected)?;
     Ok((tree, tiles, timeline, selected))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_exposure(
+    (track, frame): (TrackId, FrameId),
+    delete: bool,
+    timeline: &AnimationTimeline,
+    tree: &mut LayerTree,
+    tiles: &mut TileSnapshot,
+    frames: &mut [AnimationFrame],
+    cels: &mut Vec<AnimationCel>,
+    exposures: &mut Vec<AnimationExposure>,
+    canvas: CanvasSpec,
+    next: &mut u128,
+) -> Result<FrameId, String> {
+    let index = frame_index(frames, frame)?;
+    let mut cel = *timeline.cel_for_frame(frame).ok_or("없는 셀입니다.")?;
+    if !delete && timeline.layer_for_track(cel.id, track).is_some() {
+        return Ok(frame);
+    }
+    let shared = frames
+        .iter()
+        .any(|entry| entry.id != frame && entry.cel == cel.id);
+    if !delete || shared {
+        *next = next_identity(tree, Some(timeline), *next)?;
+    }
+    if shared {
+        cel = tracks::copy_cel(tree, tiles, timeline, cel, exposures, next, None, canvas)?;
+        cels.push(cel);
+        frames[index].cel = cel.id;
+    }
+    tracks::edit_cell(track, cel, delete, tree, tiles, exposures, next)?;
+    Ok(frame)
 }
 
 fn remove_artwork(

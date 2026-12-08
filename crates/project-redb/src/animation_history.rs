@@ -225,6 +225,14 @@ impl ProjectDb {
             .insert(CURRENT_ANIMATION, next.as_slice())
             .map_err(|error| self.io(error))?;
         drop(state);
+        self.mark_animation_schema(transaction, has_tracks)
+    }
+
+    fn mark_animation_schema(
+        &self,
+        transaction: &redb::WriteTransaction,
+        has_tracks: bool,
+    ) -> Result<(), ProjectOpenError> {
         let mut metadata = transaction
             .open_table(META)
             .map_err(|error| self.io(error))?;
