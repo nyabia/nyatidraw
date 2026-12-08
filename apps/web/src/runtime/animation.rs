@@ -27,34 +27,7 @@ impl Editor {
             }
             match command {
                 AnimationCommand::Play => {
-                    let frame = runtime
-                        .document
-                        .active_frame()
-                        .ok_or("먼저 애니메이션을 시작하세요.")?;
-                    let timeline = runtime
-                        .document
-                        .animation_timeline()
-                        .ok_or("Missing timeline")?;
-                    for cel in timeline.cels() {
-                        let frame = timeline
-                            .frames()
-                            .iter()
-                            .find(|frame| frame.cel == cel.id)
-                            .ok_or("Missing cel")?;
-                        let tree = timeline
-                            .resolve_frame_tree(runtime.document.layers(), frame.id)
-                            .map_err(|error| format!("{error:?}"))?;
-                        runtime
-                            .renderer
-                            .validate_document(runtime.document.canvas(), &tree)?;
-                    }
-                    runtime.document.clear_animation_overlays();
-                    runtime.document.set_animation_display(None);
-                    runtime.sync_animation_scene(true)?;
-                    runtime.animation_playback = Some(Playback {
-                        start: frame,
-                        began_ms: now_ms(),
-                    });
+                    runtime.start_animation()?;
                     false
                 }
                 AnimationCommand::Stop => {
@@ -115,6 +88,37 @@ impl Editor {
 }
 
 impl Runtime {
+    fn start_animation(&mut self) -> Result<(), String> {
+        let frame = self
+            .document
+            .active_frame()
+            .ok_or("먼저 애니메이션을 시작하세요.")?;
+        let timeline = self
+            .document
+            .animation_timeline()
+            .ok_or("Missing timeline")?;
+        for cel in timeline.cels() {
+            let frame = timeline
+                .frames()
+                .iter()
+                .find(|frame| frame.cel == cel.id)
+                .ok_or("Missing cel")?;
+            let tree = timeline
+                .resolve_frame_tree(self.document.layers(), frame.id)
+                .map_err(|error| format!("{error:?}"))?;
+            self.renderer
+                .validate_document(self.document.canvas(), &tree)?;
+        }
+        self.document.clear_animation_overlays();
+        self.document.set_animation_display(None);
+        self.sync_animation_scene(true)?;
+        self.animation_playback = Some(Playback {
+            start: frame,
+            began_ms: now_ms(),
+        });
+        Ok(())
+    }
+
     pub fn animation_projection(&self) -> AnimationProjection {
         nyatidraw_editor::animation::animation_projection(
             self.document.animation_timeline(),
