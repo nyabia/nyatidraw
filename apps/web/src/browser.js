@@ -667,6 +667,7 @@ export function bindCanvas(canvas, callback) {
   const penTouchGuardMs = 700;
   let mode = null;
   let strokeMoveSource = null;
+  let lastPenPressure = 0;
   let mouseGridOrigin = null;
   const canvasTouches = new Map();
   let pendingTouch = null;
@@ -738,11 +739,21 @@ export function bindCanvas(canvas, callback) {
     const mouseGrid = mouseGridOrigin !== null && mouseGridOrigin.left === rect.left &&
       mouseGridOrigin.top === rect.top;
     if (!mouseGrid || phase === "end") mouseGridOrigin = null;
+    let pressure = pen ? event.pressure : 1;
+    if (pen && mode === "stroke" && canvasTool === "stroke") {
+      // A release reports no force. Bridge a missing force during contact and
+      // carry contact pressure to the release coordinate, not across strokes.
+      if (pressure > 0) {
+        lastPenPressure = pressure;
+      } else if (pressure === 0 && (phase === "end" || (phase === "move" && (event.buttons & 1)))) {
+        pressure = lastPenPressure;
+      }
+    }
     callback(
       phase,
       x,
       y,
-      pen ? event.pressure : 1,
+      pressure,
       event.timeStamp,
       pen,
       mouseGrid,
@@ -759,6 +770,7 @@ export function bindCanvas(canvas, callback) {
     activePointerType = null;
     mode = null;
     strokeMoveSource = null;
+    lastPenPressure = 0;
     try {
       callback(phase, 0, 0, 0, timeStamp, false);
     } finally {
@@ -837,6 +849,8 @@ export function bindCanvas(canvas, callback) {
 
   const sendStrokeMoves = (event) => {
     if (modalOpen || event.pointerId !== active || mode !== "stroke") return;
+    if (canvasTool === "stroke" && activePointerType === "pen" &&
+        event.pressure === 0 && !(event.buttons & 1)) return;
     // Raw updates precede their duplicate pointermove; first delivery also permits fallback.
     strokeMoveSource ??= event.type;
     if (strokeMoveSource !== event.type) return;
@@ -915,6 +929,7 @@ export function bindCanvas(canvas, callback) {
     active = event.pointerId;
     activePointerType = event.pointerType;
     strokeMoveSource = null;
+    lastPenPressure = 0;
     mode =
       event.button !== 1 && space && event.shiftKey && !event.altKey
         ? "rotate"
@@ -993,6 +1008,7 @@ export function bindCanvas(canvas, callback) {
     activePointerType = null;
     mode = null;
     strokeMoveSource = null;
+    lastPenPressure = 0;
     updateBrushCursor();
     releaseCapture(event.pointerId);
   };
