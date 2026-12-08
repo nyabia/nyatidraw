@@ -10,9 +10,13 @@ use nyatidraw_editor::{
         active_edit_tree, animation_projection, playback_frame, prepare_animation_edit,
         restore_edit_frame,
     },
+    animation_display::FrameDisplay,
 };
 use nyatidraw_tiles::TileSnapshot;
-use std::time::Instant;
+use std::{
+    sync::mpsc::{Receiver, TryRecvError},
+    time::Instant,
+};
 
 #[derive(Clone, Default)]
 pub(super) struct State {
@@ -36,6 +40,30 @@ impl State {
         }
     }
 
+    pub(super) fn preferred_layer(
+        &self,
+        layer: LayerId,
+        previous_track: Option<nyatidraw_api::TrackId>,
+    ) -> LayerId {
+        self.timeline
+            .as_ref()
+            .and_then(|timeline| {
+                let cel = timeline.cel_for_frame(self.editing_frame?)?;
+                let track = previous_track.or_else(|| timeline.track_of_layer(layer))?;
+                timeline.layer_for_track(cel.id, track)
+            })
+            .unwrap_or(layer)
+    }
+
+    pub(super) fn reconcile_layers(&mut self, tree: &LayerTree) -> Result<(), String> {
+        if let Some(timeline) = &mut self.timeline {
+            timeline
+                .reconcile_layers(tree)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn edit_tree(&self, tree: &LayerTree) -> LayerTree {
         active_edit_tree(tree, self.timeline.as_ref(), self.editing_frame)
             .expect("validated current animation frame")
@@ -48,6 +76,11 @@ enum OnionScene {
     WithNeighbors,
 }
 
+enum OnionRefresh {
+    Pending(Receiver<Result<FrameDisplay, String>>),
+    Ready(Result<FrameDisplay, String>),
+}
+
 pub(super) struct Runtime {
     pub(super) state: State,
     pub(super) display_frame: Option<FrameId>,
@@ -56,6 +89,7 @@ pub(super) struct Runtime {
     pub(super) onion_skin: bool,
     pub(super) refresh_onion: bool,
     onion_scene: OnionScene,
+    onion_refresh: Option<OnionRefresh>,
     clock: Option<(
         std::sync::mpsc::SyncSender<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -72,8 +106,13 @@ impl Runtime {
             onion_skin: false,
             refresh_onion: false,
             onion_scene: OnionScene::Clean,
+            onion_refresh: None,
             clock: None,
         }
+    }
+
+    pub(super) fn onion_refresh_pending(&self) -> bool {
+        self.onion_skin && (self.refresh_onion || self.onion_refresh.is_some())
     }
 
     pub(super) fn render_tree(&self, tree: &LayerTree) -> Result<LayerTree, String> {
@@ -166,6 +205,8 @@ impl ActiveCanvas {
     pub(super) fn stage_animation(&mut self) {
         self.projection.stage_animation(animation_projection(
             self.animation.state.timeline.as_ref(),
+            &self.authoritative_tree,
+            self.active_layer,
             if self.animation.playing.is_some() {
                 self.animation
                     .display_frame
@@ -201,19 +242,19 @@ impl ActiveCanvas {
                 {
                     return Err(CommandRejectReason::CommandQueueBusy);
                 }
-                if value {
-                    self.refresh_onion_display()?;
-                    self.animation.onion_skin = true;
-                } else {
+                if value == self.animation.onion_skin {
+                    return Ok(false);
+                }
+                if !value {
                     if !self.stroke.live_ink.try_pause_for_edit() {
                         return Err(CommandRejectReason::CommandQueueBusy);
                     }
-                    let result = self.display_animation_frame(self.animation.state.editing_frame);
+                    let result = self.discard_onion_display();
                     self.stroke.live_ink.resume_after_edit();
                     result?;
-                    self.animation.onion_skin = false;
-                    self.animation.refresh_onion = false;
                 }
+                self.animation.onion_skin = value;
+                self.animation.refresh_onion = value;
                 return Ok(false);
             }
             _ => {}
@@ -230,6 +271,15 @@ impl ActiveCanvas {
         }
         if command == AnimationCommand::Play {
             return self.begin_animation_playback();
+        }
+        if let Some(layer) = nyatidraw_editor::animation::existing_selected_exposure(
+            command,
+            self.animation.state.timeline.as_ref(),
+            self.animation.state.editing_frame,
+        ) {
+            self.select_raster(layer);
+            self.stroke.live_ink.resume_after_edit();
+            return Ok(false);
         }
         let preflight = prepare_animation_edit(
             command,
@@ -376,8 +426,12 @@ impl ActiveCanvas {
                 ));
                 return Err(error);
             }
+            self.scene
+                .set_solo(self.projection.current().solo_node)
+                .map_err(|_| CommandRejectReason::UnknownLayer)?;
             self.animation.refresh_onion = self.animation.onion_skin;
             self.stroke.live_ink.resume_after_edit();
+            self.stroke.live_ink.request_redraw();
         }
         Ok(())
     }
@@ -426,66 +480,111 @@ impl ActiveCanvas {
         }
     }
 
-    fn refresh_onion_display(&mut self) -> Result<(), CommandRejectReason> {
-        self.ensure_artwork_command_idle()?;
-        if !self.stroke.live_ink.try_pause_for_edit() {
-            return Err(CommandRejectReason::CommandQueueBusy);
+    fn tick_onion_refresh(&mut self) {
+        if let Some(OnionRefresh::Pending(receiver)) = &self.animation.onion_refresh {
+            let ready = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("어니언 스킨 계산이 중단되었습니다.".into()))
+                }
+            };
+            if let Some(result) = ready {
+                self.animation.onion_refresh = Some(OnionRefresh::Ready(result));
+            }
         }
-        let (reply, received) = sync_channel(1);
-        let result =
-            self.enqueue_artwork(WorkerRequest::AnimationDisplay { reply }, received, None);
-        if result.is_ok() {
-            self.animation.refresh_onion = false;
+        if !self.animation.onion_skin || self.animation.refresh_onion {
+            // Drain invalidated work rather than allowing display jobs to
+            // accumulate in the durable stroke worker's queue.
+            if matches!(self.animation.onion_refresh, Some(OnionRefresh::Ready(_))) {
+                self.animation.onion_refresh = None;
+            }
+            if self.animation.onion_skin
+                && self.animation.onion_refresh.is_none()
+                && self.artwork_job.is_none()
+                && !self.transform_active()
+                && !self.color_adjustment_active()
+            {
+                let (reply, received) = sync_channel(1);
+                if self
+                    .stroke
+                    .materializer
+                    .sender
+                    .as_ref()
+                    .is_some_and(|sender| {
+                        sender
+                            .try_send(WorkerRequest::AnimationDisplay { reply })
+                            .is_ok()
+                    })
+                {
+                    self.animation.refresh_onion = false;
+                    self.animation.onion_refresh = Some(OnionRefresh::Pending(received));
+                }
+            }
+            return;
         }
-        result.map(|_| ())
+        // Rendering the ghost does not own the pen. Only adopt the disposable
+        // tree when replacing it cannot discard a native live stroke preview.
+        if !matches!(self.animation.onion_refresh, Some(OnionRefresh::Ready(_)))
+            || self.ensure_pixel_state_idle().is_err()
+            || !self.stroke.live_ink.try_pause_for_edit()
+        {
+            return;
+        }
+        let Some(OnionRefresh::Ready(result)) = self.animation.onion_refresh.take() else {
+            unreachable!("only a completed ghost can be adopted");
+        };
+        let result = result.and_then(|display| self.install_onion_display(display));
+        if let Err(reason) = result {
+            self.animation.onion_skin = false;
+            let _ = self.discard_onion_display();
+            self.stroke.live_ink.publish_activation_notice(reason);
+            self.publish_current_projection();
+        }
+        self.stroke.live_ink.resume_after_edit();
     }
 
     pub(super) fn discard_onion_display(&mut self) -> Result<(), CommandRejectReason> {
         if self.animation.onion_scene == OnionScene::WithNeighbors {
-            self.display_animation_frame(self.animation.state.editing_frame)?;
-            self.scene
-                .set_solo(self.projection.current().solo_node)
+            let tree = self
+                .animation
+                .render_tree(&self.authoritative_tree)
                 .map_err(|_| CommandRejectReason::UnknownLayer)?;
-            self.animation.refresh_onion = self.animation.onion_skin;
+            self.scene
+                .replace_tree(tree)
+                .map_err(|_| CommandRejectReason::WorkspaceFailed)?;
+            self.animation.onion_scene = OnionScene::Clean;
         }
+        self.animation.refresh_onion = self.animation.onion_skin;
         Ok(())
     }
 
-    pub(super) fn install_onion_display(
-        &mut self,
-        display: nyatidraw_editor::animation_display::FrameDisplay,
-    ) -> Result<(), String> {
+    fn install_onion_display(&mut self, display: FrameDisplay) -> Result<(), String> {
+        if self.scene.tree() == &display.tree {
+            return Ok(());
+        }
         self.scene
             .validate_tree_replacement(&display.tree)
             .map_err(|error| format!("Onion display budget: {error:?}"))?;
         self.scene
             .replace_tree(display.tree)
             .map_err(|error| format!("Onion display: {error:?}"))?;
-        self.scene
-            .replace_mask_tiles(&display.tiles)
-            .map_err(|error| format!("Onion masks: {error:?}"))?;
-        for (key, tile) in display.tiles.iter() {
+        self.animation.onion_scene = OnionScene::WithNeighbors;
+        for (key, tile) in display
+            .tiles
+            .iter()
+            .filter(|(key, _)| self.authoritative_tree.raster(key.layer).is_none())
+        {
             self.scene
                 .upload_closed_tile(key, tile.pixels())
                 .map_err(|error| format!("Onion tile: {error:?}"))?;
         }
-        self.scene
-            .set_solo(self.projection.current().solo_node)
-            .map_err(|error| format!("Onion solo: {error:?}"))?;
-        self.animation.onion_scene = OnionScene::WithNeighbors;
         Ok(())
     }
 
     pub(super) fn tick_animation(&mut self) -> Result<(), CommandRejectReason> {
         let Some((start, since)) = self.animation.playing else {
-            if self.animation.refresh_onion
-                && self.artwork_job.is_none()
-                && !self.transform_active()
-                && !self.color_adjustment_active()
-            {
-                // A live stroke may temporarily prevent this disposable refresh.
-                let _ = self.refresh_onion_display();
-            }
+            self.tick_onion_refresh();
             return Ok(());
         };
         let timeline = self

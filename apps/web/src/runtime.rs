@@ -1890,10 +1890,15 @@ impl Runtime {
         if self.document.transform_projection().is_none() {
             self.renderer.end_affine_preview();
         }
+        if self.document.animation_timeline().is_none() {
+            self.animation_onion = false;
+        }
         let had_overlay = self.document.has_animation_display();
+        // Live and closed brush tiles use the current artwork beneath the
+        // same cached ghosts; do not flatten neighbors on the pointer path.
         let rebuild_overlay = update.structure_changed
-            || update.committed
-            || (had_overlay && self.document.transform_projection().is_some());
+            || (had_overlay && self.has_edit_draft())
+            || (self.animation_onion && !had_overlay && update.committed);
         if rebuild_overlay && let Err(error) = self.rebuild_onion(self.animation_onion) {
             self.animation_onion = false;
             self.document.set_animation_display(None);

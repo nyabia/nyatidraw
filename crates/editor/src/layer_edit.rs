@@ -312,17 +312,28 @@ impl LayerPixelChange {
         before: &LayerTree,
         after: &LayerTree,
     ) -> Result<TileSnapshot, String> {
-        let mapping = match &self {
+        self.apply_to_tree_except_image(tiles, canvas, before, after, None)
+    }
+
+    pub(crate) fn apply_to_tree_except_image(
+        self,
+        tiles: &TileSnapshot,
+        canvas: CanvasSpec,
+        before: &LayerTree,
+        after: &LayerTree,
+        blank: Option<LayerId>,
+    ) -> Result<TileSnapshot, String> {
+        let mut mapping = match self {
             Self::Duplicate {
                 source,
                 destination,
-            } => vec![(*source, *destination)],
-            Self::DuplicateMany(mapping) => mapping.clone(),
-            Self::White(_) => Vec::new(),
+            } => vec![(source, destination)],
+            Self::DuplicateMany(mapping) => mapping,
+            white @ Self::White(_) => return white.apply(tiles, canvas),
         };
-        let images = self.apply(tiles, canvas)?;
         let masks: Vec<_> = mapping
-            .into_iter()
+            .iter()
+            .copied()
             .filter_map(|(source, destination)| {
                 Some((
                     before.raster(source)?.mask?.id,
@@ -330,6 +341,15 @@ impl LayerPixelChange {
                 ))
             })
             .collect();
+        mapping.retain(|(source, _)| Some(*source) != blank);
+        let images = if mapping.is_empty() {
+            tiles.clone()
+        } else {
+            Self::DuplicateMany(mapping).apply(tiles, canvas)?
+        };
+        if masks.is_empty() {
+            return Ok(images);
+        }
         if masks
             .iter()
             .any(|(_, id)| tiles.coverage_iter().any(|(key, _)| key.mask == *id))

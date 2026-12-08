@@ -27,6 +27,8 @@ Linux/macOS 설치판·고급 텍스처/습식 브러시·벡터 기능은 후�
 
 [0.1.29 변경 기록](docs/releases/0.1.29.md): 가로로 펼치는 상단 메뉴, 최근 그림 드롭다운, Windows 업데이트 버튼. 이전 버전의 변경 사항은 [버전별 기록](docs/releases/)에 있습니다.
 
+로컬 개발판에서는 애니메이션의 레이어와 프레임을 한 타임라인에서 선택해 편집합니다. [레이어별 애니메이션 사용법](site-docs/src/content/docs/guide/start.md#레이어별-애니메이션-개발판)
+
 ## 현재 구현 범위
 
 - Windows와 웹이 함께 쓰는 Longbridge GPUI Kit 편집 UI

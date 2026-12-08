@@ -437,6 +437,7 @@ impl ActiveCanvas {
         self.install_selection(outcome.selection)?;
         self.projection.stage_history(outcome.history);
         if outcome.committed {
+            self.animation.state.reconcile_layers(&outcome.tree)?;
             self.authoritative_tree = outcome.tree.clone();
             self.adopt_mask_snapshot(&outcome.tiles)
                 .map_err(|error| format!("Transform mask adoption: {error:?}"))?;

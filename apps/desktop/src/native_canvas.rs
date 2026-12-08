@@ -2434,11 +2434,7 @@ impl ActiveCanvas {
                 {
                     return Err(CommandRejectReason::UnknownLayer);
                 }
-                self.active_layer = layer;
-                self.projection
-                    .stage_raster_target(Some(nyatidraw_api::RasterEditTarget::Image(layer)));
-                self.stroke.materializer.persist_active_layer(layer);
-                self.stroke.live_ink.set_admission_layer(layer);
+                self.select_raster(layer);
                 Ok(false)
             }
             EditorCommand::Layer(LayerCommand::ToggleSolo(node)) => {
@@ -2815,6 +2811,14 @@ impl ActiveCanvas {
         }
     }
 
+    fn select_raster(&mut self, layer: LayerId) {
+        self.active_layer = layer;
+        self.projection
+            .stage_raster_target(Some(nyatidraw_api::RasterEditTarget::Image(layer)));
+        self.stroke.materializer.persist_active_layer(layer);
+        self.stroke.live_ink.set_admission_layer(layer);
+    }
+
     #[allow(clippy::too_many_lines)]
     fn apply_layer_command(&mut self, command: LayerCommand) -> Result<bool, CommandRejectReason> {
         let editable = self.animation.state.edit_tree(&self.authoritative_tree);
@@ -2939,6 +2943,12 @@ impl ActiveCanvas {
             return Ok(());
         };
         let clear_selection = moved.tree.is_some() || moved.canvas.is_some();
+        if let Some(tree) = &moved.tree {
+            self.animation
+                .state
+                .reconcile_layers(tree)
+                .map_err(|_| CommandRejectReason::UnknownLayer)?;
+        }
         let tree = moved
             .tree
             .unwrap_or_else(|| self.authoritative_tree.clone());
@@ -3106,7 +3116,7 @@ impl ActiveCanvas {
             WorkerRequest::Edit { .. } => "edit",
             WorkerRequest::TransformPose { .. } => "transform-pose",
             WorkerRequest::MoveHistory { .. } => "history",
-            WorkerRequest::Animation { .. } | WorkerRequest::AnimationDisplay { .. } => "animation",
+            WorkerRequest::Animation { .. } => "animation",
             WorkerRequest::CommitLayerTree { .. } => "layer",
             WorkerRequest::Mask { .. } => "mask",
             _ => unreachable!("only artwork requests use the artwork job"),
@@ -3135,8 +3145,7 @@ impl ActiveCanvas {
             } => Some(command.clone()),
             _ => None,
         };
-        let animation_display = matches!(&request, WorkerRequest::AnimationDisplay { .. });
-        if !animation_display && let Err(error) = self.discard_onion_display() {
+        if let Err(error) = self.discard_onion_display() {
             self.stroke.live_ink.resume_after_edit();
             return Err(error);
         }
@@ -3153,7 +3162,6 @@ impl ActiveCanvas {
             return Err(CommandRejectReason::CommandQueueBusy);
         }
         self.artwork_job = Some(ArtworkJob {
-            animation_display,
             color_adjustment: color_adjustment.clone(),
             transform: transform.clone(),
             temporary_picker,
@@ -3308,7 +3316,6 @@ impl ActiveCanvas {
                 Err(EditFailure::Fatal("Artwork worker disconnected".into()))
             }
         };
-        let animation_display = job.animation_display;
         let active_layer = job.active_layer;
         let temporary_picker = job.temporary_picker;
         let picker_token = job.picker_token;
@@ -3342,12 +3349,6 @@ impl ActiveCanvas {
                     let mut current = self.projection.current().clone();
                     current.dirty = true;
                     self.projection.install_authoritative(current);
-                }
-            }
-            Ok(ArtworkOutcome::AnimationDisplay(display)) => {
-                if let Err(reason) = self.install_onion_display(display) {
-                    self.animation.onion_skin = false;
-                    error = Some(reason);
                 }
             }
             Ok(ArtworkOutcome::Animation(outcome)) => {
@@ -3449,10 +3450,6 @@ impl ActiveCanvas {
                 }
             }
             Err(EditFailure::Rejected(reason)) => {
-                if animation_display {
-                    self.animation.onion_skin = false;
-                    self.animation.refresh_onion = false;
-                }
                 self.reject_color_adjustment(color_command.as_ref());
                 self.reject_transform_outcome(transform_command.as_ref());
                 if let Some(transform) = &mut self.stroke.transform_projection {
@@ -5568,7 +5565,7 @@ enum WorkerRequest {
         reply: SyncSender<Result<ArtworkOutcome, EditFailure>>,
     },
     AnimationDisplay {
-        reply: SyncSender<Result<ArtworkOutcome, EditFailure>>,
+        reply: SyncSender<Result<nyatidraw_editor::animation_display::FrameDisplay, String>>,
     },
     Animation {
         command: nyatidraw_api::AnimationCommand,
@@ -5616,7 +5613,6 @@ enum ArtworkOutcome {
         target: nyatidraw_api::RasterEditTarget,
         changed: bool,
     },
-    AnimationDisplay(nyatidraw_editor::animation_display::FrameDisplay),
     Animation(animation::Outcome),
     ColorAdjustment(color_adjustment::Outcome),
     Edit(EditOutcome),
@@ -5626,7 +5622,6 @@ enum ArtworkOutcome {
 }
 
 struct ArtworkJob {
-    animation_display: bool,
     color_adjustment: Option<nyatidraw_api::ColorAdjustmentCommand>,
     transform: Option<nyatidraw_api::TransformCommand>,
     transform_cpu_fallback: bool,
@@ -5912,7 +5907,10 @@ impl MaterializationWorker {
             tool_preferences.active_frame(),
         );
         let initial_edit_tree = initial_animation.edit_tree(&initial_tree);
-        let initial_active_layer = valid_active_layer(&initial_edit_tree, initial_active_layer);
+        let initial_active_layer = valid_active_layer(
+            &initial_edit_tree,
+            initial_animation.preferred_layer(initial_active_layer, None),
+        );
         let initial_drawing = initial_drawing.unwrap_or_else(|| {
             DrawingConfig::from_projection(&nyatidraw_api::UiProjection::empty())
         });
@@ -6358,9 +6356,8 @@ fn materialization_loop(
                     preview_canvas,
                     true,
                     128 * 1024 * 1024,
-                )
-                .map_err(EditFailure::Rejected);
-                let _ = reply.send(result.map(ArtworkOutcome::AnimationDisplay));
+                );
+                let _ = reply.send(result);
                 live_ink.request_redraw();
                 continue;
             }
@@ -6576,6 +6573,12 @@ fn materialization_loop(
                         && outcome.committed
                     {
                         preview_tree = outcome.tree.clone();
+                        if let Err(error) = animation_state.reconcile_layers(&preview_tree) {
+                            let _ = reply.send(Err(EditFailure::Fatal(error)));
+                            live_ink.request_redraw();
+                            exit = WorkerExit::FailStop;
+                            break;
+                        }
                         publish_navigator_frame(
                             live_ink,
                             session.tiles(),
@@ -6782,6 +6785,11 @@ fn materialization_loop(
                         unreachable!("handled above")
                     }
                 };
+                let previous_layer = tool_preferences.active_layer().unwrap_or(LIVE_LAYER);
+                let previous_track = animation_state
+                    .timeline
+                    .as_ref()
+                    .and_then(|timeline| timeline.track_of_layer(previous_layer));
                 let mut result = prepared
                     .map_err(|error| EditFailure::Rejected(format!("history-prepare:{error:?}")))
                     .and_then(|prepared| {
@@ -6886,7 +6894,7 @@ fn materialization_loop(
                         state: animation_state.clone(),
                         active_layer: valid_active_layer(
                             &animation_state.edit_tree(&preview_tree),
-                            tool_preferences.active_layer().unwrap_or(LIVE_LAYER),
+                            animation_state.preferred_layer(previous_layer, previous_track),
                         ),
                         artwork_changed: moved.tiles.is_some(),
                         moved,
@@ -6952,12 +6960,24 @@ fn materialization_loop(
                         ProjectSink::UntitledRecovery { db, .. }
                         | ProjectSink::ExplicitProject { db, .. } => db,
                     };
-                    db.commit_structural_with_layer_tree(&batch, &tree)
-                        .map_err(|error| format!("layer history commit: {error}"))?;
+                    let mut candidate = animation_state.clone();
+                    candidate.reconcile_layers(&tree)?;
+                    if candidate.timeline.is_some() {
+                        db.commit_structural_with_document_metadata(
+                            &batch,
+                            &tree,
+                            preview_canvas,
+                            candidate.timeline.as_ref(),
+                        )
+                    } else {
+                        db.commit_structural_with_layer_tree(&batch, &tree)
+                    }
+                    .map_err(|error| format!("layer history commit: {error}"))?;
                     session
                         .accept_structural_change(&batch)
                         .map_err(|error| format!("layer history accept: {error:?}"))?;
                     next_id = next;
+                    animation_state = candidate;
                     preview_tree = tree.clone();
                     selection = None;
                     Ok(HistoryMove {

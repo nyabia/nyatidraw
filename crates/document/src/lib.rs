@@ -3,8 +3,8 @@
 mod animation;
 mod compositing;
 pub use animation::{
-    AnimationCel, AnimationError, AnimationFrame, AnimationTimeline, CelId, FrameId,
-    MAX_ANIMATION_FRAMES, MAX_FRAME_DURATION_MS,
+    AnimationCel, AnimationError, AnimationExposure, AnimationFrame, AnimationTimeline, CelId,
+    FrameId, MAX_ANIMATION_FRAMES, MAX_ANIMATION_LAYER_NODES, MAX_FRAME_DURATION_MS, TrackId,
 };
 mod layers;
 

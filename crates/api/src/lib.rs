@@ -40,6 +40,7 @@ id_type!(MaskId);
 id_type!(GroupId);
 id_type!(FrameId);
 id_type!(CelId);
+id_type!(TrackId);
 id_type!(ContentRootId);
 id_type!(SnapshotId);
 id_type!(HistoryNodeId);

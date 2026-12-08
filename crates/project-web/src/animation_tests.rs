@@ -19,6 +19,8 @@ fn animation_worker_metadata_only_save_survives_fresh_process_without_losing_ina
             std::fs::read(path.with_extension("timeline")).unwrap()
         );
         let timeline = web.animation_timeline().unwrap().clone();
+        assert_eq!(timeline.exposures().len(), 2);
+        assert_eq!(timeline.exposures()[0].track, timeline.exposures()[1].track);
         assert_eq!(timeline.frames()[1].duration_ms, 237);
         web.apply_animation_command(A::Select(timeline.frames()[0].id))
             .unwrap();
@@ -74,9 +76,11 @@ fn animation_worker_metadata_only_save_survives_fresh_process_without_losing_ina
         std::fs::remove_file(file).unwrap();
     }
     let next = web.prepare_recovery(1, 3, Some(&delta.checkpoint)).unwrap();
-    let mut downgraded = next.bytes;
-    downgraded[..8].copy_from_slice(b"NYWORK05");
-    assert!(writer.stage(&downgraded).is_err());
+    for magic in [b"NYWORK05", b"NYWORK07"] {
+        let mut downgraded = next.bytes.clone();
+        downgraded[..8].copy_from_slice(magic);
+        assert!(writer.stage(&downgraded).is_err());
+    }
     let correct = web.prepare_recovery(1, 3, Some(&delta.checkpoint)).unwrap();
     assert!(writer.stage(&correct.bytes).is_ok());
 }

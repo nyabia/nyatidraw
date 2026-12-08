@@ -61,6 +61,10 @@ impl WebDocument {
         if let Some(display) = &self.animation_display {
             return &display.tiles;
         }
+        self.edit_display_snapshot()
+    }
+
+    fn edit_display_snapshot(&self) -> &TileSnapshot {
         if let Some(preview) = &self.color_adjustment_preview {
             return &preview.tiles;
         }
@@ -133,7 +137,7 @@ impl WebDocument {
         let update = if reuse_scene {
             // Compare consecutive displays so a preview also erases tiles that
             // only the previous angle occupied.
-            tile_difference(self.display_snapshot(), &outcome.tiles, false)
+            tile_difference(self.edit_display_snapshot(), &outcome.tiles, false)
         } else {
             let mut update = before.map_or_else(CanvasUpdate::default, |before| {
                 difference(&before, &self.artwork, outcome.committed)
@@ -186,24 +190,18 @@ impl TransformStore for BrowserTransform<'_> {
         self.document.snapshot()
     }
     fn validate_preview(&self, tiles: &TileSnapshot, tree: &LayerTree) -> Result<(), String> {
-        let artwork = crate::Artwork {
-            canvas: self.document.canvas(),
-            tiles: tiles.clone(),
-            layers: self
-                .document
-                .merge_edit_tree(tree)
-                .map_err(|error| error.to_string())?,
-            active: self.document.active_layer(),
-            timeline: self.document.animation_timeline().cloned(),
-        };
+        let mut artwork = self.document.artwork.clone();
+        artwork.tiles = tiles.clone();
+        self.document
+            .apply_edit_tree(&mut artwork, tree)
+            .map_err(|error| error.to_string())?;
         crate::editing::validate_artwork(&artwork).map_err(|error| error.to_string())
     }
     fn commit(&mut self, _id: u128, tiles: TileSnapshot, tree: &LayerTree) -> Result<(), String> {
         let mut artwork = self.document.artwork.clone();
         artwork.tiles = tiles;
-        artwork.layers = self
-            .document
-            .merge_edit_tree(tree)
+        self.document
+            .apply_edit_tree(&mut artwork, tree)
             .map_err(|error| error.to_string())?;
         artwork.active = self.active;
         crate::editing::validate_artwork(&artwork).map_err(|error| error.to_string())?;

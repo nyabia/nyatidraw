@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use nyatidraw_document::{AnimationTimeline, LayerTree};
 use nyatidraw_project::{
-    ANIMATION_SCHEMA_FLAG, MAX_ANIMATION_RECORD_BYTES, decode_animation_timeline,
-    encode_animation_timeline,
+    ANIMATION_SCHEMA_FLAG, ANIMATION_TRACKS_SCHEMA_FLAG, MAX_ANIMATION_RECORD_BYTES,
+    decode_animation_timeline, encode_animation_timeline,
 };
 
 use super::{
@@ -139,23 +139,44 @@ impl ProjectDb {
         if current.is_none() && !matches!(replacement, TimelineChange::Replace(Some(_))) {
             return Ok(());
         }
-        let current_tree = if tree.is_none() {
-            self.load_layer_tree()?
-        } else {
-            None
-        };
-        let tree = tree.or(current_tree.as_ref());
+        let current_tree = self.load_layer_tree()?;
+        let next_tree = tree.or(current_tree.as_ref());
         let next = match replacement {
             TimelineChange::Replace(timeline) => Envelope::new(
                 RecordKind::AnimationTimeline,
                 encode_animation_timeline(timeline).map_err(|error| self.io(error))?,
             )
             .encode(),
-            TimelineChange::Inherit => current
-                .clone()
-                .ok_or_else(|| self.corrupt("animation inheritance missing"))?,
+            TimelineChange::Inherit => {
+                let current = current
+                    .as_ref()
+                    .ok_or_else(|| self.corrupt("animation inheritance missing"))?;
+                if tree.is_some() && tree != current_tree.as_ref() {
+                    let mut timeline =
+                        self.decode_animation_record(current, current_tree.as_ref())?;
+                    if let Some(timeline) = timeline.as_mut() {
+                        timeline
+                            .reconcile_layers(next_tree.ok_or_else(|| {
+                                self.corrupt("animated snapshot has no layer tree")
+                            })?)
+                            .map_err(|error| self.corrupt(error))?;
+                    }
+                    Envelope::new(
+                        RecordKind::AnimationTimeline,
+                        encode_animation_timeline(timeline.as_ref())
+                            .map_err(|error| self.io(error))?,
+                    )
+                    .encode()
+                } else {
+                    current.clone()
+                }
+            }
         };
-        self.decode_animation_record(&next, tree)?;
+        let has_tracks = decode_envelope(RecordKind::AnimationTimeline, &next)
+            .map_err(|error| self.corrupt(error))?
+            .payload
+            .starts_with(&[2, 0]);
+        self.decode_animation_record(&next, next_tree)?;
         let mut table = transaction
             .open_table(SNAPSHOT_ANIMATION)
             .map_err(|error| self.io(error))?;
@@ -213,13 +234,37 @@ impl ProjectDb {
             .ok_or_else(|| self.corrupt("schema marker missing"))?
             .value();
         metadata
-            .insert("schema_version", marker | ANIMATION_SCHEMA_FLAG)
+            .insert(
+                "schema_version",
+                marker
+                    | ANIMATION_SCHEMA_FLAG
+                    | if has_tracks {
+                        ANIMATION_TRACKS_SCHEMA_FLAG
+                    } else {
+                        0
+                    },
+            )
             .map_err(|error| self.io(error))?;
         Ok(())
     }
 
     pub(super) fn validate_animation_history(&self) -> Result<(), ProjectOpenError> {
         let enabled = self.animation_enabled()?;
+        let tracks_enabled = {
+            let transaction = self.db.begin_read().map_err(|error| self.io(error))?;
+            let metadata = transaction
+                .open_table(META)
+                .map_err(|error| self.corrupt(error))?;
+            let marker = metadata
+                .get("schema_version")
+                .map_err(|error| self.corrupt(error))?
+                .ok_or_else(|| self.corrupt("schema marker missing"))?
+                .value();
+            marker & ANIMATION_TRACKS_SCHEMA_FLAG != 0
+        };
+        if tracks_enabled && !enabled {
+            return Err(self.corrupt("animation tracks lack animation capability"));
+        }
         let current = self.current_animation_record()?;
         let transaction = self.db.begin_read().map_err(|error| self.io(error))?;
         let table = match transaction.open_table(SNAPSHOT_ANIMATION) {
@@ -244,6 +289,11 @@ impl ProjectDb {
         for entry in table.iter().map_err(|error| self.corrupt(error))? {
             let (key, value) = entry.map_err(|error| self.corrupt(error))?;
             actual.insert(decode_snapshot_id(key.value()).map_err(|error| self.corrupt(error))?);
+            let envelope = decode_envelope(RecordKind::AnimationTimeline, value.value())
+                .map_err(|error| self.corrupt(error))?;
+            if envelope.payload.starts_with(&[2, 0]) && !tracks_enabled {
+                return Err(self.corrupt("animation tracks lack required capability"));
+            }
             self.copy_animation_record(value.value())?;
             if actual.len() > super::MAX_REOPEN_HISTORY_NODES + 1 {
                 return Err(self.corrupt("too many animation snapshots"));

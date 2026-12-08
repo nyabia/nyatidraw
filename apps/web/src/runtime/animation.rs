@@ -50,7 +50,7 @@ impl Editor {
                     }
                     runtime.document.clear_animation_overlays();
                     runtime.document.set_animation_display(None);
-                    runtime.sync_animation_scene()?;
+                    runtime.sync_animation_scene(true)?;
                     runtime.animation_playback = Some(Playback {
                         start: frame,
                         began_ms: now_ms(),
@@ -72,9 +72,11 @@ impl Editor {
                     if value && runtime.document.animation_timeline().is_none() {
                         return Err("먼저 애니메이션을 시작하세요.".into());
                     }
-                    runtime.rebuild_onion(value)?;
-                    runtime.sync_animation_scene()?;
-                    runtime.animation_onion = value;
+                    if value != runtime.animation_onion {
+                        runtime.rebuild_onion(value)?;
+                        runtime.sync_animation_scene(true)?;
+                        runtime.animation_onion = value;
+                    }
                     false
                 }
                 command => {
@@ -96,7 +98,10 @@ impl Editor {
                         return Err(error);
                     }
                     (update.committed && update.changed)
-                        || matches!(command, AnimationCommand::Select(_))
+                        || matches!(
+                            command,
+                            AnimationCommand::Select(_) | AnimationCommand::SelectExposure { .. }
+                        )
                 }
             }
         };
@@ -113,6 +118,8 @@ impl Runtime {
     pub fn animation_projection(&self) -> AnimationProjection {
         nyatidraw_editor::animation::animation_projection(
             self.document.animation_timeline(),
+            self.document.layers(),
+            self.document.active_layer(),
             self.document.display_frame(),
             self.animation_playback.is_some(),
             self.animation_loop,
@@ -122,6 +129,7 @@ impl Runtime {
 
     pub(super) fn rebuild_onion(&mut self, enabled: bool) -> Result<(), String> {
         if !enabled
+            || self.document.animation_timeline().is_none()
             || self.animation_playback.is_some()
             || self.document.is_drawing()
             || self.document.transform_projection().is_some()
@@ -160,8 +168,13 @@ impl Runtime {
         Ok(())
     }
 
-    fn sync_animation_scene(&mut self) -> Result<(), String> {
-        if let Err(error) = self.renderer.sync_document(&self.document) {
+    fn sync_animation_scene(&mut self, onion_only: bool) -> Result<(), String> {
+        let result = if onion_only {
+            self.renderer.sync_onion_scene(&self.document)
+        } else {
+            self.renderer.sync_document(&self.document)
+        };
+        if let Err(error) = result {
             self.animation_playback = None;
             self.gpu_failed = true;
             let _ = self.document.set_playback_frame(None);
@@ -201,7 +214,7 @@ impl Runtime {
         self.document
             .set_playback_frame(Some(frame))
             .map_err(|error| error.to_string())?;
-        self.sync_animation_scene()?;
+        self.sync_animation_scene(false)?;
         Ok(true)
     }
 }

@@ -329,6 +329,8 @@ pub const MASK_SCHEMA_FLAG: u64 = 0x4_0000;
 pub const FRACTIONAL_SELECTION_SCHEMA_FLAG: u64 = 0x8_0000;
 /// Contact-spaced v6/v7 strokes and continuous v7 graphite require matching replay.
 pub const CONTACT_BRUSH_SCHEMA_FLAG: u64 = 0x10_0000;
+/// Stable per-layer animation identities require readers that preserve exposures.
+pub const ANIMATION_TRACKS_SCHEMA_FLAG: u64 = 0x20_0000;
 
 #[must_use]
 pub const fn brush_replay_schema_flags(engine: u32) -> u64 {
@@ -365,4 +367,5 @@ pub const SCHEMA_CAPABILITY_FLAGS: u64 = COMPRESSED_TILE_SCHEMA_FLAG
     | ANIMATION_SCHEMA_FLAG
     | MASK_SCHEMA_FLAG
     | FRACTIONAL_SELECTION_SCHEMA_FLAG
-    | CONTACT_BRUSH_SCHEMA_FLAG;
+    | CONTACT_BRUSH_SCHEMA_FLAG
+    | ANIMATION_TRACKS_SCHEMA_FLAG;

@@ -47,6 +47,21 @@ pub struct GroupNode {
     pub children: Vec<LayerTreeNode>,
 }
 
+impl GroupNode {
+    /// Counts the group itself and every raster or group below it.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        1 + self
+            .children
+            .iter()
+            .map(|node| match node {
+                LayerTreeNode::Raster(_) => 1,
+                LayerTreeNode::Group(group) => group.node_count(),
+            })
+            .sum::<usize>()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LayerTreeNode {
     Raster(LayerNode),

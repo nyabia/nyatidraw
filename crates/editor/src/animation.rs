@@ -1,15 +1,16 @@
+mod tracks;
+
 use nyatidraw_api::{
     AnimationCommand, AnimationFrameProjection, AnimationProjection, CanvasSpec, CelId, FrameId,
-    GroupId, LayerBlendMode, LayerId, LayerTreeNodeId,
+    GroupId, LayerBlendMode, LayerId, LayerTreeNodeId, TrackId,
 };
 use nyatidraw_document::{
-    AnimationCel, AnimationFrame, AnimationTimeline, GroupNode, LayerTree, LayerTreeNode,
+    AnimationCel, AnimationExposure, AnimationFrame, AnimationTimeline, GroupNode, LayerTree,
+    LayerTreeNode, MAX_ANIMATION_FRAMES,
 };
 use nyatidraw_tiles::TileSnapshot;
 
-use crate::layer_edit::{
-    LayerPixelChange, empty_raster, next_layer_node_id, raster_layer_ids, valid_active_layer,
-};
+use crate::layer_edit::{empty_raster, next_layer_node_id, raster_layer_ids, valid_active_layer};
 
 pub struct PreparedAnimationEdit {
     pub tree: LayerTree,
@@ -22,6 +23,23 @@ pub struct PreparedAnimationEdit {
 
 fn failure(error: impl std::fmt::Debug) -> String {
     format!("애니메이션: {error:?}")
+}
+
+/// A selection within the displayed cel only changes the paint target, not the scene.
+#[must_use]
+pub fn existing_selected_exposure(
+    command: AnimationCommand,
+    timeline: Option<&AnimationTimeline>,
+    editing: Option<FrameId>,
+) -> Option<LayerId> {
+    let AnimationCommand::SelectExposure { frame, track } = command else {
+        return None;
+    };
+    if editing != Some(frame) {
+        return None;
+    }
+    let timeline = timeline?;
+    timeline.layer_for_track(timeline.cel_for_frame(frame)?.id, track)
 }
 
 /// Restores a valid recorded edit frame, or the first exposure of the
@@ -55,7 +73,7 @@ pub fn active_edit_tree(
     let Some(timeline) = timeline else {
         return Ok(tree.clone());
     };
-    timeline.validate_against(tree).map_err(failure)?;
+    timeline.validate_structure(tree).map_err(failure)?;
     let frame = frame
         .or_else(|| timeline.frames().first().map(|frame| frame.id))
         .ok_or("프레임이 없습니다.")?;
@@ -95,7 +113,8 @@ pub fn merge_active_edit_tree(
         .ok_or("셀을 찾지 못했습니다.")?;
     root.children[index] = LayerTreeNode::Group(edited.root().clone());
     let merged = LayerTree::new(root).map_err(failure)?;
-    timeline.validate_against(&merged).map_err(failure)?;
+    // Bindings for added/removed rasters are reconciled in the candidate artwork transaction.
+    timeline.validate_structure(&merged).map_err(failure)?;
     Ok(merged)
 }
 
@@ -114,16 +133,11 @@ pub fn prepare_animation_edit(
     canvas: CanvasSpec,
     next_id: u128,
 ) -> Result<PreparedAnimationEdit, String> {
-    let mut next_id = if matches!(
-        command,
-        AnimationCommand::Enable
-            | AnimationCommand::InsertBlank { .. }
-            | AnimationCommand::Duplicate(_)
-    ) {
-        next_identity(tree, timeline, next_id)?
-    } else {
-        next_id
+    let track = match command {
+        AnimationCommand::SelectExposure { track, .. } => Some(track),
+        _ => timeline.and_then(|timeline| timeline.track_of_layer(active_layer)),
     };
+    let mut next_id = next_id;
     let (new_tree, new_tiles, new_timeline, selected) = if command == AnimationCommand::Enable {
         if let Some(timeline) = timeline {
             (
@@ -133,6 +147,7 @@ pub fn prepare_animation_edit(
                 active_frame.unwrap_or(timeline.frames()[0].id),
             )
         } else {
+            next_id = next_identity(tree, None, next_id)?;
             enable(tree, tiles, &mut next_id)?
         }
     } else {
@@ -144,12 +159,16 @@ pub fn prepare_animation_edit(
             tiles,
             timeline,
             active_frame,
+            track,
             canvas,
             &mut next_id,
         )?
     };
     let active_tree = active_edit_tree(&new_tree, Some(&new_timeline), Some(selected))?;
-    let active_layer = valid_active_layer(&active_tree, active_layer);
+    let preferred = track.and_then(|track| {
+        new_timeline.layer_for_track(new_timeline.cel_for_frame(selected)?.id, track)
+    });
+    let active_layer = valid_active_layer(&active_tree, preferred.unwrap_or(active_layer));
     if active_tree.raster(active_layer).is_none() {
         return Err("그릴 레이어가 없는 셀입니다.".into());
     }
@@ -242,12 +261,14 @@ fn mutate(
     tiles: &TileSnapshot,
     timeline: &AnimationTimeline,
     active: Option<FrameId>,
+    track: Option<TrackId>,
     canvas: CanvasSpec,
     next: &mut u128,
 ) -> Result<Candidate, String> {
     let mut tree = tree.clone();
     let mut tiles = tiles.clone();
     let mut frames = timeline.frames().to_vec();
+    let mut exposures = timeline.exposures().to_vec();
     let mut cels = timeline.cels().to_vec();
     let mut selected = active.unwrap_or(frames[0].id);
     match command {
@@ -255,46 +276,71 @@ fn mutate(
             frame_index(&frames, frame)?;
             selected = frame;
         }
+        AnimationCommand::SelectExposure { track, frame }
+        | AnimationCommand::DeleteExposure { track, frame } => {
+            let index = frame_index(&frames, frame)?;
+            let mut cel = *timeline.cel_for_frame(frame).ok_or("없는 셀입니다.")?;
+            let delete = matches!(command, AnimationCommand::DeleteExposure { .. });
+            if delete || timeline.layer_for_track(cel.id, track).is_none() {
+                let shared = frames
+                    .iter()
+                    .any(|entry| entry.id != frame && entry.cel == cel.id);
+                if !delete || shared {
+                    *next = next_identity(&tree, Some(timeline), *next)?;
+                }
+                if shared {
+                    cel = tracks::copy_cel(
+                        &mut tree,
+                        &mut tiles,
+                        timeline,
+                        cel,
+                        &mut exposures,
+                        next,
+                        None,
+                        canvas,
+                    )?;
+                    cels.push(cel);
+                    frames[index].cel = cel.id;
+                }
+                tracks::edit_cell(
+                    track,
+                    cel,
+                    delete,
+                    &mut tree,
+                    &mut tiles,
+                    &mut exposures,
+                    next,
+                )?;
+            }
+            selected = frame;
+        }
         AnimationCommand::InsertBlank { after } | AnimationCommand::Duplicate(after) => {
             let index = frame_index(&frames, after)?;
             let source = frames[index];
-            let (cel, frame, group) = (
-                CelId(take_id(next)?),
-                FrameId(take_id(next)?),
-                GroupId(take_id(next)?),
-            );
-            if matches!(command, AnimationCommand::Duplicate(_)) {
-                let source_group = timeline
-                    .cel_for_frame(after)
-                    .ok_or("없는 셀입니다.")?
-                    .root_group;
-                let source_tree = tree.clone();
-                let mapping = tree
-                    .duplicate_group(source_group, group.0)
-                    .map_err(failure)?;
-                tiles = LayerPixelChange::DuplicateMany(mapping).apply_to_tree(
-                    &tiles,
-                    canvas,
-                    &source_tree,
-                    &tree,
-                )?;
-            } else {
-                let layer = LayerId(take_id(next)?);
-                let children = vec![LayerTreeNode::Raster(empty_raster(
-                    layer,
-                    "레이어 1".into(),
-                ))];
-                tree.insert(
-                    tree.root_id(),
-                    tree.root().children.len(),
-                    LayerTreeNode::Group(cel_group(group, children)),
-                )
-                .map_err(failure)?;
+            if frames.len() >= MAX_ANIMATION_FRAMES {
+                return Err("프레임 한도를 초과했습니다.".into());
             }
-            cels.push(AnimationCel {
-                id: cel,
-                root_group: group,
-            });
+            let source_cel = *timeline.cel_for_frame(after).ok_or("없는 셀입니다.")?;
+            let track = track.ok_or("편집할 트랙이 없습니다.")?;
+            let source_layer = timeline
+                .layer_for_track(source.cel, track)
+                .ok_or("이 프레임에 선택한 트랙이 없습니다.")?;
+            let blank =
+                matches!(command, AnimationCommand::InsertBlank { .. }).then_some(source_layer);
+            *next = next_identity(&tree, Some(timeline), *next)?;
+            let frame = FrameId(take_id(next)?);
+            let copy = tracks::copy_cel(
+                &mut tree,
+                &mut tiles,
+                timeline,
+                source_cel,
+                &mut exposures,
+                next,
+                blank,
+                canvas,
+            )?;
+            let cel = copy.id;
+            cels.push(copy);
             frames.insert(
                 index + 1,
                 AnimationFrame {
@@ -316,8 +362,9 @@ fn mutate(
                     .iter()
                     .find(|cel| cel.id == removed.cel)
                     .ok_or("없는 셀입니다.")?;
-                tiles = remove_cel_artwork(&mut tree, &tiles, cel.root_group)?;
+                tiles = remove_artwork(&mut tree, &tiles, LayerTreeNodeId::Group(cel.root_group))?;
                 cels.retain(|cel| cel.id != removed.cel);
+                exposures.retain(|entry| entry.cel != removed.cel);
             }
             if selected == frame {
                 selected = frames[index.min(frames.len() - 1)].id;
@@ -337,18 +384,19 @@ fn mutate(
         }
         _ => return Err("재생 상태는 작품 편집 명령이 아닙니다.".into()),
     }
-    let timeline = AnimationTimeline::new(frames, cels, &tree).map_err(failure)?;
+    let timeline =
+        AnimationTimeline::with_exposures(frames, cels, exposures, &tree).map_err(failure)?;
     frame_index(timeline.frames(), selected)?;
     Ok((tree, tiles, timeline, selected))
 }
 
-fn remove_cel_artwork(
+fn remove_artwork(
     tree: &mut LayerTree,
     tiles: &TileSnapshot,
-    root: GroupId,
+    node: LayerTreeNodeId,
 ) -> Result<TileSnapshot, String> {
-    tree.remove(LayerTreeNodeId::Group(root)).map_err(failure)?;
-    let layers = raster_layer_ids(tree);
+    tree.remove(node).map_err(failure)?;
+    let layers: std::collections::BTreeSet<_> = raster_layer_ids(tree).into_iter().collect();
     let masks = tree.mask_ids();
     TileSnapshot::from_planes(
         tiles
@@ -373,6 +421,8 @@ fn frame_index(frames: &[AnimationFrame], frame: FrameId) -> Result<usize, Strin
 #[must_use]
 pub fn animation_projection(
     timeline: Option<&AnimationTimeline>,
+    tree: &LayerTree,
+    active_layer: LayerId,
     active_frame: Option<FrameId>,
     playing: bool,
     looping: bool,
@@ -390,6 +440,8 @@ pub fn animation_projection(
                 .collect()
         }),
         active_frame,
+        tracks: timeline.map_or_else(Vec::new, |t| tracks::project(t, tree, active_frame)),
+        active_track: timeline.and_then(|t| t.track_of_layer(active_layer)),
         playing,
         looping,
         onion_skin,

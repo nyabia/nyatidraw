@@ -35,7 +35,7 @@ fn full_and_delta_mask_recovery_preserve_source_planes_and_reject_old_worker_pac
     assert!(web.encode_portable().is_err());
     assert_eq!(web.export_rgba8().unwrap(), [255, 255, 255, 64].repeat(4));
     let initial = web.prepare_recovery(1, 1, None).unwrap();
-    assert_eq!(&initial.bytes[..8], b"NYWORK07");
+    assert_eq!(&initial.bytes[..8], b"NYWORK08");
     let mut writer = RecoveryWriter::default();
     let initial_bytes = writer.stage(&initial.bytes).unwrap();
     writer.accept().unwrap();

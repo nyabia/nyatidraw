@@ -1,9 +1,11 @@
-use crate::FrameId;
+use crate::{FrameId, TrackId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AnimationCommand {
     Enable,
     Select(FrameId),
+    SelectExposure { track: TrackId, frame: FrameId },
+    DeleteExposure { track: TrackId, frame: FrameId },
     InsertBlank { after: FrameId },
     Duplicate(FrameId),
     Delete(FrameId),
@@ -22,9 +24,18 @@ pub struct AnimationFrameProjection {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnimationTrackProjection {
+    pub id: TrackId,
+    pub name: String,
+    pub frames: Vec<FrameId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AnimationProjection {
     pub frames: Vec<AnimationFrameProjection>,
     pub active_frame: Option<FrameId>,
+    pub tracks: Vec<AnimationTrackProjection>,
+    pub active_track: Option<TrackId>,
     pub playing: bool,
     pub looping: bool,
     pub onion_skin: bool,
@@ -35,6 +46,8 @@ impl Default for AnimationProjection {
         Self {
             frames: Vec::new(),
             active_frame: None,
+            tracks: Vec::new(),
+            active_track: None,
             playing: false,
             looping: true,
             onion_skin: false,

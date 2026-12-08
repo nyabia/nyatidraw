@@ -25,7 +25,7 @@ impl WebDocument {
         )
         .map_err(WebError::EditRejected)?;
         let mut next = self.artwork.clone();
-        next.layers = self.merge_edit_tree(&prepared.tree)?;
+        self.apply_edit_tree(&mut next, &prepared.tree)?;
         next.tiles = prepared.tiles;
         next.active = prepared.target.layer();
         super::editing::validate_artwork(&next)?;

@@ -125,7 +125,6 @@ impl ActiveCanvas {
                 .replace_mask_tiles(&self.mask_state.display)
                 .map_err(|error| format!("Mask adoption: {error:?}"))?;
         }
-        self.animation.refresh_onion = self.animation.onion_skin;
         Ok(())
     }
 

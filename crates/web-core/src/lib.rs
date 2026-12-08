@@ -454,7 +454,7 @@ impl WebDocument {
             tree.root().children.len(),
             LayerTreeNode::Raster(new_layer(id, name.trim())),
         )?;
-        artwork.layers = self.merge_edit_tree(&tree)?;
+        self.apply_edit_tree(&mut artwork, &tree)?;
         artwork.active = id;
         crate::editing::validate_artwork(&artwork)?;
         let update = self.commit_artwork(artwork);
@@ -472,7 +472,7 @@ impl WebDocument {
         }
         let mut artwork = self.artwork.clone();
         tree.remove(LayerTreeNodeId::Raster(layer))?;
-        artwork.layers = self.merge_edit_tree(&tree)?;
+        self.apply_edit_tree(&mut artwork, &tree)?;
         artwork.tiles = TileSnapshot::from_planes(
             artwork
                 .tiles
@@ -619,7 +619,7 @@ impl WebDocument {
         let update = difference(&self.artwork, &previous, true);
         self.redo
             .push(std::mem::replace(&mut self.artwork, previous));
-        self.refresh_frame_projection();
+        self.restore_history_frame();
         Ok(update)
     }
 
@@ -635,7 +635,7 @@ impl WebDocument {
         let update = difference(&self.artwork, &next, true);
         self.undo
             .push_back(std::mem::replace(&mut self.artwork, next));
-        self.refresh_frame_projection();
+        self.restore_history_frame();
         Ok(update)
     }
 
@@ -719,7 +719,7 @@ impl WebDocument {
         let mut artwork = self.artwork.clone();
         let mut tree = self.edit_tree()?;
         edit(&mut tree)?;
-        artwork.layers = self.merge_edit_tree(&tree)?;
+        self.apply_edit_tree(&mut artwork, &tree)?;
         editing::validate_artwork(&artwork)?;
         Ok(self.commit_artwork(artwork))
     }
@@ -772,7 +772,9 @@ impl WebDocument {
         {
             metadata += state.tiles.total_len() * 256 + editing::node_count(&state.layers) * 1024;
             metadata += state.timeline.as_ref().map_or(0, |timeline| {
-                timeline.frames().len() * 64 + timeline.cels().len() * 64
+                timeline.frames().len() * 64
+                    + timeline.cels().len() * 64
+                    + std::mem::size_of_val(timeline.exposures())
             });
             for (_, tile) in state.tiles.iter() {
                 pixels.insert(tile.pixels().as_ptr() as usize);

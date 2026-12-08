@@ -159,8 +159,16 @@ impl WebRenderer {
             .replace_document(size, doc.display_layers().clone())
             .map_err(|error| format!("Replace canvas scene: {error:?}"))?;
         upload_snapshot(&mut self.scene, doc)?;
-        if doc.is_drawing() && doc.has_animation_display() {
-            upload_tiles(&mut self.scene, doc.snapshot(), doc.display_layers())?;
+        self.sync_chrome(doc)
+    }
+
+    pub fn sync_onion_scene(&mut self, doc: &WebDocument) -> Result<(), String> {
+        self.check_device()?;
+        if self.scene.tree() != doc.display_layers() {
+            self.scene
+                .replace_tree(doc.display_layers().clone())
+                .map_err(|error| format!("Replace onion scene: {error:?}"))?;
+            upload_onions(&mut self.scene, doc)?;
         }
         self.sync_chrome(doc)
     }
@@ -282,7 +290,7 @@ impl WebRenderer {
             if doc.display_layers().raster(key.layer).is_none() {
                 continue;
             }
-            let snapshot = if doc.is_drawing() && doc.has_animation_display() {
+            let snapshot = if doc.has_animation_display() {
                 doc.snapshot()
             } else {
                 doc.display_snapshot()
@@ -302,7 +310,7 @@ impl WebRenderer {
         doc: &WebDocument,
         keys: &[nyatidraw_tiles::CoverageTileKey],
     ) -> Result<(), String> {
-        let snapshot = if doc.is_drawing() && doc.has_animation_display() {
+        let snapshot = if doc.has_animation_display() {
             doc.snapshot()
         } else {
             doc.display_snapshot()
@@ -413,7 +421,27 @@ fn validate_texture_size(device: &wgpu::Device, size: [u32; 2]) -> Result<(), St
 }
 
 fn upload_snapshot(scene: &mut GpuCompositeScene, doc: &WebDocument) -> Result<(), String> {
-    upload_tiles(scene, doc.display_snapshot(), doc.display_layers())
+    if doc.has_animation_display() {
+        upload_tiles(scene, doc.snapshot(), doc.display_layers())?;
+        upload_onions(scene, doc)
+    } else {
+        upload_tiles(scene, doc.display_snapshot(), doc.display_layers())
+    }
+}
+
+fn upload_onions(scene: &mut GpuCompositeScene, doc: &WebDocument) -> Result<(), String> {
+    if doc.has_animation_display() {
+        for (key, tile) in doc
+            .display_snapshot()
+            .iter()
+            .filter(|(key, _)| doc.layers().raster(key.layer).is_none())
+        {
+            scene
+                .upload_closed_tile(key, tile.pixels())
+                .map_err(|error| format!("Upload onion tile: {error:?}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn upload_tiles(

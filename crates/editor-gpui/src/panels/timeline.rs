@@ -112,9 +112,9 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let closing = ui.view.panels.timeline_close_receipt.is_some();
     let list_toggle = compact_ghost_button("timeline-toggle-frames")
         .label(if collapsed {
-            "프레임 목록 펼치기"
+            "레이어 타임라인 펼치기"
         } else {
-            "프레임 목록 접기"
+            "레이어 타임라인 접기"
         })
         .on_click(ui.cx.listener(|view, _, window, cx| {
             window.focus(&view.focus, cx);
@@ -166,14 +166,19 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 enabled,
             ),
             (
-                "빈 프레임",
+                "빈 셀로 추가",
                 AnimationCommand::InsertBlank { after: id },
                 false,
                 enabled,
             ),
-            ("복제", AnimationCommand::Duplicate(id), false, enabled),
             (
-                "삭제",
+                "셀 복제로 추가",
+                AnimationCommand::Duplicate(id),
+                false,
+                enabled,
+            ),
+            (
+                "프레임 삭제",
                 AnimationCommand::Delete(id),
                 false,
                 enabled && animation.frames.len() > 1,
@@ -201,6 +206,24 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
             ui.button(label, EditorCommand::Animation(cmd), active, enabled)
         }),
     );
+    let controls = controls.children(animation.active_track.map(|track| {
+        let unlocked = p.layers.iter().any(|layer| {
+            matches!(layer.id, LayerTreeNodeId::Raster(r) if Some(r) == p.active_layer)
+                && !layer.locked
+        });
+        let has_other_layer = p
+            .layers
+            .iter()
+            .filter(|layer| matches!(layer.id, LayerTreeNodeId::Raster(_)))
+            .nth(1)
+            .is_some();
+        ui.button(
+            "선택 셀 삭제",
+            EditorCommand::Animation(AnimationCommand::DeleteExposure { track, frame: id }),
+            false,
+            enabled && unlocked && has_other_layer,
+        )
+    }));
     let duration_editable = enabled
         && ui.view.host.supports_command(&EditorCommand::Animation(
             AnimationCommand::SetDuration {
@@ -241,16 +264,32 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
     if collapsed {
         return panel;
     }
-    const PAGE_SIZE: usize = 12;
-    let pages = animation.frames.len().div_ceil(PAGE_SIZE);
+    exposure_grid(ui, panel, animation, index, enabled)
+}
+
+fn exposure_grid(
+    ui: &mut PanelUi,
+    panel: Div,
+    animation: &AnimationProjection,
+    index: usize,
+    enabled: bool,
+) -> Div {
+    let id = animation.frames[index].id;
+    let revision = ui.revision;
+    let compact = ui.view.compact_workspace;
+    let width = f32::from(ui.window.viewport_size().width);
+    let name_width = if compact { 98. } else { 142. };
+    let cell_width = if compact { 52. } else { 76. };
+    let page_size = ((width - name_width - 16.) / cell_width).clamp(1., 12.) as usize;
+    let pages = animation.frames.len().div_ceil(page_size);
     let follow_active = ui.view.panels.last_frame != Some(id);
     if follow_active {
-        ui.view.panels.frames_page = index / PAGE_SIZE;
+        ui.view.panels.frames_page = index / page_size;
         ui.view.panels.last_frame = Some(id);
     }
     let page = ui.view.panels.frames_page.min(pages - 1);
-    let first = page * PAGE_SIZE;
-    let visible = &animation.frames[first..(first + PAGE_SIZE).min(animation.frames.len())];
+    let first = page * page_size;
+    let visible = &animation.frames[first..(first + page_size).min(animation.frames.len())];
     let snapshot = ui.view.host.frame_thumbnails();
     let ids: Vec<_> = visible.iter().map(|frame| frame.id).collect();
     ui.keep_thumbnails(|key| match key {
@@ -268,18 +307,13 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
         .frames_focus
         .get_or_insert_with(|| ui.cx.focus_handle().tab_stop(true))
         .clone();
-    let scroll = &ui.view.panels.frames_scroll;
-    if follow_active {
-        scroll.scroll_to_item(index - first);
-    }
-    let mut frames = div()
-        .flex()
-        .flex_row()
-        .gap_1()
-        .items_center()
-        .id("animation-frames")
-        .overflow_x_scroll()
-        .track_scroll(scroll)
+    let mut header = row()
+        .flex_nowrap()
+        .gap_0()
+        .bg(rgb(theme::PANEL_HEADER))
+        .child(div().w(px(name_width)).px_2().child("레이어 / 프레임"));
+    let grid = div()
+        .id("animation-grid")
         .track_focus(&focus)
         .on_key_down(ui.cx.listener(move |v, event: &KeyDownEvent, _, cx| {
             if !enabled || event.keystroke.modifiers.modified() {
@@ -294,6 +328,34 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
             else {
                 return;
             };
+            let key = event.keystroke.key.as_str();
+            if let ("up" | "down", Some(track)) = (key, animation.active_track) {
+                let frame = animation.frames[current].id;
+                if let Some(row) = animation.tracks.iter().position(|t| t.id == track) {
+                    let adjacent = if key == "up" {
+                        animation.tracks[..row]
+                            .iter()
+                            .rev()
+                            .find(|t| t.frames.contains(&frame))
+                    } else {
+                        animation.tracks[row + 1..]
+                            .iter()
+                            .find(|t| t.frames.contains(&frame))
+                    };
+                    if let Some(target) = adjacent {
+                        v.send_at(
+                            snapshot.revision,
+                            EditorCommand::Animation(AnimationCommand::SelectExposure {
+                                track: target.id,
+                                frame,
+                            }),
+                            cx,
+                        );
+                    }
+                }
+                cx.stop_propagation();
+                return;
+            }
             let next = match event.keystroke.key.as_str() {
                 "left" => current.saturating_sub(1),
                 "right" => (current + 1).min(animation.frames.len() - 1),
@@ -311,25 +373,133 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
             cx.stop_propagation();
         }));
     for (n, frame) in visible.iter().enumerate() {
+        let number = first + n + 1;
         let frame_id = frame.id;
         let focus = focus.clone();
         let select = EditorCommand::Animation(AnimationCommand::Select(frame_id));
         let mut frame_button = compact_ghost_button(("timeline-frame", n))
-            .label(format!("{} · {} ms", first + n + 1, frame.duration_ms))
+            .label(number.to_string())
+            .accessibility_label(format!("프레임 {number}, {} ms", frame.duration_ms))
+            .tooltip(format!("프레임 {number} · {} ms", frame.duration_ms))
+            .w(px(cell_width))
             .selected(frame_id == id)
             .disabled(!enabled || !ui.view.host.supports_command(&select))
             .flex_shrink_0()
             .on_click(ui.cx.listener(move |v, _, window, cx| {
                 window.focus(&focus, cx);
-                v.send(select.clone(), cx);
+                v.send_at(revision, select.clone(), cx);
             }));
         if let Some(preview) = snapshot.displayed_frame(frame.id)
             && let Some(image) = ui.thumbnail(Thumbnail::Frame(frame.id), &preview.data_uri)
         {
-            frame_button = frame_button.child(image.w(px(34.)).h(px(24.)));
+            frame_button = frame_button.child(image.w(px(24.)).h(px(18.)));
         }
-        frames = frames.child(frame_button);
+        header = header.child(frame_button);
     }
+    let tracks = &animation.tracks;
+    let scroll = &ui.view.panels.tracks_scroll;
+    if animation.active_track != ui.view.panels.last_track {
+        if let Some(index) = tracks
+            .iter()
+            .position(|t| Some(t.id) == animation.active_track)
+        {
+            scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        ui.view.panels.last_track = animation.active_track;
+    }
+    let row_height = if compact { 42. } else { 29. };
+    let viewport_height = f32::from(ui.window.viewport_size().height);
+    let height =
+        (row_height * tracks.len() as f32).min(viewport_height * if compact { 0.5 } else { 0.23 });
+    let projection = ui.view.projection.clone();
+    let rows = uniform_list(
+        "animation-tracks",
+        tracks.len(),
+        ui.cx
+            .processor(move |view, range: std::ops::Range<usize>, _, cx| {
+                let animation = &projection.animation;
+                let visible =
+                    &animation.frames[first..(first + page_size).min(animation.frames.len())];
+                range
+                    .map(|index| {
+                        let track = &animation.tracks[index];
+                        let current = animation.active_track == Some(track.id);
+                        let mut line = row()
+                            .id(("animation-track", index))
+                            .flex_nowrap()
+                            .gap_0()
+                            .h(px(row_height))
+                            .child(
+                                div()
+                                    .w(px(name_width))
+                                    .h_full()
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .bg(rgb(if current {
+                                        theme::ACTIVE_PANEL
+                                    } else {
+                                        theme::TAB_STRIP
+                                    }))
+                                    .child(div().min_w_0().truncate().child(track.name.clone())),
+                            );
+                        for (n, frame) in visible.iter().enumerate() {
+                            let present = track.frames.contains(&frame.id);
+                            let selected = current && frame.id == id;
+                            let select =
+                                EditorCommand::Animation(AnimationCommand::SelectExposure {
+                                    track: track.id,
+                                    frame: frame.id,
+                                });
+                            let focus = focus.clone();
+                            let label = format!(
+                                "{} · 프레임 {} · {}",
+                                track.name,
+                                first + n + 1,
+                                if present {
+                                    "셀 선택"
+                                } else {
+                                    "빈 셀 만들기"
+                                }
+                            );
+                            let cell = compact_ghost_button(("cell", n))
+                                .w(px(cell_width))
+                                .h_full()
+                                .flex_shrink_0()
+                                .border_1()
+                                .border_color(rgb(if selected {
+                                    theme::ACTIVE_TAB_LINE
+                                } else {
+                                    theme::PANEL_DIVIDER
+                                }))
+                                .when(selected, |b| b.bg(rgb(theme::ACTIVE_PANEL)))
+                                .when(present, |b| {
+                                    b.child(
+                                        div()
+                                            .size(px(8.))
+                                            .rounded_full()
+                                            .bg(rgb(theme::FOREGROUND)),
+                                    )
+                                })
+                                .when(!present, |b| b.label("+"))
+                                .accessibility_label(label.clone())
+                                .tooltip(label)
+                                .selected(selected)
+                                .disabled(!enabled || !view.host.supports_command(&select))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    window.focus(&focus, cx);
+                                    view.send_at(revision, select.clone(), cx);
+                                }));
+                            line = line.child(cell);
+                        }
+                        line
+                    })
+                    .collect::<Vec<_>>()
+            }),
+    )
+    .track_scroll(scroll)
+    .w_full()
+    .h(px(height));
     let page_controls = (pages > 1).then(|| {
         row()
             .child(
@@ -352,5 +522,7 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     })),
             )
     });
-    panel.children(page_controls).child(frames)
+    panel
+        .children(page_controls)
+        .child(grid.child(header).child(rows))
 }

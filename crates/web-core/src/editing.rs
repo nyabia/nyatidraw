@@ -74,7 +74,7 @@ impl WebDocument {
             next.tiles = tiles;
         }
         if let Some(tree) = edit.tree {
-            next.layers = self.merge_edit_tree(&tree)?;
+            self.apply_edit_tree(&mut next, &tree)?;
         }
         if let Some(canvas) = edit.canvas {
             next.canvas = canvas;
@@ -137,7 +137,7 @@ impl WebDocument {
         )
         .map_err(|reason| WebError::EditRejected(format!("{reason:?}")))?;
         let mut next = self.artwork.clone();
-        next.layers = self.merge_edit_tree(&prepared.tree)?;
+        self.apply_edit_tree(&mut next, &prepared.tree)?;
         next.active = prepared.active;
         if let Some(pixels) = prepared.pixels {
             next.tiles = pixels
@@ -176,17 +176,7 @@ impl WebDocument {
 }
 
 pub(super) fn node_count(tree: &crate::LayerTree) -> usize {
-    fn count(group: &nyatidraw_document::GroupNode) -> usize {
-        group
-            .children
-            .iter()
-            .map(|node| match node {
-                crate::LayerTreeNode::Raster(_) => 1,
-                crate::LayerTreeNode::Group(group) => 1 + count(group),
-            })
-            .sum()
-    }
-    count(tree.root())
+    tree.root().node_count() - 1
 }
 
 pub(super) fn validate_artwork(artwork: &Artwork) -> Result<(), WebError> {
@@ -198,11 +188,14 @@ pub(super) fn validate_artwork(artwork: &Artwork) -> Result<(), WebError> {
         timeline
             .validate_against(&artwork.layers)
             .map_err(|error| WebError::EditRejected(format!("Animation: {error:?}")))?;
-        if node_count(&artwork.layers) > 4096
-            || timeline.frames().iter().any(|frame| {
-                timeline
-                    .resolve_frame_tree(&artwork.layers, frame.id)
-                    .map_or(true, |tree| node_count(&tree) > MAX_LAYERS + 1)
+        if artwork
+            .layers
+            .root()
+            .children
+            .iter()
+            .any(|node| match node {
+                crate::LayerTreeNode::Group(group) => group.node_count() > MAX_LAYERS + 1,
+                crate::LayerTreeNode::Raster(_) => true,
             })
         {
             return Err(WebError::LimitExceeded);

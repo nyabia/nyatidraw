@@ -1,12 +1,13 @@
-use nyatidraw_api::GroupId;
+use nyatidraw_api::{GroupId, LayerId};
 use nyatidraw_document::{
-    AnimationCel, AnimationFrame, AnimationTimeline, CelId, FrameId, LayerTree,
-    MAX_ANIMATION_FRAMES,
+    AnimationCel, AnimationExposure, AnimationFrame, AnimationTimeline, CelId, FrameId, LayerTree,
+    MAX_ANIMATION_FRAMES, TrackId,
 };
 
 use crate::WireError;
 
-pub const MAX_ANIMATION_RECORD_BYTES: usize = 32 * 1024;
+pub const MAX_ANIMATION_RECORD_BYTES: usize = 256 * 1024;
+const MAX_ANIMATION_EXPOSURES: usize = 4_096;
 
 /// Encodes timeline artwork metadata; `None` represents a static document.
 /// # Errors
@@ -14,7 +15,11 @@ pub const MAX_ANIMATION_RECORD_BYTES: usize = 32 * 1024;
 pub fn encode_animation_timeline(
     timeline: Option<&AnimationTimeline>,
 ) -> Result<Vec<u8>, WireError> {
-    let mut bytes = vec![1, 0, u8::from(timeline.is_some())];
+    let mut bytes = vec![
+        u8::from(timeline.is_some()) + 1,
+        0,
+        u8::from(timeline.is_some()),
+    ];
     if let Some(timeline) = timeline {
         bytes.extend_from_slice(
             &u32::try_from(timeline.frames().len())
@@ -35,6 +40,19 @@ pub fn encode_animation_timeline(
             bytes.extend_from_slice(&cel.id.0.to_le_bytes());
             bytes.extend_from_slice(&cel.root_group.0.to_le_bytes());
         }
+        if timeline.exposures().len() > MAX_ANIMATION_EXPOSURES {
+            return Err(WireError::InvalidData("animation exposure limit"));
+        }
+        bytes.extend_from_slice(
+            &u32::try_from(timeline.exposures().len())
+                .map_err(|_| WireError::InvalidData("animation exposure limit"))?
+                .to_le_bytes(),
+        );
+        for exposure in timeline.exposures() {
+            bytes.extend_from_slice(&exposure.cel.0.to_le_bytes());
+            bytes.extend_from_slice(&exposure.track.0.to_le_bytes());
+            bytes.extend_from_slice(&exposure.layer.0.to_le_bytes());
+        }
     }
     if bytes.len() + 52 > MAX_ANIMATION_RECORD_BYTES {
         return Err(WireError::InvalidData("animation record limit"));
@@ -52,11 +70,12 @@ pub fn decode_animation_timeline(
         return Err(WireError::InvalidData("animation record limit"));
     }
     let mut reader = Reader(bytes);
-    if reader.take::<2>()? != [1, 0] {
+    let version = reader.take::<2>()?;
+    if version != [1, 0] && version != [2, 0] {
         return Err(WireError::InvalidData("unsupported animation version"));
     }
     let timeline = match reader.take::<1>()? {
-        [0] => None,
+        [0] if version == [1, 0] => None,
         [1] => {
             let count = reader.count()?;
             let mut frames = Vec::with_capacity(count);
@@ -75,10 +94,24 @@ pub fn decode_animation_timeline(
                     root_group: GroupId(u128::from_le_bytes(reader.take()?)),
                 });
             }
-            Some(
+            let timeline = if version == [2, 0] {
+                let count = u32::from_le_bytes(reader.take()?) as usize;
+                if count > MAX_ANIMATION_EXPOSURES || count > reader.0.len() / 48 {
+                    return Err(WireError::InvalidData("animation exposure limit"));
+                }
+                let mut exposures = Vec::with_capacity(count);
+                for _ in 0..count {
+                    exposures.push(AnimationExposure {
+                        cel: CelId(u128::from_le_bytes(reader.take()?)),
+                        track: TrackId(u128::from_le_bytes(reader.take()?)),
+                        layer: LayerId(u128::from_le_bytes(reader.take()?)),
+                    });
+                }
+                AnimationTimeline::with_exposures(frames, cels, exposures, tree)
+            } else {
                 AnimationTimeline::new(frames, cels, tree)
-                    .map_err(|_| WireError::InvalidData("invalid animation timeline"))?,
-            )
+            };
+            Some(timeline.map_err(|_| WireError::InvalidData("invalid animation timeline"))?)
         }
         _ => return Err(WireError::InvalidData("invalid animation presence")),
     };
@@ -171,7 +204,7 @@ mod tests {
         for corruption in 0..8 {
             let mut bytes = original.clone();
             match corruption {
-                0 => bytes[0] = 2,
+                0 => bytes[0] = 3,
                 1 => bytes.truncate(5),
                 2 => bytes[3..7].copy_from_slice(&257_u32.to_le_bytes()),
                 3 => bytes[43..59].copy_from_slice(&1_u128.to_le_bytes()),

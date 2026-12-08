@@ -32,6 +32,8 @@ portrait.png       colocated game-ready export target
   `Current`/`Failed` 상태를 UI에 별도 mailbox로 보인다. PNG 실패는 이미 durable인
   project 상태를 되돌리지 않는다.
 
+개발판의 애니메이션 타임라인은 각 프레임에서 어느 래스터가 같은 레이어 트랙에 해당하는지 NTDR에 함께 저장한다. 이 정보를 모르는 편집기로 새 형식의 파일을 저장할 수는 없다. 이전 애니메이션은 열 수 있지만, 파일에 없던 트랙 관계를 레이어 이름이나 순서로 추측하지 않는다. [애니메이션 설계](animation-design.md)
+
 CLI 산출물은 explicit PPM이며, desktop은 colocated alpha PNG를 별도 worker로 저장한다.
 PNG activation/Save/restart와 export 실패 복구의 실행 근거는 구현 현황 문서에 기록한다.
 

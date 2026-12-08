@@ -1,6 +1,12 @@
-use nyatidraw_api::{CanvasSpec, ContentRootId, FrameId, LayerBlendMode, LayerId};
-use nyatidraw_document::{AnimationTimeline, LayerNode, LayerTree, LayerTreeNode};
-use nyatidraw_tiles::{TILE_BYTE_LEN, TILE_EDGE, TileKey, TileSnapshot};
+use std::collections::BTreeMap;
+
+use nyatidraw_api::{
+    CanvasSpec, ContentRootId, FrameId, GroupId, LayerBlendMode, LayerId, MaskId, TileCoordinate,
+};
+use nyatidraw_document::{
+    AnimationTimeline, GroupNode, LayerNode, LayerStack, LayerTree, LayerTreeNode, layer_stacks,
+};
+use nyatidraw_tiles::{ObjectHash, TILE_BYTE_LEN, TILE_EDGE, TileKey, TileObject, TileSnapshot};
 
 pub struct FrameDisplay {
     pub tree: LayerTree,
@@ -38,186 +44,378 @@ pub fn build_frame_display(
         .collect();
     let mut root = active_tree.root().clone();
     if onion_skin {
-        let index = timeline
-            .frames()
-            .iter()
-            .position(|entry| entry.id == frame)
-            .ok_or("없는 프레임입니다.")?;
-        let neighbors = [
-            index.checked_sub(1),
-            (index + 1 < timeline.frames().len()).then_some(index + 1),
-        ];
-        validate_onion_budget(canvas, max_overlay_bytes)?;
-        let mut active_paper = white_paper_layer(&active_tree, tiles, canvas).is_some();
-        let mut onion_nodes = Vec::new();
-        let first_id = crate::layer_edit::next_layer_node_id(tree)?;
-        let active_cel = timeline.frames()[index].cel;
-        for (direction, neighbor) in neighbors.into_iter().enumerate() {
-            let Some(neighbor) = neighbor else {
-                continue;
-            };
-            let neighbor = timeline.frames()[neighbor];
-            if neighbor.cel == active_cel {
-                continue;
-            }
-            let layer = LayerId(
-                first_id
-                    .checked_add(direction as u128)
-                    .ok_or("ID가 소진되었습니다.")?,
-            );
-            let neighbor_tree = timeline
-                .resolve_frame_tree(tree, neighbor.id)
-                .map_err(|error| format!("frame: {error:?}"))?;
-            let shared_backdrop = matching_backdrops(&active_tree, &neighbor_tree, tiles, canvas);
-            active_paper |= shared_backdrop;
-            let omit_backdrop =
-                shared_backdrop || white_paper_layer(&neighbor_tree, tiles, canvas).is_some();
-            let neighbor_tree = if omit_backdrop {
-                without_bottom_layer(&neighbor_tree).unwrap_or(neighbor_tree)
-            } else {
-                neighbor_tree
-            };
-            let surface =
-                nyatidraw_paint_cpu::flatten_layer_tree_rgba8(tiles, &neighbor_tree, canvas)
-                    .map_err(|error| format!("어니언 합성: {error:?}"))?;
-            let tinted = onion_tiles(&surface, layer, direction == 0)?;
-            objects.extend(tinted.iter().map(|(key, tile)| (key, tile.clone())));
-            onion_nodes.push(LayerTreeNode::Raster(onion_layer(layer, direction == 0)));
-        }
-        if active_paper {
-            if let Some(LayerTreeNode::Group(cel)) = root.children.first_mut() {
-                cel.children.splice(1..1, onion_nodes);
-            }
-        } else {
-            root.children.extend(onion_nodes);
-        }
+        add_onions(
+            timeline,
+            frame,
+            tree,
+            tiles,
+            canvas,
+            max_overlay_bytes,
+            &mut root,
+            &mut objects,
+        )?;
     }
+    let masks = active_tree.mask_ids();
     Ok(FrameDisplay {
         tree: LayerTree::new(root).map_err(|error| format!("frame: {error:?}"))?,
         tiles: TileSnapshot::from_planes(
             objects,
             tiles
                 .coverage_iter()
-                .filter(|(key, _)| active_tree.mask_ids().contains(&key.mask))
+                .filter(|(key, _)| masks.contains(&key.mask))
                 .map(|(key, tile)| (key, tile.clone())),
         )
         .map_err(|error| format!("frame tiles: {error:?}"))?,
     })
 }
 
-fn bottom_backdrop_candidate(tree: &LayerTree) -> Option<&LayerNode> {
-    let LayerTreeNode::Group(cel) = tree.root().children.first()? else {
-        return None;
-    };
-    let LayerTreeNode::Raster(layer) = cel.children.first()? else {
-        return None;
-    };
-    if cel.children.len() < 2 {
-        return None;
-    }
-    if !layer.visible
-        || layer.opacity_u16 != u16::MAX
-        || layer.mask.is_some()
-        || layer.blend_mode != LayerBlendMode::Normal
-        || layer.color_effect.is_some()
-        || layer.clip_to_below
-        || cel.children.get(1).is_some_and(|node| match node {
-            LayerTreeNode::Raster(layer) => layer.clip_to_below,
-            LayerTreeNode::Group(group) => group.clip_to_below,
-        })
-    {
-        return None;
-    }
-    Some(layer)
-}
-
-fn white_paper_layer(
-    tree: &LayerTree,
+#[allow(clippy::too_many_arguments)]
+fn add_onions(
+    timeline: &AnimationTimeline,
+    frame: FrameId,
+    source: &LayerTree,
     tiles: &TileSnapshot,
     canvas: CanvasSpec,
-) -> Option<LayerId> {
-    let layer = bottom_backdrop_candidate(tree)?;
-    if layer.name != "White" {
-        return None;
+    budget: u64,
+    root: &mut GroupNode,
+    objects: &mut Vec<(TileKey, TileObject)>,
+) -> Result<(), String> {
+    let frames = timeline.frames();
+    let index = frames
+        .iter()
+        .position(|entry| entry.id == frame)
+        .ok_or("없는 프레임입니다.")?;
+    let current = frames[index].cel;
+    let neighbors = [index.checked_sub(1), index.checked_add(1)].map(|index| {
+        index
+            .and_then(|index| frames.get(index))
+            .filter(|neighbor| neighbor.cel != current)
+            .map(|neighbor| {
+                let cel = timeline
+                    .cel_for_frame(neighbor.id)
+                    .expect("validated neighbor cel");
+                source
+                    .root()
+                    .children
+                    .iter()
+                    .find_map(|node| match node {
+                        LayerTreeNode::Group(group) if group.id == cel.root_group => Some(group),
+                        _ => None,
+                    })
+                    .expect("validated neighbor cel group")
+            })
+    });
+    if neighbors.iter().all(Option::is_none) {
+        return Ok(());
     }
-    for y in 0..canvas.height_px.div_ceil(TILE_EDGE) {
-        for x in 0..canvas.width_px.div_ceil(TILE_EDGE) {
-            let key = TileKey {
-                layer: layer.id,
-                mip: 0,
-                x: i32::try_from(x).ok()?,
-                y: i32::try_from(y).ok()?,
-            };
-            let pixels = tiles.get(key)?.pixels();
-            for row in 0..TILE_EDGE.min(canvas.height_px - y * TILE_EDGE) {
-                let start = (row * TILE_EDGE * 4) as usize;
-                let end = start + (TILE_EDGE.min(canvas.width_px - x * TILE_EDGE) * 4) as usize;
-                if pixels[start..end].iter().any(|value| *value != 255) {
-                    return None;
+    let LayerTreeNode::Group(active) = &root.children[0] else {
+        unreachable!("a resolved frame has one cel group");
+    };
+    let appearance = Appearance::new(
+        tiles,
+        canvas,
+        std::iter::once(active).chain(neighbors.into_iter().flatten()),
+    );
+    let first_id = crate::layer_edit::next_layer_node_id(source)?;
+    let mut insertions = Vec::new();
+    for (direction, neighbor) in neighbors.into_iter().enumerate() {
+        let Some(neighbor) = neighbor else {
+            continue;
+        };
+        let Some(plan) = plan_ghost(active, neighbor, timeline, &appearance) else {
+            continue;
+        };
+        validate_onion_budget(canvas, budget)?;
+        let mut surface = flatten_ghost(tiles, source.root(), plan.changed, canvas)?;
+        if !plan.context.children.is_empty() {
+            let context = flatten_ghost(tiles, source.root(), plan.context, canvas)?;
+            for (pixel, stable) in surface
+                .pixels
+                .chunks_exact_mut(4)
+                .zip(context.pixels.chunks_exact(4))
+            {
+                if pixel == stable {
+                    pixel[3] = 0;
+                }
+            }
+        }
+        let id = LayerId(
+            first_id
+                .checked_add(direction as u128)
+                .ok_or("ID가 소진되었습니다.")?,
+        );
+        let previous = direction == 0;
+        let tinted = onion_tiles(&surface, id, previous)?;
+        if !tinted.is_empty() {
+            objects.extend(tinted);
+            insertions.push((plan.anchor, onion_layer(id, previous, plan.anchor.clip)));
+        }
+    }
+    // Insert topmost first so two placements in the same group keep their original offsets.
+    insertions.sort_by_key(|(anchor, _)| (anchor.group, anchor.slot, !anchor.clip));
+    for (anchor, layer) in insertions.into_iter().rev() {
+        find_group_mut(root, anchor.group)
+            .expect("ghost anchor belongs to the active frame")
+            .children
+            .insert(anchor.slot, LayerTreeNode::Raster(layer));
+    }
+    Ok(())
+}
+
+fn flatten_ghost(
+    tiles: &TileSnapshot,
+    source: &GroupNode,
+    group: GroupNode,
+    canvas: CanvasSpec,
+) -> Result<nyatidraw_tiles::FlattenedRgba8, String> {
+    let tree = LayerTree::new(group_with(source, vec![LayerTreeNode::Group(group)]))
+        .map_err(|error| format!("frame: {error:?}"))?;
+    nyatidraw_paint_cpu::flatten_layer_tree_rgba8(tiles, &tree, canvas)
+        .map_err(|error| format!("어니언 합성: {error:?}"))
+}
+
+fn group_with(group: &GroupNode, children: Vec<LayerTreeNode>) -> GroupNode {
+    GroupNode {
+        id: group.id,
+        name: group.name.clone(),
+        visible: group.visible,
+        opacity_u16: group.opacity_u16,
+        clip_to_below: group.clip_to_below,
+        blend_mode: group.blend_mode,
+        children,
+    }
+}
+
+fn find_group_mut(group: &mut GroupNode, target: GroupId) -> Option<&mut GroupNode> {
+    if group.id == target {
+        return Some(group);
+    }
+    group.children.iter_mut().find_map(|node| match node {
+        LayerTreeNode::Group(child) => find_group_mut(child, target),
+        LayerTreeNode::Raster(_) => None,
+    })
+}
+
+type Plane = Vec<(TileCoordinate, ObjectHash)>;
+
+#[derive(Default)]
+struct Appearance {
+    rasters: BTreeMap<LayerId, Plane>,
+    masks: BTreeMap<MaskId, Plane>,
+}
+
+impl Appearance {
+    fn new<'a>(
+        tiles: &TileSnapshot,
+        canvas: CanvasSpec,
+        groups: impl Iterator<Item = &'a GroupNode>,
+    ) -> Self {
+        let mut index = Self::default();
+        for group in groups {
+            index.include_group(group);
+        }
+        let on_page = |(x, y)| {
+            x >= 0 && y >= 0 && x < i64::from(canvas.width_px) && y < i64::from(canvas.height_px)
+        };
+        for (key, tile) in tiles.iter() {
+            if let Some(plane) = index.rasters.get_mut(&key.layer)
+                && on_page(key.pixel_origin())
+            {
+                plane.push((key.coordinate(), tile.hash()));
+            }
+        }
+        for (key, tile) in tiles.coverage_iter() {
+            if let Some(plane) = index.masks.get_mut(&key.mask)
+                && on_page(key.pixel_origin())
+            {
+                plane.push((key.coordinate(), tile.hash()));
+            }
+        }
+        index
+    }
+
+    fn include_group(&mut self, group: &GroupNode) {
+        for node in &group.children {
+            match node {
+                LayerTreeNode::Group(group) => self.include_group(group),
+                LayerTreeNode::Raster(layer) => {
+                    self.rasters.entry(layer.id).or_default();
+                    if let Some(mask) = layer.mask.filter(|mask| mask.enabled) {
+                        self.masks.entry(mask.id).or_default();
+                    }
                 }
             }
         }
     }
-    Some(layer.id)
-}
 
-fn matching_backdrops(
-    active: &LayerTree,
-    neighbor: &LayerTree,
-    tiles: &TileSnapshot,
-    canvas: CanvasSpec,
-) -> bool {
-    let Some(a) = bottom_backdrop_candidate(active) else {
-        return false;
-    };
-    let Some(b) = bottom_backdrop_candidate(neighbor) else {
-        return false;
-    };
-    if a.name != b.name {
-        return false;
-    }
-    for y in 0..canvas.height_px.div_ceil(TILE_EDGE) {
-        for x in 0..canvas.width_px.div_ceil(TILE_EDGE) {
-            let Ok(x_coord) = i32::try_from(x) else {
-                return false;
-            };
-            let Ok(y_coord) = i32::try_from(y) else {
-                return false;
-            };
-            let key = TileKey {
-                layer: a.id,
-                mip: 0,
-                x: x_coord,
-                y: y_coord,
-            };
-            let Some(first) = tiles.get(key) else {
-                return false;
-            };
-            let Some(second) = tiles.get(TileKey { layer: b.id, ..key }) else {
-                return false;
-            };
-            for row in 0..TILE_EDGE.min(canvas.height_px - y * TILE_EDGE) {
-                let start = (row * TILE_EDGE * 4) as usize;
-                let end = start + (TILE_EDGE.min(canvas.width_px - x * TILE_EDGE) * 4) as usize;
-                let pixels = &first.pixels()[start..end];
-                if pixels != &second.pixels()[start..end]
-                    || pixels.chunks_exact(4).any(|pixel| pixel[3] != 255)
-                {
-                    return false;
-                }
+    fn same_node(&self, active: &LayerTreeNode, neighbor: &LayerTreeNode) -> bool {
+        match (active, neighbor) {
+            (LayerTreeNode::Raster(a), LayerTreeNode::Raster(b)) => {
+                let masks = match (
+                    a.mask.filter(|mask| mask.enabled),
+                    b.mask.filter(|mask| mask.enabled),
+                ) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => {
+                        a.default_coverage == b.default_coverage
+                            && self.masks.get(&a.id) == self.masks.get(&b.id)
+                    }
+                    _ => false,
+                };
+                a.visible == b.visible
+                    && a.opacity_u16 == b.opacity_u16
+                    && a.blend_mode == b.blend_mode
+                    && a.clip_to_below == b.clip_to_below
+                    && a.color_effect == b.color_effect
+                    && masks
+                    && self.rasters.get(&a.id) == self.rasters.get(&b.id)
             }
+            (LayerTreeNode::Group(a), LayerTreeNode::Group(b)) => {
+                same_group_composition(a, b)
+                    && a.children.len() == b.children.len()
+                    && a.children
+                        .iter()
+                        .zip(&b.children)
+                        .all(|(a, b)| self.same_node(a, b))
+            }
+            _ => false,
         }
     }
-    true
+
+    fn same_stack(&self, a: &LayerStack<'_>, b: &LayerStack<'_>) -> bool {
+        self.same_node(a.base, b.base)
+            && a.clips.len() == b.clips.len()
+            && a.clips
+                .iter()
+                .zip(b.clips)
+                .all(|(a, b)| self.same_node(a, b))
+    }
 }
 
-fn without_bottom_layer(tree: &LayerTree) -> Option<LayerTree> {
-    let mut root = tree.root().clone();
-    let LayerTreeNode::Group(cel) = root.children.first_mut()? else {
+fn same_group_composition(a: &GroupNode, b: &GroupNode) -> bool {
+    a.visible == b.visible
+        && a.opacity_u16 == b.opacity_u16
+        && a.clip_to_below == b.clip_to_below
+        && a.blend_mode == b.blend_mode
+}
+
+fn clip(node: &LayerTreeNode) -> bool {
+    match node {
+        LayerTreeNode::Raster(layer) => layer.clip_to_below,
+        LayerTreeNode::Group(group) => group.clip_to_below,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GhostAnchor {
+    group: GroupId,
+    slot: usize,
+    clip: bool,
+}
+
+struct GhostPlan {
+    changed: GroupNode,
+    context: GroupNode,
+    anchor: GhostAnchor,
+}
+
+fn plan_ghost(
+    active: &GroupNode,
+    neighbor: &GroupNode,
+    timeline: &AnimationTimeline,
+    appearance: &Appearance,
+) -> Option<GhostPlan> {
+    let current: Vec<_> = layer_stacks(active).collect();
+    let mut slot = active.children.iter().take_while(|node| clip(node)).count();
+    let mut anchor = None;
+    let mut changed = Vec::new();
+    let mut context = Vec::new();
+    let mut local_anchor = None;
+    let mut changed_stacks = 0;
+    for (index, stack) in layer_stacks(neighbor).enumerate() {
+        let matched = current.get(index);
+        let same = matched.is_some_and(|candidate| appearance.same_stack(candidate, &stack));
+        let start = slot;
+        if !same {
+            anchor.get_or_insert(start);
+        }
+        slot += matched.map_or(0, |stack| 1 + stack.clips.len());
+        if same {
+            continue;
+        }
+        if stack.clips.is_empty() {
+            if let LayerTreeNode::Raster(layer) = stack.base
+                && let Some(track) = timeline.track_of_layer(layer.id)
+                && current.iter().any(|candidate| {
+                    candidate.clips.is_empty()
+                        && matches!(candidate.base, LayerTreeNode::Raster(layer)
+                            if timeline.track_of_layer(layer.id) == Some(track))
+                        && appearance.same_node(candidate.base, stack.base)
+                })
+            {
+                continue;
+            }
+            if let Some(matched) = matched
+                && matched.clips.is_empty()
+                && let (LayerTreeNode::Group(a), LayerTreeNode::Group(b)) =
+                    (matched.base, stack.base)
+                && a.visible
+                && a.opacity_u16 == u16::MAX
+                && a.blend_mode == LayerBlendMode::Normal
+                && same_group_composition(a, b)
+            {
+                if let Some(plan) = plan_ghost(a, b, timeline, appearance) {
+                    changed_stacks += 1;
+                    local_anchor = Some(plan.anchor);
+                    changed.push(LayerTreeNode::Group(plan.changed));
+                    if !plan.context.children.is_empty() {
+                        context.push(LayerTreeNode::Group(plan.context));
+                    }
+                }
+                continue;
+            }
+        }
+        // The original base must remain for any changed clip; use its stable
+        // contribution to suppress tint where no clipped mark actually changed.
+        if let Some(matched) = matched
+            && !stack.clips.is_empty()
+            && appearance.same_node(matched.base, stack.base)
+        {
+            context.push(stack.base.clone());
+            context.extend(
+                stack
+                    .clips
+                    .iter()
+                    .filter(|clip| matched.clips.iter().any(|a| appearance.same_node(a, clip)))
+                    .cloned(),
+            );
+            local_anchor = Some(GhostAnchor {
+                group: active.id,
+                slot: start + 1,
+                clip: true,
+            });
+        }
+        changed_stacks += 1;
+        changed.push(stack.base.clone());
+        changed.extend_from_slice(stack.clips);
+    }
+    if changed.is_empty() {
         return None;
-    };
-    cel.children.remove(0);
-    LayerTree::new(root).ok()
+    }
+    // In a single changing subgroup/clip stack, keep the ghost over its paper
+    // without moving it over the active ink or rebinding the original clips.
+    let anchor = local_anchor
+        .filter(|_| changed_stacks == 1)
+        .unwrap_or(GhostAnchor {
+            group: active.id,
+            slot: anchor.unwrap_or(slot),
+            clip: false,
+        });
+    Some(GhostPlan {
+        changed: group_with(neighbor, changed),
+        context: group_with(neighbor, context),
+        anchor,
+    })
 }
 
 fn validate_onion_budget(canvas: CanvasSpec, limit: u64) -> Result<(), String> {
@@ -236,7 +434,7 @@ fn validate_onion_budget(canvas: CanvasSpec, limit: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn onion_layer(id: LayerId, previous: bool) -> LayerNode {
+fn onion_layer(id: LayerId, previous: bool, clip_to_below: bool) -> LayerNode {
     LayerNode {
         mask: None,
         id,
@@ -249,7 +447,7 @@ fn onion_layer(id: LayerId, previous: bool) -> LayerNode {
         visible: true,
         locked: true,
         alpha_locked: true,
-        clip_to_below: false,
+        clip_to_below,
         blend_mode: LayerBlendMode::Normal,
         opacity_u16: u16::MAX,
         reference: false,
@@ -262,12 +460,11 @@ fn onion_tiles(
     surface: &nyatidraw_tiles::FlattenedRgba8,
     layer: LayerId,
     previous: bool,
-) -> Result<TileSnapshot, String> {
+) -> Result<Vec<(TileKey, TileObject)>, String> {
     let mut tiles = Vec::new();
     for y in 0..surface.height.div_ceil(TILE_EDGE) {
         for x in 0..surface.width.div_ceil(TILE_EDGE) {
-            let mut pixels = vec![0; TILE_BYTE_LEN];
-            let mut occupied = false;
+            let mut pixels = None;
             for row in 0..TILE_EDGE.min(surface.height - y * TILE_EDGE) {
                 for col in 0..TILE_EDGE.min(surface.width - x * TILE_EDGE) {
                     let source = (((y * TILE_EDGE + row) as usize * surface.width as usize
@@ -276,17 +473,20 @@ fn onion_tiles(
                         + 3;
                     let alpha = (u16::from(surface.pixels[source]) + 2) / 4;
                     let alpha = u8::try_from(alpha).expect("quarter alpha fits byte");
-                    occupied |= alpha != 0;
+                    if alpha == 0 {
+                        continue;
+                    }
                     let destination = ((row * TILE_EDGE + col) * 4) as usize;
                     let color = if previous {
                         [alpha, alpha / 4, alpha / 4, alpha]
                     } else {
                         [alpha / 4, alpha / 2, alpha, alpha]
                     };
+                    let pixels = pixels.get_or_insert_with(|| vec![0; TILE_BYTE_LEN]);
                     pixels[destination..destination + 4].copy_from_slice(&color);
                 }
             }
-            if occupied {
+            if let Some(pixels) = pixels {
                 tiles.push((
                     TileKey {
                         layer,
@@ -294,24 +494,21 @@ fn onion_tiles(
                         x: i32::try_from(x).map_err(|_| "어니언 너비 초과")?,
                         y: i32::try_from(y).map_err(|_| "어니언 높이 초과")?,
                     },
-                    pixels,
+                    TileObject::new(pixels).map_err(|error| format!("onion tile: {error:?}"))?,
                 ));
             }
         }
     }
-    TileSnapshot::from_tiles(tiles).map_err(|error| format!("onion tiles: {error:?}"))
+    Ok(tiles)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nyatidraw_api::{AnimationCommand, GroupId};
-    use nyatidraw_document::GroupNode;
+    use nyatidraw_api::{AnimationCommand, CelId, TrackId};
+    use nyatidraw_document::{AnimationCel, AnimationExposure, AnimationFrame};
 
     fn three_ink_cels_on_paper() -> (LayerTree, AnimationTimeline, TileSnapshot) {
-        use nyatidraw_api::CelId;
-        use nyatidraw_document::{AnimationCel, AnimationFrame};
-
         let mut root = GroupNode {
             id: GroupId(0),
             name: "Root".into(),
@@ -350,6 +547,7 @@ mod tests {
             let mut pixels = vec![0; TILE_BYTE_LEN];
             let offset = (usize::from(frame_index) + 1) * 4;
             pixels[offset..offset + 4].copy_from_slice(&[0, 0, 0, 255]);
+            pixels[8..12].copy_from_slice(&[0, 0, 0, 255]);
             objects.push((key(ink), pixels));
             frames.push(AnimationFrame {
                 id: FrameId(20 + u128::from(frame_index)),
@@ -442,6 +640,126 @@ mod tests {
     }
 
     #[test]
+    fn onion_keeps_reordered_held_track_pixels_out_of_transparent_ghosts() {
+        let (tree, legacy, tiles) = three_ink_cels_on_paper();
+        let mut root = tree.root().clone();
+        let LayerTreeNode::Group(previous) = &mut root.children[0] else {
+            unreachable!();
+        };
+        previous.children.swap(0, 1);
+        let tree = LayerTree::new(root).unwrap();
+        let exposures = legacy
+            .cels()
+            .iter()
+            .enumerate()
+            .flat_map(|(index, cel)| {
+                [TrackId(1), TrackId(2)].map(|track| AnimationExposure {
+                    cel: cel.id,
+                    layer: LayerId(index as u128 * 2 + track.0),
+                    track,
+                })
+            })
+            .collect();
+        let timeline = AnimationTimeline::with_exposures(
+            legacy.frames().to_vec(),
+            legacy.cels().to_vec(),
+            exposures,
+            &tree,
+        )
+        .unwrap();
+        let held = [12, 24, 32, 64];
+        let tiles = tiles
+            .with_replacements((0..3_u128).map(|index| {
+                let mut pixels = vec![0; TILE_BYTE_LEN];
+                pixels[..4].copy_from_slice(&held);
+                (
+                    TileKey {
+                        layer: LayerId(1 + index * 2),
+                        mip: 0,
+                        x: 0,
+                        y: 0,
+                    },
+                    pixels,
+                )
+            }))
+            .unwrap();
+        let canvas = CanvasSpec {
+            width_px: 5,
+            height_px: 1,
+            pixels_per_inch: 96,
+        };
+        let display = build_frame_display(
+            &tree,
+            &tiles,
+            Some(&timeline),
+            Some(FrameId(21)),
+            canvas,
+            true,
+            1_048_576,
+        )
+        .unwrap();
+        let image =
+            nyatidraw_paint_cpu::flatten_layer_tree_rgba8(&display.tiles, &display.tree, canvas)
+                .unwrap();
+        assert_eq!(
+            image.pixels,
+            [
+                held,
+                [64, 16, 16, 64],
+                [0, 0, 0, 255],
+                [16, 32, 64, 64],
+                [0; 4],
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn onion_preserves_opaque_clipping_bases_without_tinting_the_entire_paper() {
+        let (tree, timeline, tiles) = three_ink_cels_on_paper();
+        let mut root = tree.root().clone();
+        for node in &mut root.children {
+            let LayerTreeNode::Group(cel) = node else {
+                unreachable!();
+            };
+            let LayerTreeNode::Raster(ink) = &mut cel.children[1] else {
+                unreachable!();
+            };
+            ink.clip_to_below = true;
+        }
+        let tree = LayerTree::new(root).unwrap();
+        let canvas = CanvasSpec {
+            width_px: 5,
+            height_px: 1,
+            pixels_per_inch: 96,
+        };
+        let display = build_frame_display(
+            &tree,
+            &tiles,
+            Some(&timeline),
+            Some(FrameId(21)),
+            canvas,
+            true,
+            1_048_576,
+        )
+        .unwrap();
+        let image =
+            nyatidraw_paint_cpu::flatten_layer_tree_rgba8(&display.tiles, &display.tree, canvas)
+                .unwrap();
+        assert_eq!(
+            image.pixels,
+            [
+                [255; 4],
+                [255, 207, 207, 255],
+                [0, 0, 0, 255],
+                [207, 223, 255, 255],
+                [255; 4],
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
     fn onion_display_never_changes_stored_pixels_or_allocates_inactive_layer_scenes() {
         let canvas = CanvasSpec {
             width_px: 16,
@@ -505,7 +823,6 @@ mod tests {
         .unwrap();
         assert_eq!(second.tiles, original);
         assert!(display.tree.raster(key.layer).is_none());
-        assert_eq!(display.tree.root().children.len(), 2);
         assert_eq!(display.tiles.len(), 1);
         assert!(display.tiles.iter().all(|(key, _)| key.layer != LayerId(1)));
         let pixel = display.tiles.iter().next().unwrap().1.pixels();

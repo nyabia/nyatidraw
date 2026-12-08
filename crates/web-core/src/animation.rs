@@ -19,6 +19,25 @@ impl WebDocument {
         self.render_tree.as_ref().unwrap_or(self.layers())
     }
 
+    pub(super) fn restore_history_frame(&mut self) {
+        if let Some(timeline) = self.animation_timeline() {
+            let layer = self.active_layer();
+            let same_cel = self
+                .active_frame
+                .and_then(|frame| timeline.cel_for_frame(frame))
+                .is_some_and(|cel| {
+                    timeline
+                        .track_of_layer(layer)
+                        .and_then(|track| timeline.layer_for_track(cel.id, track))
+                        == Some(layer)
+                });
+            if !same_cel {
+                self.active_frame = None;
+            }
+        }
+        self.refresh_frame_projection();
+    }
+
     pub(super) fn refresh_frame_projection(&mut self) {
         self.render_preview_tree = None;
         self.playback_frame = None;
@@ -39,8 +58,11 @@ impl WebDocument {
         let tree = timeline
             .resolve_frame_tree(self.layers(), frame)
             .expect("validated animation owns every frame cel");
-        self.artwork.active =
-            nyatidraw_editor::layer_edit::valid_active_layer(&tree, self.active_layer());
+        let preferred = timeline
+            .track_of_layer(self.active_layer())
+            .and_then(|track| timeline.layer_for_track(timeline.cel_for_frame(frame)?.id, track))
+            .unwrap_or(self.active_layer());
+        self.artwork.active = nyatidraw_editor::layer_edit::valid_active_layer(&tree, preferred);
         self.active_frame = Some(frame);
         self.render_tree = Some(tree);
         self.raster_target = Some(self.raster_target());
@@ -80,6 +102,20 @@ impl WebDocument {
         .map_err(WebError::EditRejected)
     }
 
+    pub(super) fn apply_edit_tree(
+        &self,
+        next: &mut crate::Artwork,
+        edited: &LayerTree,
+    ) -> Result<(), WebError> {
+        next.layers = self.merge_edit_tree(edited)?;
+        if let Some(timeline) = &mut next.timeline {
+            timeline
+                .reconcile_layers(&next.layers)
+                .map_err(|error| WebError::EditRejected(format!("Animation: {error}")))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn refresh_preview_projection(&mut self) -> Result<(), WebError> {
         self.render_preview_tree = match (
             &self.transform_preview,
@@ -115,6 +151,16 @@ impl WebDocument {
         preflight: impl FnOnce(nyatidraw_api::CanvasSpec, &LayerTree) -> Result<(), String>,
     ) -> Result<CanvasUpdate, WebError> {
         self.require_idle()?;
+        if self.playback_frame.is_none()
+            && let Some(layer) = nyatidraw_editor::animation::existing_selected_exposure(
+                command,
+                self.animation_timeline(),
+                self.active_frame,
+            )
+        {
+            self.set_active_layer(layer)?;
+            return Ok(CanvasUpdate::default());
+        }
         let prepared = nyatidraw_editor::animation::prepare_animation_edit(
             command,
             self.layers(),

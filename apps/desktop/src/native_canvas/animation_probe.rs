@@ -150,6 +150,9 @@ impl Probe {
             15 => EditorCommand::Animation(Animation::Stop),
             16 => EditorCommand::Animation(Animation::SetOnionSkin(true)),
             17 => {
+                if canvas.animation.onion_refresh_pending() {
+                    return Ok(false);
+                }
                 let editable = canvas.animation.state.edit_tree(&canvas.authoritative_tree);
                 if super::raster_layer_ids(canvas.scene.tree()).len()
                     <= super::raster_layer_ids(&editable).len()

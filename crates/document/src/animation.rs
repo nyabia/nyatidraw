@@ -1,12 +1,13 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub use nyatidraw_api::{CelId, FrameId};
-use nyatidraw_api::{GroupId, LayerBlendMode};
+pub use nyatidraw_api::{CelId, FrameId, TrackId};
+use nyatidraw_api::{GroupId, LayerBlendMode, LayerId};
 
 use crate::{GroupNode, LayerTree, LayerTreeNode};
 
 pub const MAX_ANIMATION_FRAMES: usize = 256;
 pub const MAX_FRAME_DURATION_MS: u32 = 60_000;
+pub const MAX_ANIMATION_LAYER_NODES: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AnimationFrame {
@@ -21,10 +22,18 @@ pub struct AnimationCel {
     pub root_group: GroupId,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AnimationExposure {
+    pub cel: CelId,
+    pub track: TrackId,
+    pub layer: LayerId,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AnimationTimeline {
     frames: Vec<AnimationFrame>,
     cels: Vec<AnimationCel>,
+    exposures: Vec<AnimationExposure>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +46,8 @@ pub enum AnimationError {
     MissingCel,
     UnusedCel,
     InvalidCelGroup,
+    InvalidExposure,
+    LayerLimit,
     UnknownFrame,
 }
 
@@ -56,9 +67,128 @@ impl AnimationTimeline {
         cels: Vec<AnimationCel>,
         tree: &LayerTree,
     ) -> Result<Self, AnimationError> {
-        let timeline = Self { frames, cels };
+        let mut timeline = Self {
+            frames,
+            cels,
+            exposures: Vec::new(),
+        };
+        timeline.reconcile_layers(tree)?;
+        Ok(timeline)
+    }
+
+    /// # Errors
+    /// Rejects incomplete or ambiguous bindings rather than guessing a track by name or order.
+    pub fn with_exposures(
+        frames: Vec<AnimationFrame>,
+        cels: Vec<AnimationCel>,
+        mut exposures: Vec<AnimationExposure>,
+        tree: &LayerTree,
+    ) -> Result<Self, AnimationError> {
+        if exposures.len() > MAX_ANIMATION_LAYER_NODES {
+            return Err(AnimationError::LayerLimit);
+        }
+        exposures.sort_unstable_by_key(|entry| entry.layer);
+        let timeline = Self {
+            frames,
+            cels,
+            exposures,
+        };
         timeline.validate_against(tree)?;
         Ok(timeline)
+    }
+
+    #[must_use]
+    pub fn exposures(&self) -> &[AnimationExposure] {
+        &self.exposures
+    }
+
+    fn exposure(&self, layer: LayerId) -> Option<&AnimationExposure> {
+        let index = self
+            .exposures
+            .binary_search_by_key(&layer, |entry| entry.layer)
+            .ok()?;
+        Some(&self.exposures[index])
+    }
+
+    #[must_use]
+    pub fn track_of_layer(&self, layer: LayerId) -> Option<TrackId> {
+        self.exposure(layer).map(|entry| entry.track)
+    }
+
+    #[must_use]
+    pub fn layer_for_track(&self, cel: CelId, track: TrackId) -> Option<LayerId> {
+        self.exposures
+            .iter()
+            .find(|entry| entry.cel == cel && entry.track == track)
+            .map(|entry| entry.layer)
+    }
+
+    /// Retains existing bindings through ordinary layer edits; a newly inserted or
+    /// duplicated layer is a new track, not another exposure of its source.
+    /// # Errors
+    /// Rejects changed cel ownership, exhausted identities, or broken frame structure.
+    pub fn reconcile_layers(&mut self, tree: &LayerTree) -> Result<(), AnimationError> {
+        self.validate_structure(tree)?;
+        let mut reserved: BTreeSet<_> = self.exposures.iter().map(|entry| entry.track).collect();
+        let mut next_free = 0;
+        let mut exposures = Vec::with_capacity(self.exposures.len());
+        self.visit_layers(tree, |cel, layer| {
+            let track = if let Some(entry) = self.exposure(layer) {
+                if entry.cel != cel {
+                    return Err(AnimationError::InvalidExposure);
+                }
+                entry.track
+            } else if reserved.insert(TrackId(layer.0)) {
+                TrackId(layer.0)
+            } else {
+                while !reserved.insert(TrackId(next_free)) {
+                    next_free = next_free
+                        .checked_add(1)
+                        .ok_or(AnimationError::InvalidIdentifier)?;
+                }
+                TrackId(next_free)
+            };
+            exposures.push(AnimationExposure { cel, track, layer });
+            Ok(())
+        })?;
+        exposures.sort_unstable_by_key(|entry| entry.layer);
+        self.exposures = exposures;
+        Ok(())
+    }
+
+    fn visit_layers(
+        &self,
+        tree: &LayerTree,
+        mut visit: impl FnMut(CelId, LayerId) -> Result<(), AnimationError>,
+    ) -> Result<(), AnimationError> {
+        fn walk(
+            group: &GroupNode,
+            cel: CelId,
+            visit: &mut impl FnMut(CelId, LayerId) -> Result<(), AnimationError>,
+        ) -> Result<(), AnimationError> {
+            for node in &group.children {
+                match node {
+                    LayerTreeNode::Group(group) => walk(group, cel, visit)?,
+                    LayerTreeNode::Raster(layer) => visit(cel, layer.id)?,
+                }
+            }
+            Ok(())
+        }
+        let owners: BTreeMap<_, _> = self
+            .cels
+            .iter()
+            .map(|cel| (cel.root_group, cel.id))
+            .collect();
+        for node in &tree.root().children {
+            let LayerTreeNode::Group(group) = node else {
+                return Err(AnimationError::InvalidCelGroup);
+            };
+            let cel = owners
+                .get(&group.id)
+                .ok_or(AnimationError::InvalidCelGroup)?;
+            walk(group, *cel, &mut visit)?;
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -85,7 +215,7 @@ impl AnimationTimeline {
         tree: &LayerTree,
         frame: FrameId,
     ) -> Result<LayerTree, AnimationError> {
-        self.validate_against(tree)?;
+        self.validate_structure(tree)?;
         let cel = self
             .cel_for_frame(frame)
             .ok_or(AnimationError::UnknownFrame)?;
@@ -111,6 +241,31 @@ impl AnimationTimeline {
     /// # Errors
     /// Rejects a changed tree that would orphan, overlap, or remove cel artwork.
     pub fn validate_against(&self, tree: &LayerTree) -> Result<(), AnimationError> {
+        self.validate_structure(tree)?;
+        let mut cells = BTreeSet::new();
+        self.visit_layers(tree, |cel, layer| {
+            let entry = self
+                .exposure(layer)
+                .ok_or(AnimationError::InvalidExposure)?;
+            if cel != entry.cel || !cells.insert((cel, entry.track)) {
+                return Err(AnimationError::InvalidExposure);
+            }
+            Ok(())
+        })?;
+        if cells.len() != self.exposures.len() {
+            return Err(AnimationError::InvalidExposure);
+        }
+        Ok(())
+    }
+
+    /// Validates frame/cel ownership without requiring an authoritative raster binding for
+    /// provisional layers in a transform preview.
+    /// # Errors
+    /// Rejects invalid timing, identities and cel roots.
+    pub fn validate_structure(&self, tree: &LayerTree) -> Result<(), AnimationError> {
+        if tree.root().node_count() > MAX_ANIMATION_LAYER_NODES {
+            return Err(AnimationError::LayerLimit);
+        }
         if self.frames.is_empty()
             || self.frames.len() > MAX_ANIMATION_FRAMES
             || self.cels.is_empty()

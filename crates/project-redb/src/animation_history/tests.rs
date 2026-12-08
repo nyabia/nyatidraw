@@ -1,7 +1,8 @@
 use super::*;
 use nyatidraw_api::{ContentRootId, GroupId, HistoryNodeId, LayerBlendMode, LayerId};
 use nyatidraw_document::{
-    AnimationCel, AnimationFrame, CelId, FrameId, GroupNode, LayerNode, LayerTreeNode,
+    AnimationCel, AnimationExposure, AnimationFrame, CelId, FrameId, GroupNode, LayerNode,
+    LayerTreeNode, TrackId,
 };
 use nyatidraw_editor::HeadlessStrokeSession;
 use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey, TileSnapshot};
@@ -46,7 +47,7 @@ fn tree() -> LayerTree {
 }
 
 fn timeline(duration_ms: u32) -> AnimationTimeline {
-    AnimationTimeline::new(
+    AnimationTimeline::with_exposures(
         vec![
             AnimationFrame {
                 id: FrameId(1),
@@ -69,9 +70,87 @@ fn timeline(duration_ms: u32) -> AnimationTimeline {
                 root_group: GroupId(3),
             },
         ],
+        vec![
+            AnimationExposure {
+                cel: CelId(1),
+                track: TrackId(42),
+                layer: LayerId(4),
+            },
+            AnimationExposure {
+                cel: CelId(2),
+                track: TrackId(42),
+                layer: LayerId(5),
+            },
+        ],
         &tree(),
     )
     .unwrap()
+}
+
+#[test]
+fn legacy_animation_bytes_do_not_merge_same_named_layers_and_invalid_exposures_fail_closed() {
+    let modern = encode_animation_timeline(Some(&timeline(100))).unwrap();
+    let mut legacy = vec![1, 0, 1];
+    legacy.extend_from_slice(&2_u32.to_le_bytes());
+    for id in [1_u128, 2] {
+        legacy.extend_from_slice(&id.to_le_bytes());
+        legacy.extend_from_slice(&id.to_le_bytes());
+        legacy.extend_from_slice(&100_u32.to_le_bytes());
+    }
+    legacy.extend_from_slice(&2_u32.to_le_bytes());
+    for (id, group) in [(1_u128, 2_u128), (2, 3)] {
+        legacy.extend_from_slice(&id.to_le_bytes());
+        legacy.extend_from_slice(&group.to_le_bytes());
+    }
+    let decoded = decode_animation_timeline(&legacy, &tree())
+        .unwrap()
+        .unwrap();
+    assert_ne!(decoded.exposures()[0].track, decoded.exposures()[1].track);
+    assert_eq!(
+        decode_animation_timeline(&modern, &tree()).unwrap(),
+        Some(timeline(100))
+    );
+    for (offset, value) in [(183, 999_u128), (231, 4_u128), (199, 1_u128)] {
+        let mut corrupt = modern.clone();
+        corrupt[offset..offset + 16].copy_from_slice(&value.to_le_bytes());
+        assert!(decode_animation_timeline(&corrupt, &tree()).is_err());
+    }
+}
+
+#[test]
+fn inherited_timeline_tracks_layer_edits_without_changing_prior_history() {
+    let memory = super::super::MemoryProjectDb::open(&[], 16 * 1024 * 1024).unwrap();
+    let db = memory.db();
+    db.persist_layer_tree(&tree()).unwrap();
+    let mut session = HeadlessStrokeSession::new(SnapshotId(0), TileSnapshot::empty());
+    commit(db, &mut session, 1, 100);
+    let mut root = tree().root().clone();
+    let LayerTreeNode::Group(cel) = &mut root.children[0] else {
+        panic!("expected cel")
+    };
+    let LayerTreeNode::Raster(mut layer) = cel.children[0].clone() else {
+        panic!("expected layer")
+    };
+    layer.id = LayerId(6);
+    cel.children.push(LayerTreeNode::Raster(layer));
+    let changed = LayerTree::new(root).unwrap();
+    let batch = session
+        .prepare_structural_change(SnapshotId(2), HistoryNodeId(2), 0, tiles())
+        .unwrap();
+    db.commit_structural_with_layer_tree(&batch, &changed)
+        .unwrap();
+    session.accept_structural_change(&batch).unwrap();
+    let saved = db.load_animation_timeline().unwrap().unwrap();
+    assert_eq!(saved.exposures().len(), 3);
+    assert!(
+        saved
+            .exposures()
+            .iter()
+            .any(|exposure| exposure.layer == LayerId(6))
+    );
+    let undo = session.prepare_undo_cursor().unwrap();
+    db.persist_history_cursor(undo.target()).unwrap();
+    assert_eq!(db.load_animation_timeline().unwrap(), Some(timeline(100)));
 }
 
 fn tiles() -> TileSnapshot {
@@ -248,7 +327,7 @@ fn animation_metadata_undo_retention_and_fresh_process_reopen_preserve_all_cels(
 
 #[test]
 fn animation_schema_and_invalid_metadata_fail_closed_without_rewriting_artwork() {
-    for corruption in 0..4 {
+    for corruption in 0..5 {
         let memory = super::super::MemoryProjectDb::open(&[], 16 * 1024 * 1024).unwrap();
         let db = memory.db();
         db.persist_layer_tree(&tree()).unwrap();
@@ -278,6 +357,9 @@ fn animation_schema_and_invalid_metadata_fail_closed_without_rewriting_artwork()
         };
         let previous_reader_flags = super::super::SCHEMA_CAPABILITY_FLAGS & !ANIMATION_SCHEMA_FLAG;
         assert!(!(1..=4).contains(&(marker & !previous_reader_flags)));
+        let old_track_reader_flags =
+            super::super::SCHEMA_CAPABILITY_FLAGS & !ANIMATION_TRACKS_SCHEMA_FLAG;
+        assert!(!(1..=4).contains(&(marker & !old_track_reader_flags)));
         let before = db.load_reopened().unwrap().unwrap().current_tiles().root();
         let mut wrong_tree = tree().root().clone();
         wrong_tree.children.remove(1);
@@ -318,7 +400,7 @@ fn animation_schema_and_invalid_metadata_fail_closed_without_rewriting_artwork()
                     .insert("schema_version", marker & !ANIMATION_SCHEMA_FLAG)
                     .unwrap();
             }
-            _ => {
+            3 => {
                 let mut payload = encode_animation_timeline(Some(&timeline(100))).unwrap();
                 payload[39..43].copy_from_slice(&0_u32.to_le_bytes());
                 let bytes = Envelope::new(RecordKind::AnimationTimeline, payload).encode();
@@ -329,6 +411,13 @@ fn animation_schema_and_invalid_metadata_fail_closed_without_rewriting_artwork()
                         first.snapshot_id.0.to_le_bytes().as_slice(),
                         bytes.as_slice(),
                     )
+                    .unwrap();
+            }
+            _ => {
+                transaction
+                    .open_table(META)
+                    .unwrap()
+                    .insert("schema_version", marker & !ANIMATION_TRACKS_SCHEMA_FLAG)
                     .unwrap();
             }
         }

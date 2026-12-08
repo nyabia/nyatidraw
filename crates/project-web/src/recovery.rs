@@ -16,10 +16,14 @@ const LEGACY_MAGIC: &[u8; 8] = b"NYWORK03";
 const FILL_MAGIC: &[u8; 8] = b"NYWORK04";
 const GRADIENT_MAGIC: &[u8; 8] = b"NYWORK05";
 const ANIMATION_MAGIC: &[u8; 8] = b"NYWORK06";
-const MAGIC: &[u8; 8] = b"NYWORK07";
+const COVERAGE_MAGIC: &[u8; 8] = b"NYWORK07";
+const MAGIC: &[u8; 8] = b"NYWORK08";
 const MAX_METADATA_BYTES: usize = 128 * 1024;
-const MAX_REQUEST_BYTES: usize =
-    MAX_NTDR_BYTES + MAX_RESIDENT_TILE_KEYS * (TILE_BYTE_LEN + 25) + 2 * MAX_METADATA_BYTES + 512;
+const MAX_REQUEST_BYTES: usize = MAX_NTDR_BYTES
+    + MAX_RESIDENT_TILE_KEYS * (TILE_BYTE_LEN + 25)
+    + 2 * MAX_METADATA_BYTES
+    + nyatidraw_project::MAX_ANIMATION_RECORD_BYTES
+    + 512;
 const TOOLS: [DrawingTool; 13] = [
     DrawingTool::Move,
     DrawingTool::MoveSelection,
@@ -85,7 +89,7 @@ impl WebProject {
         put_blob(
             &mut bytes,
             &encode_animation_timeline(self.animation_timeline()).map_err(message)?,
-            MAX_METADATA_BYTES,
+            nyatidraw_project::MAX_ANIMATION_RECORD_BYTES,
         )?;
         bytes.push(u8::from(self.active_frame().is_some()));
         if let Some(frame) = self.active_frame() {
@@ -217,7 +221,8 @@ fn read_request(
         bytes if bytes == FILL_MAGIC => 4,
         bytes if bytes == GRADIENT_MAGIC => 5,
         bytes if bytes == ANIMATION_MAGIC => 6,
-        bytes if bytes == MAGIC => 7,
+        bytes if bytes == COVERAGE_MAGIC => 7,
+        bytes if bytes == MAGIC => 8,
         _ => return Err("Unknown recovery protocol".into()),
     };
     let epoch = u64::from_le_bytes(reader.array()?);
@@ -368,12 +373,15 @@ fn read_animation_state(
     ),
     String,
 > {
-    if version < 6 && previous.is_some_and(|old| old.animation_timeline().is_some()) {
+    if version < 8 && previous.is_some_and(|old| old.animation_timeline().is_some()) {
         return Err("Animation recovery cannot use an older protocol".into());
     }
     if version >= 6 {
-        let timeline =
-            decode_animation_timeline(reader.blob(MAX_METADATA_BYTES)?, layers).map_err(message)?;
+        let bytes = reader.blob(nyatidraw_project::MAX_ANIMATION_RECORD_BYTES)?;
+        if version < 8 && bytes.starts_with(&[2, 0]) {
+            return Err("Animation tracks require a newer recovery protocol".into());
+        }
+        let timeline = decode_animation_timeline(bytes, layers).map_err(message)?;
         let active_frame = if reader.boolean()? {
             Some(nyatidraw_api::FrameId(u128::from_le_bytes(reader.array()?)))
         } else {
