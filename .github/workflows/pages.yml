@@ -84,6 +84,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check apps/gpui-web/src/platform.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Browser pen input tests
+        run: node --test apps/web/tests/pen-stroke.test.mjs
       - name: Browser artwork and recovery core tests
         run: cargo test -p nyatidraw-brush -p nyatidraw-paint-cpu -p nyatidraw-project -p nyatidraw-web-core -p nyatidraw-project-web --locked
       - name: WebAssembly Clippy

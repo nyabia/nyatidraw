@@ -641,6 +641,64 @@ const touchTwistGate = Math.PI / 15;
 const touchTwistTravel = 8;
 const fullTurn = 2 * Math.PI;
 
+function samePenSample(a, b) {
+  return a.timeStamp === b.timeStamp && a.clientX === b.clientX && a.clientY === b.clientY &&
+    a.pressure === b.pressure && a.buttons === b.buttons;
+}
+
+export class PenStroke {
+  #last;
+  #batch = null;
+  #pressure = 0;
+
+  constructor(down) {
+    this.#last = down;
+  }
+
+  acceptMove(event) {
+    if (event.timeStamp < this.#last.timeStamp || samePenSample(event, this.#last)) return false;
+    this.#last = event;
+    this.#batch = null;
+    return true;
+  }
+
+  // Rounded timestamps can hide real motion. Trim only an exact suffix/prefix match.
+  #overlap(samples, start) {
+    const previous = this.#batch;
+    if (!previous) return samePenSample(samples[start], this.#last) ? 1 : 0;
+
+    const limit = Math.min(previous.length, samples.length - start);
+    for (let count = limit; count > 0; count--) {
+      if (!samePenSample(samples[start + count - 1], this.#last)) continue;
+      let i = 0;
+      while (i < count && samePenSample(previous[previous.length - count + i], samples[start + i])) i++;
+      if (i === count) return count;
+    }
+    return 0;
+  }
+
+  // Coalesced lists are chronological, but consecutive lists can overlap.
+  firstNewMove(samples) {
+    const time = this.#last.timeStamp;
+    let start = 0;
+    while (start < samples.length && samples[start].timeStamp < time) start++;
+    if (samples[start]?.timeStamp === time) start += this.#overlap(samples, start);
+    if (start < samples.length) {
+      this.#last = samples.at(-1);
+      this.#batch = samples;
+    }
+    return start;
+  }
+
+  pressure(phase, event) {
+    if (event.pressure > 0) this.#pressure = event.pressure;
+    if (event.pressure === 0 && (phase === "end" || (phase === "move" && (event.buttons & 1)))) {
+      return this.#pressure;
+    }
+    return event.pressure;
+  }
+}
+
 export function bindCanvas(canvas, callback) {
   const controller = new AbortController();
   const listen = (target, type, handler, options) => target.addEventListener(type, handler, {
@@ -667,7 +725,7 @@ export function bindCanvas(canvas, callback) {
   const penTouchGuardMs = 700;
   let mode = null;
   let strokeMoveSource = null;
-  let lastPenPressure = 0;
+  let penStroke = null;
   let mouseGridOrigin = null;
   const canvasTouches = new Map();
   let pendingTouch = null;
@@ -739,16 +797,7 @@ export function bindCanvas(canvas, callback) {
     const mouseGrid = mouseGridOrigin !== null && mouseGridOrigin.left === rect.left &&
       mouseGridOrigin.top === rect.top;
     if (!mouseGrid || phase === "end") mouseGridOrigin = null;
-    let pressure = pen ? event.pressure : 1;
-    if (pen && mode === "stroke" && canvasTool === "stroke") {
-      // A release reports no force. Bridge a missing force during contact and
-      // carry contact pressure to the release coordinate, not across strokes.
-      if (pressure > 0) {
-        lastPenPressure = pressure;
-      } else if (pressure === 0 && (phase === "end" || (phase === "move" && (event.buttons & 1)))) {
-        pressure = lastPenPressure;
-      }
-    }
+    const pressure = pen ? (penStroke?.pressure(phase, event) ?? event.pressure) : 1;
     callback(
       phase,
       x,
@@ -770,7 +819,7 @@ export function bindCanvas(canvas, callback) {
     activePointerType = null;
     mode = null;
     strokeMoveSource = null;
-    lastPenPressure = 0;
+    penStroke = null;
     try {
       callback(phase, 0, 0, 0, timeStamp, false);
     } finally {
@@ -849,14 +898,13 @@ export function bindCanvas(canvas, callback) {
 
   const sendStrokeMoves = (event) => {
     if (modalOpen || event.pointerId !== active || mode !== "stroke") return;
-    if (canvasTool === "stroke" && activePointerType === "pen" &&
-        event.pressure === 0 && !(event.buttons & 1)) return;
+    if (penStroke && event.pressure === 0 && !(event.buttons & 1)) return;
     // Raw updates precede their duplicate pointermove; first delivery also permits fallback.
     strokeMoveSource ??= event.type;
     if (strokeMoveSource !== event.type) return;
     const samples = event.getCoalescedEvents?.();
     if (!samples?.length) {
-      send("move", event);
+      if (!penStroke || penStroke.acceptMove(event)) send("move", event);
       return;
     }
     if (samples.length > 256) {
@@ -864,11 +912,12 @@ export function bindCanvas(canvas, callback) {
       return;
     }
     // The parent can have less precision than its samples; don't append it.
-    // All samples in the event use the same fractional CSS-pixel origin.
+    const start = penStroke ? penStroke.firstNewMove(samples) : 0;
+    if (start === samples.length) return;
     const rect = canvas.getBoundingClientRect();
-    for (const sample of samples) {
+    for (let i = start; i < samples.length; i++) {
       if (event.pointerId !== active || mode !== "stroke") break;
-      send("move", sample, rect);
+      send("move", samples[i], rect);
     }
   };
   listen(canvas, "contextmenu", (event) => event.preventDefault());
@@ -929,13 +978,14 @@ export function bindCanvas(canvas, callback) {
     active = event.pointerId;
     activePointerType = event.pointerType;
     strokeMoveSource = null;
-    lastPenPressure = 0;
     mode =
       event.button !== 1 && space && event.shiftKey && !event.altKey
         ? "rotate"
         : event.button === 1 || space || canvasTool === "pan"
         ? "pan"
         : event.altKey || canvasTool === "pick" ? "pick" : "stroke";
+    penStroke = activePointerType === "pen" && mode === "stroke" && canvasTool === "stroke"
+      ? new PenStroke(event) : null;
     updateBrushCursor();
     if (activePointerType !== "touch") canvas.setPointerCapture(active);
     send(mode === "rotate" ? "rotateBegin" : mode === "pan" ? "panBegin" : mode === "pick" ? "pickBegin" : "begin", event);
@@ -1008,7 +1058,7 @@ export function bindCanvas(canvas, callback) {
     activePointerType = null;
     mode = null;
     strokeMoveSource = null;
-    lastPenPressure = 0;
+    penStroke = null;
     updateBrushCursor();
     releaseCapture(event.pointerId);
   };
