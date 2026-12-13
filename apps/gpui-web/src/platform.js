@@ -20,6 +20,7 @@ const hostAction = document.getElementById("host-action");
 const copy = hostAction.querySelector('[data-action="host-copy"]');
 const png = hostAction.querySelector('[data-action="host-png"]');
 const download = hostAction.querySelector("a");
+const shareFile = hostAction.querySelector("[data-share-file]");
 let downloadExpiry;
 let previousBounds = "";
 let previousModal = "";
@@ -90,6 +91,9 @@ export function startup_error(text) {
 export function dismiss_host_action() {
   clearTimeout(downloadExpiry);
   download.removeAttribute("href");
+  download.ondragstart = null;
+  shareFile.onclick = null;
+  shareFile.hidden = true;
   hostAction.hidden = true;
 }
 
@@ -107,14 +111,32 @@ export function prompt_clipboard() {
   (available ? copy : png).focus({ preventScroll: true });
 }
 
-document.addEventListener("nyati-download-link", ({ detail: { url, filename } }) => {
+document.addEventListener("nyati-download-link", ({ detail: { url, file } }) => {
   dismiss_host_action();
-  hostAction.querySelector("p").textContent = "다운로드가 시작되지 않으면 아래 링크를 눌러주세요.";
+  const message = hostAction.querySelector("p");
+  message.textContent = "다운로드가 안 되면 파일 이름을 누르거나 파일 앱으로 끌어 놓으세요.";
   copy.hidden = true;
   png.hidden = true;
   download.href = url;
-  download.download = filename;
-  download.textContent = `${filename} 내려받기`;
+  download.download = file.name;
+  download.textContent = file.name;
+  download.ondragstart = event => {
+    event.dataTransfer.clearData();
+    event.dataTransfer.items.add(file);
+  };
+  const data = { files: [file] };
+  if (navigator.share && navigator.canShare?.(data)) {
+    shareFile.hidden = false;
+    shareFile.onclick = async () => {
+      try {
+        await navigator.share(data);
+      } catch (error) {
+        if (error.name !== "AbortError" && download.href === url) {
+          message.textContent = "공유할 수 없습니다. 파일 이름을 눌러 내려받으세요.";
+        }
+      }
+    };
+  }
   download.hidden = false;
   hostAction.hidden = false;
   downloadExpiry = setTimeout(dismiss_host_action, 60000);

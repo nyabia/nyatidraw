@@ -403,15 +403,16 @@ export async function exportSpriteSheetInWorker(packet, columns) {
 }
 
 export function downloadBytes(bytes, filename, mime) {
-  const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+  const file = new File([bytes], filename, { type: mime });
+  const url = URL.createObjectURL(file);
   const link = document.createElement("a");
   link.href = url;
-  link.download = filename;
+  link.download = file.name;
   document.body.append(link);
   link.click();
   link.remove();
-  if (hostToolbarActive()) {
-    document.dispatchEvent(new CustomEvent("nyati-download-link", { detail: { url, filename } }));
+  if (hostToolbarActive() || navigator.maxTouchPoints > 0) {
+    document.dispatchEvent(new CustomEvent("nyati-download-link", { detail: { url, file } }));
   }
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
