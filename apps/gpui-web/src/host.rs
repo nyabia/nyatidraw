@@ -88,6 +88,12 @@ struct WebHost {
 }
 
 impl EditorHost for WebHost {
+    fn transform_scale_mode(&self) -> nyatidraw_api::TransformScaleMode {
+        self.editor.transform_scale_mode()
+    }
+    fn set_transform_scale_mode(&self, mode: nyatidraw_api::TransformScaleMode) {
+        self.editor.set_transform_scale_mode(mode);
+    }
     fn navigator_quad(&self) -> Option<[[i32; 2]; 4]> {
         self.editor
             .navigator_snapshot()
@@ -337,6 +343,31 @@ fn schedule_refresh() {
             });
         });
     });
+}
+
+#[wasm_bindgen]
+pub fn replace_selection(text: String) -> bool {
+    EDITOR.with_borrow(|editor| {
+        let Some(session) = editor else { return false };
+        APPLICATION.with_borrow(|app| {
+            app.as_ref().is_some_and(|app| {
+                app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |_, window, cx| {
+                            window.dispatch_keystroke(
+                                gpui_kit::Keystroke {
+                                    key_char: Some(text),
+                                    ..Default::default()
+                                },
+                                cx,
+                            )
+                        })
+                        .unwrap_or(false)
+                })
+            })
+        })
+    })
 }
 
 #[wasm_bindgen]

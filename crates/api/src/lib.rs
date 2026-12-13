@@ -23,8 +23,8 @@ pub use protocol::{
     HistoryBranchProjection, HistoryCommand, HistoryEntryProjection, HistoryOperationLabel,
     HistoryProjection, LayerBlendMode, LayerColorEffect, LayerCommand, LayerProjection,
     LayerProjectionKind, PencilTemplate, ProjectCommand, RasterImport, RasterTransform,
-    SelectionMode, ToolCommand, TransformCommand, TransformProjection, UiProjection,
-    ViewportCommand, ViewportProjection, WorkspaceProjection,
+    SelectionMode, ToolCommand, TransformCommand, TransformProjection, TransformScaleMode,
+    UiProjection, ViewportCommand, ViewportProjection, WorkspaceProjection,
 };
 
 macro_rules! id_type {

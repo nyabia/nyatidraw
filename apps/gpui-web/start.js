@@ -1,7 +1,15 @@
 const status = document.getElementById("startup-status");
 try {
-  const { default: initialize, browser_action, canvas_dialog_action, canvas_key, run } = await import("./pkg/editor.js");
+  const { default: initialize, browser_action, canvas_dialog_action, canvas_key, replace_selection, run } = await import("./pkg/editor.js");
   await initialize();
+  // GPUI's touch IME diff drops a shared prefix when replacing a selection (100 → 150).
+  document.addEventListener("beforeinput", event => {
+    const field = event.target;
+    if (!(field instanceof HTMLTextAreaElement) || event.inputType !== "insertText" ||
+        event.isComposing || !event.cancelable || event.defaultPrevented || !event.data ||
+        field.selectionStart === field.selectionEnd) return;
+    if (replace_selection(event.data)) event.preventDefault();
+  });
   const canvasDialog = document.getElementById("canvas-dimensions-dialog");
   const sizeAction = (action, value = "") => canvas_dialog_action(action, value);
   canvasDialog.addEventListener("input", event => {

@@ -2670,13 +2670,17 @@ impl WindowsMouseInput {
             viewport_revision,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
+        let begin = phase == nyatidraw_input::PointerPhase::Begin;
         self.live_ink
             .push_native_input(
                 sample,
-                phase == nyatidraw_input::PointerPhase::Begin && alt_is_down(),
-                phase == nyatidraw_input::PointerPhase::End
-                    && self.device_id == u64::MAX
-                    && self.precision.is_none(),
+                crate::live_ink::NativeInputIntent {
+                    temporary_picker: begin && alt_is_down(),
+                    shift_at_begin: begin && shift_is_down(),
+                    legacy_mouse_end: phase == nyatidraw_input::PointerPhase::End
+                        && self.device_id == u64::MAX
+                        && self.precision.is_none(),
+                },
             )
             .is_ok()
     }
@@ -2815,11 +2819,15 @@ impl WindowsPenInput {
             true,
             self.live_ink.pressure_preset(),
         );
+        let begin = sample.phase == nyatidraw_input::PointerPhase::Begin;
         self.live_ink
-            .push_with_temporary_picker(
+            .push_native_input(
                 sample,
-                recorded.sample.phase == nyatidraw_input::PointerPhase::Begin
-                    && self.temporary_picker,
+                crate::live_ink::NativeInputIntent {
+                    temporary_picker: begin && self.temporary_picker,
+                    shift_at_begin: begin && shift_is_down(),
+                    legacy_mouse_end: false,
+                },
             )
             .is_ok()
     }

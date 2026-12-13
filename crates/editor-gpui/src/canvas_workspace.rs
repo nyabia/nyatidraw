@@ -1,6 +1,50 @@
 use super::*;
+use gpui_kit::component::Selectable;
 
 impl EditorView {
+    pub(super) fn transform_scale_controls(&self, cx: &Context<Self>) -> Div {
+        let current = self.host.transform_scale_mode();
+        let mut modes = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .bg(rgb(theme::COMPACT_TOOLBAR));
+        for (mode, label, tip) in [
+            (
+                TransformScaleMode::Proportional,
+                "비율 유지",
+                "현재 가로세로 비율 유지 · Shift를 누르고 끌면 자유 변형",
+            ),
+            (
+                TransformScaleMode::Free,
+                "자유",
+                "너비와 높이를 따로 조절 · Shift를 누르고 끌면 비율 유지",
+            ),
+        ] {
+            let selected = current == mode;
+            modes = modes.child(
+                control(label, true)
+                    .min_h(px(44.))
+                    .min_w(px(48.))
+                    .px_2()
+                    .tooltip(tip)
+                    .selected(selected)
+                    .toggled(selected)
+                    .when(selected, |button| {
+                        button
+                            .bg(rgb(theme::ACTIVE_PANEL))
+                            .border_color(rgb(theme::ACTIVE_TAB_LINE))
+                    })
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.host.set_transform_scale_mode(mode);
+                        window.focus(&view.focus, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        modes
+    }
+
     pub(super) fn canvas_workspace(
         &self,
         window: &mut Window,
@@ -19,25 +63,42 @@ impl EditorView {
                 .px_2()
                 .bg(rgb(crate::theme::SELECTION_BAR));
             let bar = if let Some(transform) = &p.edit.transform {
-                bar.child("변형 미리보기")
-                    .child(self.command_button(
-                        "적용",
-                        EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Commit {
-                            generation: transform.generation,
-                        })),
-                        enabled && transform.can_commit && !self.panels.preview_not_ready(),
-                        cx,
-                    ))
+                let cancel = self.command_button(
+                    "변형 취소",
+                    EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Cancel)),
+                    enabled && p.edit.can_cancel,
+                    cx,
+                );
+                let apply = self.command_button(
+                    "적용",
+                    EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Commit {
+                        generation: transform.generation,
+                    })),
+                    enabled && transform.can_commit && !self.panels.preview_not_ready(),
+                    cx,
+                );
+                bar.justify_between()
                     .child(
-                        self.command_button(
-                            "취소",
-                            EditorCommand::Edit(EditCommand::FreeTransform(
-                                TransformCommand::Cancel,
-                            )),
-                            enabled && p.edit.can_cancel,
-                            cx,
-                        )
-                        .label("취소"),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child("변형 중")
+                            .child(self.transform_scale_controls(cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                cancel
+                                    .min_h(px(44.))
+                                    .min_w(px(44.))
+                                    .label("취소")
+                                    .tooltip("변형 취소 (Esc)"),
+                            )
+                            .child(apply.min_h(px(44.)).min_w(px(48.))),
                     )
             } else {
                 let can_copy = enabled

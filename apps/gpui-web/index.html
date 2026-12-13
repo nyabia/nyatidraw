@@ -30,12 +30,13 @@
     #host-action > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
     #host-action a { color: #acd6ff }
     @media (max-width: 679px), (max-width: 1099px) and (max-height: 565px) {
-      #recovery-status, .hosted #recovery-status { top: max(4px, env(safe-area-inset-top)); right: max(8px, env(safe-area-inset-right)); bottom: auto }
+      body { --overlay-top: max(calc(var(--drawing-top, 0px) + 4px), env(safe-area-inset-top)) }
+      #recovery-status, .hosted #recovery-status { top: var(--overlay-top); right: max(8px, env(safe-area-inset-right)); bottom: auto }
       body:has(#drawing-canvas-slot[data-hidden]) #recovery-status {
         top: auto;
         bottom: calc(56px + max(var(--footer-height), env(safe-area-inset-bottom)));
       }
-      #notice, .hosted #notice { top: calc(26px + env(safe-area-inset-top)); left: max(4px, env(safe-area-inset-left)); bottom: auto }
+      #notice, .hosted #notice { top: calc(var(--overlay-top) + 22px); left: max(4px, env(safe-area-inset-left)); bottom: auto }
     }
     @media (max-width: 560px) {
       #integration { gap: 4px; padding: 3px max(4px, env(safe-area-inset-right)) calc(3px + env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left)); justify-content: start; overflow-x: auto }

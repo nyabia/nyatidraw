@@ -29,6 +29,7 @@ export function position_canvas(x, y, width, height) {
   const css = `left:${x}px;top:${y}px;width:${Math.max(0, width)}px;height:${Math.max(0, height)}px`;
   if (previousBounds !== css) {
     slot.style.cssText = css;
+    document.body.style.setProperty("--drawing-top", `${y}px`);
     viewportBox = [x, y, width, height];
     previousBounds = css;
   }

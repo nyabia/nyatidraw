@@ -1,4 +1,8 @@
-use std::{cell::RefCell, io::Cursor, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    io::Cursor,
+    rc::Rc,
+};
 
 use crate::model_state::Signal;
 use js_sys::{Array, Uint8Array};
@@ -214,9 +218,12 @@ impl std::ops::Deref for Editor {
     }
 }
 
-type CanvasInput = Closure<dyn FnMut(String, f64, f64, f64, f64, bool, Option<bool>)>;
+type CanvasInput = Closure<dyn FnMut(String, f64, f64, f64, f64, bool, Option<u8>)>;
+const MOUSE_GRID_FLAG: u8 = 1;
+const SHIFT_FLAG: u8 = 2;
 
 pub struct EditorState {
+    pub transform_scale_mode: Cell<nyatidraw_api::TransformScaleMode>,
     pub canvas_input: RefCell<Option<(CanvasInput, js_sys::Function)>>,
     pub mount_cleanup: RefCell<Option<js_sys::Function>>,
     pub runtime: Signal<Rc<RefCell<Option<Runtime>>>>,
@@ -403,8 +410,8 @@ impl Editor {
             drop(callback);
         }
         let editor = Rc::downgrade(&self.0);
-        let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, bool, Option<bool>)>::new(
-            move |phase: String, x, y, pressure, time, is_pen, mouse_grid: Option<bool>| {
+        let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, bool, Option<u8>)>::new(
+            move |phase: String, x, y, pressure, time, is_pen, flags: Option<u8>| {
                 let Some(editor) = editor.upgrade() else {
                     return;
                 };
@@ -415,7 +422,7 @@ impl Editor {
                     pressure,
                     time,
                     is_pen,
-                    mouse_grid.unwrap_or(false),
+                    flags.unwrap_or_default(),
                 );
             },
         );
@@ -540,7 +547,7 @@ impl Editor {
     }
 
     pub(crate) fn cancel_gesture(&self) {
-        self.input("cancel", 0.0, 0.0, 0.0, 0.0, false, false);
+        self.input("cancel", 0.0, 0.0, 0.0, 0.0, false, 0);
     }
 
     #[allow(
@@ -557,8 +564,9 @@ impl Editor {
         pressure: f64,
         time_ms: f64,
         is_pen: bool,
-        mouse_grid: bool,
+        flags: u8,
     ) {
+        let mouse_grid = flags & MOUSE_GRID_FLAG != 0;
         if *self.integration_busy.peek() || *self.integration_closed.peek() {
             return;
         }
@@ -836,6 +844,9 @@ impl Editor {
                             projection,
                             [position.x, position.y],
                             7.0 / runtime.viewport.zoom,
+                            self.transform_scale_mode
+                                .get()
+                                .with_shift(flags & SHIFT_FLAG != 0),
                         )
                         .map(|gesture| (gesture, runtime.viewport.revision));
                 } else if let Some((gesture, revision)) = &runtime.transform_drag {

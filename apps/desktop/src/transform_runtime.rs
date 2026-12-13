@@ -5,7 +5,9 @@ use super::{
     TRANSPARENT_HISTORY_TILE, TileKey, TileSnapshot, TrySendError, WorkerRequest, empty_raster,
     next_layer_node_id, sync_channel,
 };
-use nyatidraw_api::{AffineTransform, ToolCommand, TransformCommand, TransformProjection};
+use nyatidraw_api::{
+    AffineTransform, ToolCommand, TransformCommand, TransformProjection, TransformScaleMode,
+};
 use nyatidraw_brush::BrushEvaluator;
 
 pub(super) fn selected_tool(current: DrawingTool, command: ToolCommand) -> Option<DrawingTool> {
@@ -542,10 +544,11 @@ impl StrokePipeline {
         true
     }
 
-    pub(super) fn begin_native_transform(&mut self, sample: StylusSample) {
-        if sample.phase != PointerPhase::Begin {
-            return;
-        }
+    pub(super) fn begin_native_transform(
+        &mut self,
+        sample: StylusSample,
+        mode: TransformScaleMode,
+    ) {
         let Some((origin, size)) = self
             .selection
             .as_ref()
@@ -570,7 +573,7 @@ impl StrokePipeline {
         let point = [sample.position_document.x, sample.position_document.y];
         let zoom = self.live_ink.canvas_viewport_snapshot().zoom;
         if let Some(gesture) =
-            crate::transform_gesture::TransformGesture::begin(&projection, point, 7.0 / zoom)
+            crate::transform_gesture::TransformGesture::begin(&projection, point, 7.0 / zoom, mode)
         {
             self.transform_gesture =
                 Some((gesture, sample.viewport_revision, projection.transform));
@@ -578,7 +581,11 @@ impl StrokePipeline {
         }
     }
 
-    pub(super) fn observe_transform_sample(&mut self, sample: StylusSample) {
+    pub(super) fn observe_transform_sample(
+        &mut self,
+        sample: StylusSample,
+        mode: TransformScaleMode,
+    ) {
         if self.pending_tool.is_some() || self.pending_transform_cancel {
             return;
         }
@@ -598,6 +605,7 @@ impl StrokePipeline {
                     projection,
                     point,
                     7.0 / zoom,
+                    mode,
                 )
                 .map(|gesture| (gesture, sample.viewport_revision, projection.transform));
             }

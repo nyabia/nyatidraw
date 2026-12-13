@@ -38,10 +38,10 @@ impl EditorView {
                         self.compact_page,
                         Page::Panel(PanelKind::Brush | PanelKind::BrushSizes)
                     ));
-            let label = if kind == PanelKind::ToolProperties {
-                "브러시"
-            } else {
-                dock::title(kind)
+            let label = match kind {
+                PanelKind::ToolProperties if self.show_transform_properties() => "변형",
+                PanelKind::ToolProperties => "브러시",
+                _ => dock::title(kind),
             };
             let mut button = self.compact_tab(label, page, active, cx);
             if kind == PanelKind::Color {
@@ -99,6 +99,11 @@ impl EditorView {
             .child(bar)
     }
 
+    fn show_transform_properties(&self) -> bool {
+        self.projection.edit.transform.is_some()
+            || self.projection.drawing_tool == DrawingTool::MoveSelection
+    }
+
     fn compact_tab(
         &self,
         label: &'static str,
@@ -132,10 +137,12 @@ impl EditorView {
             .px_1()
             .bg(rgb(crate::theme::COMPACT_HEADER))
             .child(back);
-        if matches!(
-            page,
-            Page::Panel(PanelKind::ToolProperties | PanelKind::Brush | PanelKind::BrushSizes)
-        ) {
+        if !self.show_transform_properties()
+            && matches!(
+                page,
+                Page::Panel(PanelKind::ToolProperties | PanelKind::Brush | PanelKind::BrushSizes)
+            )
+        {
             for (kind, label) in [
                 (PanelKind::ToolProperties, "속성"),
                 (PanelKind::Brush, "프리셋"),

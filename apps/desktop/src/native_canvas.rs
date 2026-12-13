@@ -4544,7 +4544,7 @@ impl StrokePipeline {
             }
             if self.transform_projection.is_some() || self.transform_starting {
                 if !temporary_picker {
-                    self.observe_transform_sample(sample);
+                    self.observe_transform_sample(sample, admitted.transform_scale_mode);
                 }
                 if temporary_picker && sample.phase == PointerPhase::End {
                     self.live_ink
@@ -4568,9 +4568,9 @@ impl StrokePipeline {
                 continue;
             }
             if gesture_tool == DrawingTool::MoveSelection && !temporary_picker {
-                if sample.phase != PointerPhase::Begin || admitted.begin_layer == Some(active_layer)
+                if sample.phase == PointerPhase::Begin && admitted.begin_layer == Some(active_layer)
                 {
-                    self.begin_native_transform(sample);
+                    self.begin_native_transform(sample, admitted.transform_scale_mode);
                 }
                 continue;
             }
@@ -8045,8 +8045,14 @@ mod tests {
             let mut pipeline = StrokePipeline::new(ink.clone(), bootstrap.worker);
             pipeline.selected_layer_locked = locked;
             let original = pipeline.drawing;
-            ink.push_with_temporary_picker(sample(1, PointerPhase::Begin, -1.0, 4.0), true)
-                .unwrap();
+            ink.push_native_input(
+                sample(1, PointerPhase::Begin, -1.0, 4.0),
+                crate::live_ink::NativeInputIntent {
+                    temporary_picker: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             let started = pipeline.drain(LIVE_LAYER, original);
             assert!(started.started_brush_colors.iter().all(Option::is_none));
             assert!(pipeline.active.is_none());

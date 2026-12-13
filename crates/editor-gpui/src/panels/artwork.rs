@@ -1030,6 +1030,9 @@ fn selection(ui: &mut PanelUi, p: &UiProjection) -> Div {
 
 fn transform_controls(ui: &mut PanelUi, p: &UiProjection, t: &TransformProjection) -> Div {
     let mut panel = column();
+    if ui.view.compact_workspace {
+        panel = panel.child(ui.view.transform_scale_controls(ui.cx));
+    }
     let value = t.transform;
     let layer = p.active_layer;
     let epoch = ui.view.host.project_epoch();
@@ -1080,7 +1083,13 @@ fn transform_controls(ui: &mut PanelUi, p: &UiProjection, t: &TransformProjectio
                 }
                 match i {
                     0 | 1 => current.offset_milli[i] = x as i64,
-                    2 | 3 => current.scale_ppm[i - 2] = x as u32,
+                    2 | 3 => {
+                        current.scale_ppm = v
+                            .host
+                            .transform_scale_mode()
+                            .resize_axis(current.scale_ppm, i - 2, x as u32)
+                            .ok_or("비율을 유지할 수 있는 크기를 입력하세요.")?;
+                    }
                     _ => current.rotation_millidegrees = x as i32,
                 }
                 v.send_at(

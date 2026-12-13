@@ -6,7 +6,7 @@ use std::sync::{
 
 use nyatidraw_api::{
     CommandEnvelope, CommandId, EditorCommand, EditorEvent, EventEnvelope, LayerId, Revision,
-    UiProjection, WorkspaceProjection,
+    TransformScaleMode, UiProjection, WorkspaceProjection,
 };
 use nyatidraw_input::{Point, PointerPhase, PressurePreset, StylusSample, ViewportTransform};
 use nyatidraw_input_queue::{InputQueue, PushError, QueuedSample};
@@ -165,6 +165,7 @@ struct LiveInkInner {
     canvas_input_mode_writable: bool,
     pressure_preset: AtomicU8,
     pressure_preset_writable: bool,
+    free_transform_scaling: AtomicBool,
     layout: OnceLock<crate::layout_store::LayoutStore>,
     workspace_appearance: Mutex<crate::workspace_appearance::WorkspaceAppearance>,
     raw_input: Mutex<RawInputState>,
@@ -267,7 +268,7 @@ struct RawInputState {
     /// contains only transitions. The producer never waits for the consumer.
     pending_transitions: VecDeque<StylusSample>,
     transition_capacity: usize,
-    begin_layers: VecDeque<(u64, LayerId, bool, u64)>,
+    begins: VecDeque<BeginMetadata>,
     legacy_mouse_ends: VecDeque<u64>,
     admission_layer: LayerId,
     admitted_active: bool,
@@ -277,6 +278,21 @@ struct RawInputState {
     skipped_edit_gesture: bool,
     discontinuity: Option<InputDiscontinuity>,
     stats: InputSafetyStats,
+}
+
+struct BeginMetadata {
+    sequence: u64,
+    layer: LayerId,
+    temporary_picker: bool,
+    picker_epoch: u64,
+    transform_scale_mode: TransformScaleMode,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NativeInputIntent {
+    pub(crate) temporary_picker: bool,
+    pub(crate) shift_at_begin: bool,
+    pub(crate) legacy_mouse_end: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -304,6 +320,7 @@ pub(crate) struct AdmittedSample {
     /// Begin-only intent, ordered with the raw sample rather than UI commands.
     pub(crate) temporary_picker: bool,
     pub(crate) picker_epoch: u64,
+    pub(crate) transform_scale_mode: TransformScaleMode,
 }
 
 impl LiveInkBridge {
@@ -394,6 +411,7 @@ impl LiveInkBridge {
                 canvas_input_mode_writable,
                 pressure_preset: AtomicU8::new(pressure_preset as u8),
                 pressure_preset_writable,
+                free_transform_scaling: AtomicBool::new(false),
                 layout: OnceLock::new(),
                 workspace_appearance: Mutex::new(
                     crate::workspace_appearance::WorkspaceAppearance::default(),
@@ -403,7 +421,7 @@ impl LiveInkBridge {
                     queue: InputQueue::with_capacity(capacity),
                     pending_transitions: VecDeque::with_capacity(capacity),
                     transition_capacity: capacity,
-                    begin_layers: VecDeque::with_capacity(capacity.saturating_mul(2)),
+                    begins: VecDeque::with_capacity(capacity.saturating_mul(2)),
                     legacy_mouse_ends: VecDeque::new(),
                     admission_layer: initial_layer,
                     admitted_active: false,
@@ -455,7 +473,22 @@ impl LiveInkBridge {
 
     /// Enqueues one sample and reports whether the event loop needs one wake-up.
     pub(crate) fn push(&self, sample: StylusSample) -> Result<bool, PushError> {
-        self.push_with_temporary_picker(sample, false)
+        self.push_native_input(sample, NativeInputIntent::default())
+    }
+
+    pub(crate) fn transform_scale_mode(&self) -> TransformScaleMode {
+        if self.inner.free_transform_scaling.load(Ordering::Relaxed) {
+            TransformScaleMode::Free
+        } else {
+            TransformScaleMode::Proportional
+        }
+    }
+
+    pub(crate) fn set_transform_scale_mode(&self, mode: TransformScaleMode) {
+        self.inner
+            .free_transform_scaling
+            .store(mode == TransformScaleMode::Free, Ordering::Relaxed);
+        self.notify_ui();
     }
 
     pub(crate) fn pressure_preset(&self) -> PressurePreset {
@@ -502,21 +535,10 @@ impl LiveInkBridge {
         Ok(())
     }
 
-    /// Native adapters sample their modifier state at Begin. Later modifier
-    /// release cannot reinterpret this gesture or leave a selected tool stuck.
-    pub(crate) fn push_with_temporary_picker(
-        &self,
-        sample: StylusSample,
-        temporary_picker: bool,
-    ) -> Result<bool, PushError> {
-        self.push_native_input(sample, temporary_picker, false)
-    }
-
     pub(crate) fn push_native_input(
         &self,
         sample: StylusSample,
-        temporary_picker: bool,
-        legacy_mouse_end: bool,
+        intent: NativeInputIntent,
     ) -> Result<bool, PushError> {
         let performance_start = crate::performance::start();
         if sample.phase == PointerPhase::Cancel {
@@ -586,15 +608,18 @@ impl LiveInkBridge {
         }
         if sample.phase == PointerPhase::Begin {
             raw.admitted_active = true;
-            raw.admitted_temporary_picker = temporary_picker;
-            raw.begin_layers.push_back((
-                sample.sequence,
-                admission_layer,
-                temporary_picker,
-                self.picker_epoch(),
-            ));
+            raw.admitted_temporary_picker = intent.temporary_picker;
+            raw.begins.push_back(BeginMetadata {
+                sequence: sample.sequence,
+                layer: admission_layer,
+                temporary_picker: intent.temporary_picker,
+                picker_epoch: self.picker_epoch(),
+                transform_scale_mode: self
+                    .transform_scale_mode()
+                    .with_shift(intent.shift_at_begin),
+            });
         } else if matches!(sample.phase, PointerPhase::End | PointerPhase::Cancel) {
-            if legacy_mouse_end {
+            if intent.legacy_mouse_end {
                 raw.legacy_mouse_ends.push_back(sample.sequence);
             }
             raw.admitted_active = false;
@@ -990,7 +1015,7 @@ impl LiveInkBridge {
             let mut raw = self.raw_input();
             while raw.queue.pop().is_some() {}
             raw.pending_transitions.clear();
-            raw.begin_layers.clear();
+            raw.begins.clear();
             raw.legacy_mouse_ends.clear();
             raw.performance_batch_start = None;
             raw.discontinuity = None;
@@ -1587,6 +1612,7 @@ impl LiveInkBridge {
                 legacy_mouse_end: false,
                 temporary_picker: false,
                 picker_epoch: 0,
+                transform_scale_mode: TransformScaleMode::default(),
             });
         }
         while let Some(sample) = raw.pending_transitions.pop_front() {
@@ -1600,6 +1626,7 @@ impl LiveInkBridge {
                 legacy_mouse_end: false,
                 temporary_picker: false,
                 picker_epoch: 0,
+                transform_scale_mode: TransformScaleMode::default(),
             });
         }
         for admitted in &mut output[first..] {
@@ -1614,16 +1641,15 @@ impl LiveInkBridge {
             if admitted.queued.sample.phase != PointerPhase::Begin {
                 continue;
             }
-            let Some((sequence, layer, temporary_picker, picker_epoch)) =
-                raw.begin_layers.pop_front()
-            else {
-                debug_assert!(false, "every admitted Begin retains its admission layer");
+            let Some(begin) = raw.begins.pop_front() else {
+                debug_assert!(false, "every admitted Begin retains its admission metadata");
                 continue;
             };
-            debug_assert_eq!(sequence, admitted.queued.sample.sequence);
-            admitted.begin_layer = Some(layer);
-            admitted.temporary_picker = temporary_picker;
-            admitted.picker_epoch = picker_epoch;
+            debug_assert_eq!(begin.sequence, sample.sequence);
+            admitted.begin_layer = Some(begin.layer);
+            admitted.temporary_picker = begin.temporary_picker;
+            admitted.picker_epoch = begin.picker_epoch;
+            admitted.transform_scale_mode = begin.transform_scale_mode;
         }
         let discontinuity = raw.discontinuity.take();
         if discontinuity.is_some() {
@@ -1772,12 +1798,16 @@ mod tests {
             eraser: false,
             viewport_revision: 0,
         };
+        let picker = NativeInputIntent {
+            temporary_picker: true,
+            ..NativeInputIntent::default()
+        };
         bridge
-            .push_with_temporary_picker(sample(1, 1, PointerPhase::Begin), true)
+            .push_native_input(sample(1, 1, PointerPhase::Begin), picker)
             .unwrap();
         bridge.push(sample(1, 2, PointerPhase::Cancel)).unwrap();
         bridge
-            .push_with_temporary_picker(sample(2, 1, PointerPhase::Begin), true)
+            .push_native_input(sample(2, 1, PointerPhase::Begin), picker)
             .unwrap();
         bridge.push(sample(2, 2, PointerPhase::End)).unwrap();
         bridge.complete_temporary_pick((1, 2));

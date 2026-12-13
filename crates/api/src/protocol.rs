@@ -182,6 +182,44 @@ impl Default for AffineTransform {
     }
 }
 
+/// Interaction preference, not part of the artwork or a saved transform.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TransformScaleMode {
+    #[default]
+    Proportional,
+    Free,
+}
+
+impl TransformScaleMode {
+    #[must_use]
+    pub const fn with_shift(self, shift: bool) -> Self {
+        match (self, shift) {
+            (mode, false) => mode,
+            (Self::Proportional, true) => Self::Free,
+            (Self::Free, true) => Self::Proportional,
+        }
+    }
+
+    /// Changes one scale field, preserving the current proportions when linked.
+    #[must_use]
+    pub fn resize_axis(self, mut scale: [u32; 2], axis: usize, value: u32) -> Option<[u32; 2]> {
+        let original = u64::from(*scale.get(axis)?);
+        if value == 0 || original == 0 {
+            return None;
+        }
+        if self == Self::Proportional {
+            let other = 1 - axis;
+            let product = u64::from(scale[other]) * u64::from(value);
+            scale[other] = u32::try_from((product + original / 2) / original).ok()?;
+            if scale[other] == 0 {
+                return None;
+            }
+        }
+        scale[axis] = value;
+        Some(scale)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TransformCommand {
     Begin,

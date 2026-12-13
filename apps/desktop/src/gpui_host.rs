@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use nyatidraw_api::{
     CanvasSpec, EditCommand, EditorCommand, LayerId, ProjectCommand, Revision, TransformCommand,
-    UiProjection,
+    TransformScaleMode, UiProjection,
 };
 use nyatidraw_editor_gpui::{EditorHost, EditorView, FileAction};
 use nyatidraw_editor_ui::layout_store::PanelHeights;
@@ -503,6 +503,12 @@ impl EditorHost for WindowsHost {
     }
     fn set_input_mode(&self, mode: nyatidraw_input::CanvasInputMode) -> Result<(), String> {
         self.ink.set_canvas_input_mode(mode)
+    }
+    fn transform_scale_mode(&self) -> TransformScaleMode {
+        self.ink.transform_scale_mode()
+    }
+    fn set_transform_scale_mode(&self, mode: TransformScaleMode) {
+        self.ink.set_transform_scale_mode(mode);
     }
     fn pressure_preset(&self) -> nyatidraw_input::PressurePreset {
         self.ink.pressure_preset()

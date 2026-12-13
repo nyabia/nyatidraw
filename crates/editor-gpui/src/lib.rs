@@ -62,6 +62,8 @@ pub trait EditorHost {
     }
     fn input_mode(&self) -> nyatidraw_input::CanvasInputMode;
     fn set_input_mode(&self, mode: nyatidraw_input::CanvasInputMode) -> Result<(), String>;
+    fn transform_scale_mode(&self) -> TransformScaleMode;
+    fn set_transform_scale_mode(&self, mode: TransformScaleMode);
     fn pressure_preset(&self) -> nyatidraw_input::PressurePreset;
     fn set_pressure_preset(&self, preset: nyatidraw_input::PressurePreset) -> Result<(), String>;
     fn appearance(&self) -> nyatidraw_editor_ui::workspace_appearance::WorkspaceAppearance;

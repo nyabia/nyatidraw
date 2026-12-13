@@ -1,6 +1,6 @@
 //! Document-space free-transform handles. A drag always evaluates its starting
 //! projection; pointer release ends only the drag, never commits the artwork.
-use nyatidraw_api::{AffineTransform, TransformProjection};
+use nyatidraw_api::{AffineTransform, TransformProjection, TransformScaleMode};
 
 const SCALE_UNIT: f64 = 1_000_000.0;
 const OFFSET_UNIT: f64 = 1000.0;
@@ -8,14 +8,16 @@ const OFFSET_UNIT: f64 = 1000.0;
 pub struct TransformGesture {
     original: AffineTransform,
     center: [f64; 2],
-    size: [u32; 2],
     start: [f64; 2],
     kind: Handle,
 }
 
 enum Handle {
     Move,
-    Scale(usize),
+    Scale {
+        corner: [f64; 2],
+        mode: TransformScaleMode,
+    },
     Rotate,
 }
 
@@ -84,6 +86,7 @@ impl TransformGesture {
         projection: &TransformProjection,
         point: [f64; 2],
         hit_radius_document: f64,
+        mode: TransformScaleMode,
     ) -> Option<Self> {
         if !point.iter().all(|v| v.is_finite()) {
             return None;
@@ -94,7 +97,19 @@ impl TransformGesture {
             delta[0].hypot(delta[1]) <= hit_radius_document
         };
         let kind = if let Some(index) = geometry.corners.iter().position(|&p| nearby(p)) {
-            Handle::Scale(index)
+            let signs = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]][index];
+            let flips = [projection.transform.flip_x, projection.transform.flip_y];
+            let corner = std::array::from_fn(|axis| {
+                let sign = if flips[axis] {
+                    -signs[axis]
+                } else {
+                    signs[axis]
+                };
+                sign * f64::from(projection.size[axis])
+                    * f64::from(projection.transform.scale_ppm[axis])
+                    / (2.0 * SCALE_UNIT)
+            });
+            Handle::Scale { corner, mode }
         } else if nearby(geometry.rotation) {
             Handle::Rotate
         } else {
@@ -113,7 +128,6 @@ impl TransformGesture {
         Some(Self {
             original: projection.transform,
             center: geometry.center,
-            size: projection.size,
             start: point,
             kind,
         })
@@ -146,16 +160,18 @@ impl TransformGesture {
                         .ok_or("이동 거리가 허용 범위를 벗어났습니다.")?;
                 }
             }
-            Handle::Scale(index) => {
-                let delta = unrotate(subtract(point, self.start), self.original);
-                let corner_signs = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
-                let flips = [self.original.flip_x, self.original.flip_y];
-                for axis in 0..2 {
-                    let half = f64::from(self.size[axis]) / 2.0;
-                    let sign = corner_signs[index][axis] * if flips[axis] { -1.0 } else { 1.0 };
-                    let ppm = (f64::from(self.original.scale_ppm[axis])
-                        + delta[axis] / (half * sign) * SCALE_UNIT)
-                        .round();
+            Handle::Scale { corner, mode } => {
+                let [dx, dy] = unrotate(subtract(point, self.start), self.original);
+                let [x, y] = corner;
+                let factors = match mode {
+                    // Project the drag onto the original diagonal, not the grab point.
+                    TransformScaleMode::Proportional => {
+                        [1.0 + (dx * x + dy * y) / (x * x + y * y); 2]
+                    }
+                    TransformScaleMode::Free => [1.0 + dx / x, 1.0 + dy / y],
+                };
+                for (scale, factor) in next.scale_ppm.iter_mut().zip(factors) {
+                    let ppm = (f64::from(*scale) * factor).round();
                     if !ppm.is_finite() || !(1.0..=f64::from(u32::MAX)).contains(&ppm) {
                         return Err(
                             "중심을 넘는 크기 조절은 적용하지 않습니다. 반전 도구를 사용하세요."
@@ -164,7 +180,7 @@ impl TransformGesture {
                     }
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     {
-                        next.scale_ppm[axis] = ppm as u32;
+                        *scale = ppm as u32;
                     }
                 }
             }
@@ -269,6 +285,45 @@ mod tests {
     }
 
     #[test]
+    fn relocking_stretched_art_preserves_its_rotated_flipped_proportions() {
+        let source = projection(AffineTransform {
+            scale_ppm: [1_500_000, 2_000_000],
+            rotation_millidegrees: 90_000,
+            flip_x: true,
+            offset_milli: [-7_000, 4_000],
+            ..AffineTransform::default()
+        });
+        let locked = TransformScaleMode::default();
+        let free = locked.with_shift(true);
+        let start = [-26.5, -26.0];
+        for (mode, expected) in [
+            (locked, [1_950_000, 2_600_000]),
+            (free, [2_150_000, 2_000_000]),
+            (free.with_shift(true), [1_950_000, 2_600_000]),
+        ] {
+            let drag = TransformGesture::begin(&source, start, 1.0, mode).unwrap();
+            assert_eq!(drag.update(start).unwrap(), source.transform);
+            let scaled = drag.update([start[0], start[1] - 13.0]).unwrap();
+            assert_eq!(
+                scaled,
+                AffineTransform {
+                    scale_ppm: expected,
+                    ..source.transform
+                }
+            );
+            assert_eq!(
+                mode.resize_axis(source.transform.scale_ppm, 0, expected[0]),
+                Some(expected)
+            );
+            assert!(drag.update([start[0] + 40.0, start[1] + 60.0]).is_err());
+            assert_eq!(drag.update(start).unwrap(), source.transform);
+        }
+        assert_eq!(locked.resize_axis([3, 4], 1, 2), Some([2, 2]));
+        assert_eq!(locked.resize_axis([1, u32::MAX], 0, 2), None);
+        assert_eq!(locked.resize_axis([1, 10], 1, 1), None);
+    }
+
+    #[test]
     fn drag_preserves_fixed_pivot_original_source_and_explicit_flips() {
         // Risk: incremental preview geometry, rotation sign, or flipped handles
         // silently move/distort selected artwork away from its intended pivot.
@@ -281,7 +336,8 @@ mod tests {
             });
             let geometry = Geometry::new(&source, 1.0).unwrap();
             let start = geometry.corners[2];
-            let drag = TransformGesture::begin(&source, start, 1.0).unwrap();
+            let drag =
+                TransformGesture::begin(&source, start, 1.0, TransformScaleMode::Free).unwrap();
             assert_eq!(drag.update(start).unwrap(), source.transform);
             let scaled = drag
                 .update(std::array::from_fn(|axis| {
@@ -300,14 +356,18 @@ mod tests {
             );
         }
         let source = projection(AffineTransform::default());
-        let drag = TransformGesture::begin(&source, [0.0, 0.0], 1.0).unwrap();
+        let drag =
+            TransformGesture::begin(&source, [0.0, 0.0], 1.0, TransformScaleMode::Proportional)
+                .unwrap();
         assert_eq!(
             drag.update([-3.125, 2.5]).unwrap().offset_milli,
             [-3125, 2500]
         );
         assert_eq!(drag.update([1.0, 1.0]).unwrap().offset_milli, [1000, 1000]);
         let rotation = Geometry::new(&source, 1.0).unwrap().rotation;
-        let drag = TransformGesture::begin(&source, rotation, 1.0).unwrap();
+        let drag =
+            TransformGesture::begin(&source, rotation, 1.0, TransformScaleMode::Proportional)
+                .unwrap();
         assert_eq!(
             drag.update([-rotation[1], rotation[0]])
                 .unwrap()
@@ -316,6 +376,8 @@ mod tests {
         );
         assert!(drag.update([0.0, 0.0]).is_err());
         assert!(drag.update([f64::NAN, 0.0]).is_err());
-        assert!(TransformGesture::begin(&source, [1e10, 0.0], 1.0).is_none());
+        assert!(
+            TransformGesture::begin(&source, [1e10, 0.0], 1.0, TransformScaleMode::Free).is_none()
+        );
     }
 }

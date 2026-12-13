@@ -29,6 +29,13 @@ pub struct BrowserEditor {
 }
 
 impl BrowserEditor {
+    pub fn transform_scale_mode(&self) -> nyatidraw_api::TransformScaleMode {
+        self.adapter.editor.transform_scale_mode.get()
+    }
+    pub fn set_transform_scale_mode(&self, mode: nyatidraw_api::TransformScaleMode) {
+        self.adapter.editor.transform_scale_mode.set(mode);
+        self.adapter.editor.refresh();
+    }
     pub fn navigator_snapshot(&self) -> NavigatorSnapshot {
         self.adapter.navigator_snapshot()
     }
@@ -81,6 +88,7 @@ impl BrowserEditor {
     pub fn new(changed: Rc<dyn Fn()>) -> Self {
         let state = StateOwner::new(changed);
         let editor = Editor(Rc::new(EditorState {
+            transform_scale_mode: Cell::new(nyatidraw_api::TransformScaleMode::default()),
             canvas_input: RefCell::new(None),
             mount_cleanup: RefCell::new(None),
             runtime: state.field(Rc::new(RefCell::new(None))),

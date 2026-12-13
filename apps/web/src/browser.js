@@ -788,6 +788,9 @@ export function bindCanvas(canvas, callback) {
     event.clientX - rect.left,
     event.clientY - rect.top,
   ];
+  // Last CanvasInput argument; view-only callbacks omit it.
+  const mouseGridFlag = 1;
+  const shiftFlag = 2;
   const send = (phase, event, rect = canvas.getBoundingClientRect()) => {
     const [x, y] = local(event, rect);
     const pen = event.pointerType === "pen";
@@ -805,7 +808,7 @@ export function bindCanvas(canvas, callback) {
       pressure,
       event.timeStamp,
       pen,
-      mouseGrid,
+      (mouseGrid ? mouseGridFlag : 0) | (event.shiftKey ? shiftFlag : 0),
     );
   };
   const releaseActivePointer = (
