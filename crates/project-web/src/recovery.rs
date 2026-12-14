@@ -623,6 +623,8 @@ mod tests {
         // Product risk: a recovered browser session must retain the same fill
         // boundary settings when the worker writes its native project.
         let mut preferences = WebDocument::default().preferences();
+        let brush = WebTool::SoftBrush as usize;
+        preferences.brushes[brush].mode = BrushMode::Soft;
         preferences.edit_settings.source = EditSource::ReferenceLayers;
         preferences.edit_settings.tolerance = 43;
         preferences.edit_settings.fill_source = EditSource::AllVisible;
@@ -651,5 +653,14 @@ mod tests {
             EditSource::ReferenceLayers
         );
         assert_eq!(legacy.edit_settings.fill_tolerance, 43);
+        assert_eq!(legacy.brushes[brush].mode, BrushMode::Soft);
+
+        preferences.brushes[brush].mode = BrushMode::Coloring;
+        bytes.clear();
+        put_preferences(&mut bytes, preferences, Some(DrawingTool::Brush)).unwrap();
+        assert!(read_preferences(&mut Reader(&bytes), 8).is_err());
+        let (current, _) = read_preferences(&mut Reader(&bytes), 9).unwrap();
+        assert_eq!(current.brushes[brush].mode, BrushMode::Coloring);
+        assert_eq!(current.edit_settings, preferences.edit_settings);
     }
 }
