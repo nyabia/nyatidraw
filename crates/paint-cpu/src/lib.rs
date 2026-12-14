@@ -461,6 +461,11 @@ impl CpuCanvas {
     }
 
     #[must_use]
+    pub fn into_rgba8_premultiplied(self) -> Vec<u8> {
+        self.pixels
+    }
+
+    #[must_use]
     pub fn pixel(&self, x: u32, y: u32) -> Option<PremultipliedRgba8> {
         if x >= self.width || y >= self.height {
             return None;
@@ -691,18 +696,64 @@ fn pixel_offset(width: u32, x: u32, y: u32) -> usize {
         * 4
 }
 
+const COVERAGE_OFFSETS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
+
+#[inline]
 #[must_use]
 fn circle_coverage(center: Point, radius: f64, hardness: f32, x: u32, y: u32) -> f32 {
-    const OFFSETS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
-    let radius_squared = radius * radius;
+    let dx = f64::from(x) + 0.5 - center.x;
+    let dy = f64::from(y) + 0.5 - center.y;
+    let distance_squared = dx * dx + dy * dy;
+    // Every 4×4 sample lies less than one pixel from the pixel center.
+    if distance_squared > (radius + 1.0) * (radius + 1.0) {
+        return 0.0;
+    }
     let hardness = if hardness.is_finite() {
         f64::from(hardness.clamp(0.0, 1.0))
     } else {
         0.0
     };
+    if hardness >= 1.0 && radius > 1.0 && distance_squared < (radius - 1.0) * (radius - 1.0) {
+        return 1.0;
+    }
+    if hardness == 0.0 {
+        // WASM emulates mul_add in software. For the smooth tip, a last-bit
+        // distance error cannot cross the f32 rounding boundary outside this
+        // guard (smoothstep slope ≤ 1.5, 16 samples). Replay ties exactly.
+        const GUARD: f64 = 64.0 * f64::EPSILON;
+        let coverage = soft_coverage(center, radius.recip(), x, y);
+        #[allow(clippy::cast_possible_truncation)]
+        let (low, high) = ((coverage - GUARD) as f32, (coverage + GUARD) as f32);
+        if low.to_bits() == high.to_bits() {
+            return low;
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let exact = sampled_circle(center, radius, hardness, x, y) as f32;
+    exact
+}
+
+fn soft_coverage(center: Point, inverse_radius: f64, x: u32, y: u32) -> f64 {
+    let dx_squared = COVERAGE_OFFSETS.map(|offset| {
+        let dx = f64::from(x) + offset - center.x;
+        dx * dx
+    });
     let mut covered = 0.0;
-    for offset_y in OFFSETS {
-        for offset_x in OFFSETS {
+    for offset in COVERAGE_OFFSETS {
+        let dy = f64::from(y) + offset - center.y;
+        for dx2 in dx_squared {
+            let t = (1.0 - (dx2 + dy * dy).sqrt() * inverse_radius).max(0.0);
+            covered += t * t * (3.0 - 2.0 * t);
+        }
+    }
+    covered / 16.0
+}
+
+fn sampled_circle(center: Point, radius: f64, hardness: f64, x: u32, y: u32) -> f64 {
+    let radius_squared = radius * radius;
+    let mut covered = 0.0;
+    for offset_y in COVERAGE_OFFSETS {
+        for offset_x in COVERAGE_OFFSETS {
             let dx = f64::from(x) + offset_x - center.x;
             let dy = f64::from(y) + offset_y - center.y;
             let distance_squared = dx.mul_add(dx, dy * dy);
@@ -717,12 +768,14 @@ fn circle_coverage(center: Point, radius: f64, hardness: f32, x: u32, y: u32) ->
             }
         }
     }
-    #[allow(clippy::cast_possible_truncation)]
-    let coverage = (covered / 16.0) as f32;
-    coverage
+    covered / 16.0
 }
 
 fn composite_source_over(destination: &mut [u8], colour: PremultipliedRgba8, coverage_alpha: f32) {
+    if coverage_alpha >= 1.0 && colour.0[3] == 255 {
+        destination.copy_from_slice(&colour.0);
+        return;
+    }
     let source_alpha = f32::from(colour.0[3]) / 255.0 * coverage_alpha;
     let inverse_source_alpha = 1.0 - source_alpha;
     for (channel, destination_channel_byte) in destination.iter_mut().take(3).enumerate() {
@@ -897,6 +950,41 @@ mod tests {
     use nyatidraw_api::{ContentRootId, GroupId, LayerId};
     use nyatidraw_document::{GroupNode, LayerNode, LayerTree, LayerTreeNode};
     use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey, TileSnapshot};
+
+    #[test]
+    fn large_tips_preserve_reference_coverage_at_fractional_tile_edges() {
+        // Even a one-byte change during replay can invalidate a saved tile root.
+        for radius in [0.125, 1.0, 3.875, 59.8, 100.0, 200.0] {
+            for hardness in [0.0_f32, 0.625, 1.0] {
+                for center in [
+                    Point {
+                        x: -0.375,
+                        y: 0.875,
+                    },
+                    Point {
+                        x: 53.013_425,
+                        y: 91.231_673,
+                    },
+                    Point {
+                        x: 192.125,
+                        y: 136.25,
+                    },
+                ] {
+                    for y in (0..128).step_by(5) {
+                        for x in 0..128 {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let reference =
+                                sampled_circle(center, radius, f64::from(hardness), x, y) as f32;
+                            assert_eq!(
+                                circle_coverage(center, radius, hardness, x, y).to_bits(),
+                                reference.to_bits()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn round_dab_golden_prevents_gpu_cpu_reference_drift() {

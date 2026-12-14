@@ -1,4 +1,4 @@
-use nyatidraw_api::{CanvasSpec, DrawingTool, LayerId, MaskId};
+use nyatidraw_api::{BrushMode, CanvasSpec, DrawingTool, LayerId, MaskId};
 use nyatidraw_project::{
     decode_animation_timeline, decode_layer_tree, encode_animation_timeline, encode_layer_tree,
 };
@@ -17,7 +17,8 @@ const FILL_MAGIC: &[u8; 8] = b"NYWORK04";
 const GRADIENT_MAGIC: &[u8; 8] = b"NYWORK05";
 const ANIMATION_MAGIC: &[u8; 8] = b"NYWORK06";
 const COVERAGE_MAGIC: &[u8; 8] = b"NYWORK07";
-const MAGIC: &[u8; 8] = b"NYWORK08";
+const MASK_MAGIC: &[u8; 8] = b"NYWORK08";
+const MAGIC: &[u8; 8] = b"NYWORK09";
 const MAX_METADATA_BYTES: usize = 128 * 1024;
 const MAX_REQUEST_BYTES: usize = MAX_NTDR_BYTES
     + MAX_RESIDENT_TILE_KEYS * (TILE_BYTE_LEN + 25)
@@ -222,7 +223,8 @@ fn read_request(
         bytes if bytes == GRADIENT_MAGIC => 5,
         bytes if bytes == ANIMATION_MAGIC => 6,
         bytes if bytes == COVERAGE_MAGIC => 7,
-        bytes if bytes == MAGIC => 8,
+        bytes if bytes == MASK_MAGIC => 8,
+        bytes if bytes == MAGIC => 9,
         _ => return Err("Unknown recovery protocol".into()),
     };
     let epoch = u64::from_le_bytes(reader.array()?);
@@ -461,7 +463,7 @@ fn put_preferences(
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.extend_from_slice(&[
-            u8::from(brush.size_pressure),
+            u8::from(brush.size_pressure) | (u8::from(brush.mode == BrushMode::Coloring) << 1),
             u8::from(brush.opacity_pressure),
             brush.smoothing,
         ]);
@@ -540,11 +542,24 @@ fn read_preferences(
     };
     let mut brushes = WebTool::ALL.map(BrushSettings::for_tool);
     for brush in &mut brushes {
+        let size_px = f32::from_le_bytes(reader.array()?);
+        let opacity = f32::from_le_bytes(reader.array()?);
+        let hardness = f32::from_le_bytes(reader.array()?);
+        let flags = reader.byte()?;
+        let max_flags = if version >= 9 { 3 } else { 1 };
+        if flags > max_flags {
+            return Err("Invalid recovery brush flags".into());
+        }
         *brush = BrushSettings {
-            size_px: f32::from_le_bytes(reader.array()?),
-            opacity: f32::from_le_bytes(reader.array()?),
-            hardness: f32::from_le_bytes(reader.array()?),
-            size_pressure: reader.boolean()?,
+            mode: if flags & 2 != 0 {
+                BrushMode::Coloring
+            } else {
+                BrushMode::Soft
+            },
+            size_px,
+            opacity,
+            hardness,
+            size_pressure: flags & 1 != 0,
             opacity_pressure: reader.boolean()?,
             smoothing: reader.byte()?,
             size_minimum_u16: u16::from_le_bytes(reader.array()?),

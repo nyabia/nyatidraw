@@ -35,6 +35,7 @@ enum Thumbnail {
 
 struct SliderControl {
     binding: EditorCommand,
+    range: RangeInclusive<i32>,
     authority: i32,
     state: Entity<SliderState>,
     _subscription: Subscription,
@@ -341,7 +342,7 @@ enum NumberTarget {
 }
 
 enum NumberScale {
-    BrushSize,
+    BrushSize(DrawingTool),
     Percent { min: i32 },
     Strength,
 }
@@ -409,7 +410,7 @@ impl PanelUi<'_, '_> {
         command: impl Fn(i32) -> EditorCommand + Copy + 'static,
     ) -> Div {
         let (range, factor, unit) = match scale {
-            NumberScale::BrushSize => (1..=2000, 10., "px"),
+            NumberScale::BrushSize(tool) => (1..=i32::from(tool.max_size_tenths()), 10., "px"),
             NumberScale::Percent { min } => (min..=100, 1., "%"),
             NumberScale::Strength => (0..=100, 1., ""),
         };
@@ -581,7 +582,10 @@ impl PanelUi<'_, '_> {
         update: impl Fn(&mut EditorView, i32, bool, &mut Window, &mut Context<EditorView>) + 'static,
     ) -> Div {
         let controls = &mut self.view.panels.sliders;
-        if controls.get(label).is_none_or(|c| c.binding != binding) {
+        if controls
+            .get(label)
+            .is_none_or(|c| c.binding != binding || c.range != range)
+        {
             let state = self.cx.new(|_| {
                 SliderState::new()
                     .min(*range.start() as f32)
@@ -608,6 +612,7 @@ impl PanelUi<'_, '_> {
                 label,
                 SliderControl {
                     binding,
+                    range,
                     authority: value,
                     state,
                     _subscription: subscription,

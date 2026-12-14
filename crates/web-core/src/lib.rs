@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-pub use nyatidraw_api::{CanvasSpec, LayerBlendMode, LayerColorEffect, LayerId};
+pub use nyatidraw_api::{BrushMode, CanvasSpec, LayerBlendMode, LayerColorEffect, LayerId};
 use nyatidraw_api::{ContentRootId, GroupId, LayerTreeNodeId};
 pub use nyatidraw_brush::BrushPreset;
 use nyatidraw_brush::{
@@ -48,7 +48,9 @@ const MAX_COORDINATE: f64 = 32768.0;
 
 #[must_use]
 pub(crate) fn within_resident_tile_budget(tiles: &TileSnapshot) -> bool {
-    tiles.total_len() <= MAX_RESIDENT_TILE_KEYS && tiles.unique_object_len() <= MAX_RESIDENT_TILES
+    let keys = tiles.total_len();
+    keys <= MAX_RESIDENT_TILE_KEYS
+        && (keys <= MAX_RESIDENT_TILES || tiles.unique_object_len() <= MAX_RESIDENT_TILES)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -58,6 +60,7 @@ pub enum WebTool {
     Pencil2B,
     #[default]
     Pen,
+    /// Stable historical slot for the configurable Brush tool.
     SoftBrush,
     Eraser,
 }
@@ -72,12 +75,23 @@ impl WebTool {
     ];
 
     #[must_use]
+    pub const fn drawing_tool(self) -> nyatidraw_api::DrawingTool {
+        use nyatidraw_api::DrawingTool;
+        match self {
+            Self::Pencil2H | Self::Pencil2B => DrawingTool::Pencil,
+            Self::Pen => DrawingTool::Pen,
+            Self::SoftBrush => DrawingTool::Brush,
+            Self::Eraser => DrawingTool::Eraser,
+        }
+    }
+
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pencil2H => "2H 샤프",
             Self::Pencil2B => "2B 연필",
             Self::Pen => "펜",
-            Self::SoftBrush => "소프트 브러시",
+            Self::SoftBrush => "브러시",
             Self::Eraser => "지우개",
         }
     }
@@ -106,6 +120,7 @@ impl WebTool {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushSettings {
+    pub mode: BrushMode,
     pub size_px: f32,
     pub opacity: f32,
     pub hardness: f32,
@@ -122,6 +137,11 @@ impl BrushSettings {
     pub fn for_tool(tool: WebTool) -> Self {
         let preset = tool.preset();
         Self {
+            mode: if tool == WebTool::SoftBrush {
+                BrushMode::Coloring
+            } else {
+                BrushMode::Soft
+            },
             size_px: if tool == WebTool::Pen {
                 10.0
             } else {
@@ -137,9 +157,10 @@ impl BrushSettings {
         }
     }
 
-    fn validate(self) -> Result<Self, WebError> {
-        if !self.size_px.is_finite()
-            || !(0.1..=200.0).contains(&self.size_px)
+    fn validate(self, tool: WebTool) -> Result<Self, WebError> {
+        let max_px = f32::from(tool.drawing_tool().max_size_tenths()) / 10.0;
+        if (self.mode == BrushMode::Coloring && tool != WebTool::SoftBrush)
+            || !(0.1..=max_px).contains(&self.size_px)
             || !self.opacity.is_finite()
             || !(0.0..=1.0).contains(&self.opacity)
             || !self.hardness.is_finite()
@@ -404,7 +425,7 @@ impl WebDocument {
     /// Rejects invalid settings or changing the captured preset mid-stroke.
     pub fn set_brush_settings(&mut self, mut settings: BrushSettings) -> Result<(), WebError> {
         self.require_idle()?;
-        settings.validate()?;
+        settings.validate(self.tool)?;
         if matches!(self.tool, WebTool::Pencil2H | WebTool::Pencil2B) {
             settings.hardness = 1.0;
         }

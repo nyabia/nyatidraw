@@ -70,7 +70,8 @@ function validateIntegrationConfig(config) {
   const background = Object.hasOwn(canvas, "background") ? canvas.background : "transparent";
   if (background !== "white" && background !== "transparent") throw new Error("캔버스 배경 설정이 올바르지 않습니다.");
   if (!["pen", "pencil2h", "pencil2b", "brush", "eraser"].includes(tool)) throw new Error("도구 설정이 올바르지 않습니다.");
-  if (typeof size !== "number" || !Number.isFinite(size) || size < 0.1 || size > 200) throw new Error("브러시 크기가 올바르지 않습니다.");
+  const maxSize = tool.startsWith("pencil") ? 200 : 400;
+  if (typeof size !== "number" || !Number.isFinite(size) || size < 0.1 || size > maxSize) throw new Error("브러시 크기가 올바르지 않습니다.");
   if (typeof color !== "string" || !/^#[a-f0-9]{6}$/i.test(color)) throw new Error("색상 설정이 올바르지 않습니다.");
   if (typeof opacity !== "number" || !Number.isFinite(opacity) || opacity < 0.01 || opacity > 1) throw new Error("불투명도 설정이 올바르지 않습니다.");
   if (!ui || typeof ui !== "object" || Array.isArray(ui) ||

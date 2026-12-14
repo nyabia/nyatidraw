@@ -100,7 +100,7 @@ impl WebProject {
     /// # Errors
     /// Rejects corruption and resource limits before replacement, preserving groups.
     pub fn decode_ntdr(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.starts_with(b"NYWEB001") || bytes.starts_with(b"NYWEB002") {
+        if WebDocument::has_portable_header(bytes) {
             return Self::import_portable(bytes);
         }
         let memory = MemoryProjectDb::open(bytes, MAX_NTDR_BYTES).map_err(message)?;

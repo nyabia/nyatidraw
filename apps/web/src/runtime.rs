@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
     io::Cursor,
     rc::Rc,
 };
@@ -47,7 +48,7 @@ pub async fn download_recovery_file() -> Result<(), String> {
     }
     let bytes = Uint8Array::new(&saved);
     let header = bytes.subarray(0, 8).to_vec();
-    let filename = if header == b"NYWEB001" || header == b"NYWEB002" {
+    let filename = if WebDocument::has_portable_header(&header) {
         "recovered.nyatidraw-web"
     } else {
         "recovered.ntdr"
@@ -111,7 +112,7 @@ fn hosted_project(config: &Array) -> Result<WebProject, String> {
         .map_err(|e| e.to_string())?
         .to_be_bytes();
     project.set_foreground([red, green, blue, 255]);
-    project.set_project_tool(crate::adapter::drawing_tool(tool));
+    project.set_project_tool(tool.drawing_tool());
     Ok(project)
 }
 
@@ -177,6 +178,8 @@ pub struct Runtime {
     preview_running: bool,
     frame_previews: frame_previews::State,
     frame_pending: bool,
+    pending_tiles: BTreeSet<nyatidraw_tiles::TileKey>,
+    pending_masks: BTreeSet<nyatidraw_tiles::CoverageTileKey>,
     pub gpu_failed: bool,
     pan_start: Option<(Point, Point)>,
     rotation_start: Option<(nyatidraw_input::ViewportRotationDrag, ViewportTransform)>,
@@ -362,8 +365,8 @@ impl Editor {
             .map_err(|_| "캔버스 초기화 실패")?;
         let renderer = WebRenderer::new(canvas.clone(), &document).await?;
         let import_notice = document.import_notice();
-        let selected_tool = supported_restored_tool(&document)
-            .unwrap_or_else(|| crate::adapter::drawing_tool(document.tool()));
+        let selected_tool =
+            supported_restored_tool(&document).unwrap_or_else(|| document.tool().drawing_tool());
         let mut runtime = Runtime::new(
             document,
             tool_preferences,
@@ -621,9 +624,14 @@ impl Editor {
                     runtime.clear_transform_drag();
                     runtime.gesture = None;
                     runtime.renderer.set_gesture_preview(&[], false);
-                    save = runtime.document.is_drawing() || runtime.save_pending;
+                    let was_drawing = runtime.document.is_drawing();
+                    save = was_drawing || runtime.save_pending;
                     let update = runtime.document.cancel_stroke();
-                    runtime.apply(&update)?;
+                    if was_drawing {
+                        runtime.apply_stroke(&update)?;
+                    } else {
+                        runtime.apply(&update)?;
+                    }
                     runtime.resize();
                     if runtime.fit_to_canvas {
                         runtime.fit();
@@ -727,6 +735,7 @@ impl Editor {
                     runtime.clear_transform_drag();
                     runtime.pan_start = None;
                     let had_transform = runtime.document.transform_projection().is_some();
+                    let was_drawing = runtime.document.is_drawing();
                     let update = if runtime.document.color_adjustment_projection().is_some() {
                         runtime
                             .document
@@ -754,7 +763,11 @@ impl Editor {
                     runtime.renderer.set_gesture_preview(&[], false);
                     refresh = true;
                     save = !had_transform;
-                    runtime.apply(&update)?;
+                    if was_drawing {
+                        runtime.apply_stroke(&update)?;
+                    } else {
+                        runtime.apply(&update)?;
+                    }
                     if phase == "overflow" {
                         return Err(
                             "입력량이 한도를 넘어 이번 획을 취소했습니다. 다시 그려주세요.".into(),
@@ -1008,7 +1021,10 @@ impl Editor {
             }
             save = update.committed || phase == "end";
             refresh = phase == "begin" || phase == "end";
-            if let Err(error) = runtime.apply(&update) {
+            if phase == "begin" {
+                runtime.renderer.reset_upload_cache();
+            }
+            if let Err(error) = runtime.apply_stroke(&update) {
                 runtime.document.cancel_stroke();
                 runtime.gpu_failed = true;
                 save = true;
@@ -1032,18 +1048,23 @@ impl Editor {
     }
 
     pub fn redraw(&self) {
-        self.queue_previews();
-        self.queue_frame_previews();
         let cell = self.runtime.peek().clone();
-        {
+        let already_pending = {
             let mut borrow = cell.borrow_mut();
             let Some(runtime) = borrow.as_mut() else {
                 return;
             };
-            if runtime.frame_pending {
+            if runtime.frame_pending && runtime.document.is_drawing() {
                 return;
             }
+            let already_pending = runtime.frame_pending;
             runtime.frame_pending = true;
+            already_pending
+        };
+        self.queue_previews();
+        self.queue_frame_previews();
+        if already_pending {
+            return;
         }
         let editor = Rc::downgrade(&self.0);
         let callback = Closure::once_into_js(move || {
@@ -1062,6 +1083,7 @@ impl Editor {
                 let changed = advanced.as_ref().is_ok_and(|changed| *changed)
                     || !matches!(transform, Ok(false));
                 let result = advanced.and_then(|_| {
+                    runtime.flush_pending_uploads()?;
                     runtime.renderer.transform_guide(
                         runtime.document.transform_projection(),
                         runtime.viewport.zoom,
@@ -1720,7 +1742,7 @@ impl Editor {
             match runtime.renderer.sync_document(&document) {
                 Ok(()) => {
                     runtime.selected_tool = supported_restored_tool(&document)
-                        .unwrap_or_else(|| crate::adapter::drawing_tool(document.tool()));
+                        .unwrap_or_else(|| document.tool().drawing_tool());
                     runtime.animation_playback = None;
                     runtime.animation_onion = false;
                     runtime.document = document;
@@ -1804,6 +1826,8 @@ impl Runtime {
             preview_running: false,
             frame_previews: frame_previews::State::default(),
             frame_pending: false,
+            pending_tiles: BTreeSet::new(),
+            pending_masks: BTreeSet::new(),
             gpu_failed: false,
             pan_start: None,
             rotation_start: None,
@@ -1898,6 +1922,28 @@ impl Runtime {
     }
 
     pub fn apply(&mut self, update: &CanvasUpdate) -> Result<(), String> {
+        self.apply_update(update, false)
+    }
+
+    fn apply_stroke(&mut self, update: &CanvasUpdate) -> Result<(), String> {
+        self.apply_update(update, true)
+    }
+
+    fn flush_pending_uploads(&mut self) -> Result<(), String> {
+        if !self.pending_tiles.is_empty() {
+            self.renderer
+                .upload_dirty(&self.document, &self.pending_tiles)?;
+            self.pending_tiles.clear();
+        }
+        if !self.pending_masks.is_empty() {
+            self.renderer
+                .upload_dirty_masks(&self.document, &self.pending_masks)?;
+            self.pending_masks.clear();
+        }
+        Ok(())
+    }
+
+    fn apply_update(&mut self, update: &CanvasUpdate, defer_upload: bool) -> Result<(), String> {
         if self.document.transform_projection().is_none() {
             self.renderer.end_affine_preview();
         }
@@ -1922,13 +1968,20 @@ impl Runtime {
             self.frame_previews.cache.invalidate();
         }
         if update.structure_changed || overlay_changed {
+            self.pending_tiles.clear();
+            self.pending_masks.clear();
             self.renderer.sync_document(&self.document)
         } else {
-            self.renderer
-                .upload_dirty(&self.document, &update.dirty_tiles)?;
-            self.renderer
-                .upload_dirty_masks(&self.document, &update.dirty_masks)?;
-            self.renderer.sync_chrome(&self.document)
+            self.pending_tiles
+                .extend(update.dirty_tiles.iter().copied());
+            self.pending_masks
+                .extend(update.dirty_masks.iter().copied());
+            if defer_upload {
+                Ok(())
+            } else {
+                self.flush_pending_uploads()?;
+                self.renderer.sync_chrome(&self.document)
+            }
         }
     }
 

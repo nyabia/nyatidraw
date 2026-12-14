@@ -397,6 +397,7 @@ impl WebUiBackend {
                 self.editor.try_preferences(|document| {
                     document.select_tool(tool)?;
                     document.set_brush_settings(nyatidraw_web_core::BrushSettings {
+                        mode: value.settings.mode,
                         size_px: f32::from(value.size_tenths) / 10.0,
                         opacity: f32::from(value.opacity_u16) / 65535.0,
                         hardness: f32::from(value.settings.hardness_u16) / 65535.0,
@@ -456,6 +457,12 @@ impl WebUiBackend {
                     return Err(error);
                 }
                 Ok(())
+            }
+            ToolCommand::SelectBrushMode(mode) => {
+                if self.editor.read(|runtime| runtime.selected_tool) != Some(DrawingTool::Brush) {
+                    return Err("브러시를 먼저 선택하세요.".into());
+                }
+                self.brush(|s| s.mode = mode)
             }
             ToolCommand::CycleBrushFamily => {
                 let tool = self
@@ -547,8 +554,9 @@ impl WebUiBackend {
             ToolCommand::SetSizeTenths(value) => {
                 self.brush(|s| s.size_px = f32::from(value) / 10.0)
             }
-            ToolCommand::AdjustSizeSteps { steps, .. } => {
-                self.brush(|s| s.size_px = (s.size_px + f32::from(steps)).clamp(0.1, 200.0))
+            ToolCommand::AdjustSizeSteps { steps, tool } => {
+                let max_px = f32::from(tool.max_size_tenths()) / 10.0;
+                self.brush(|s| s.size_px = (s.size_px + f32::from(steps)).clamp(0.1, max_px))
             }
             ToolCommand::SetOpacityU16(value) => {
                 if value == 0 {
@@ -739,7 +747,6 @@ impl WebUiBackend {
         self.editor.read(|runtime| {
             let document = &runtime.document;
             let settings = document.brush_settings();
-            let preset = document.brush_preset();
             projection.workspace = WorkspaceProjection::Ready;
             projection.canvas = document.canvas();
             projection.animation = runtime.animation_projection();
@@ -749,10 +756,11 @@ impl WebUiBackend {
             projection.brush_size_tenths = ratio_u16(settings.size_px * 10.0);
             projection.brush_opacity_u16 = ratio_u16(settings.opacity * 65535.0);
             projection.brush_settings = BrushSettings {
+                mode: settings.mode,
                 size_pressure: settings.size_pressure,
                 opacity_pressure: settings.opacity_pressure,
-                size_minimum_u16: ratio_u16(preset.size_min_ratio * 65535.0),
-                opacity_minimum_u16: ratio_u16(preset.opacity_min_ratio * 65535.0),
+                size_minimum_u16: settings.size_minimum_u16,
+                opacity_minimum_u16: settings.opacity_minimum_u16,
                 hardness_u16: ratio_u16(settings.hardness * 65535.0),
                 smoothing: settings.smoothing,
             };
@@ -1039,15 +1047,6 @@ impl WebUiBackend {
         self.editor
             .read(|r| r.document.brush_preset())
             .unwrap_or_else(|| WebDocument::default().brush_preset())
-    }
-}
-
-pub fn drawing_tool(tool: WebTool) -> DrawingTool {
-    match tool {
-        WebTool::Pencil2H | WebTool::Pencil2B => DrawingTool::Pencil,
-        WebTool::Pen => DrawingTool::Pen,
-        WebTool::SoftBrush => DrawingTool::Brush,
-        WebTool::Eraser => DrawingTool::Eraser,
     }
 }
 

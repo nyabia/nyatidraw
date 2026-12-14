@@ -16,7 +16,7 @@ pub use dock::{
     DockNode, DockPosition, DockTree, PanelKind,
 };
 pub use protocol::{
-    AffineTransform, BrushSettings, ColorAdjustment, ColorAdjustmentCommand,
+    AffineTransform, BrushMode, BrushSettings, ColorAdjustment, ColorAdjustmentCommand,
     ColorAdjustmentProjection, CommandEnvelope, CommandRejectReason, DockCommand, DrawingTool,
     EditCommand, EditProjection, EditSettings, EditSource, EditorCommand, EditorEvent,
     EventEnvelope, FillSettings, GradientMode, HISTORY_PROJECTION_MAX_ENTRIES,

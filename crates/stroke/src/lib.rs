@@ -317,8 +317,7 @@ impl StrokeMaterializer for CpuReplayMaterializer {
                     canvas.apply_dab(dab, color);
                 }
             }
-            let pixels = canvas.pixels_rgba8_premultiplied().to_vec();
-            replacements.push((*key, pixels));
+            replacements.push((*key, canvas.into_rgba8_premultiplied()));
         }
 
         let after = before

@@ -4,18 +4,26 @@ use std::collections::BTreeSet;
 use nyatidraw_tiles::TileObject;
 
 use crate::{
-    BrushSettings, CanvasSpec, ContentRootId, GroupId, GroupNode, LayerBlendMode, LayerColorEffect,
-    LayerId, LayerNode, LayerTree, LayerTreeNode, MAX_LAYERS, MAX_PORTABLE_BYTES,
+    BrushMode, BrushSettings, CanvasSpec, ContentRootId, GroupId, GroupNode, LayerBlendMode,
+    LayerColorEffect, LayerId, LayerNode, LayerTree, LayerTreeNode, MAX_LAYERS, MAX_PORTABLE_BYTES,
     MAX_RESIDENT_TILE_KEYS, TILE_BYTE_LEN, TileKey, TileSnapshot, WebDocument, WebError, WebTool,
 };
 
-const MAGIC: &[u8; 8] = b"NYWEB002";
+const MAGIC: &[u8; 8] = b"NYWEB003";
+const COLOR_EFFECT_MAGIC: &[u8; 8] = b"NYWEB002";
 const LEGACY_MAGIC: &[u8; 8] = b"NYWEB001";
 const CHECKSUM_BYTES: usize = 32;
 const MAX_NAME_BYTES: usize = 512;
 const MAX_TILE_COORDINATE: u32 = 257;
 
 impl WebDocument {
+    #[must_use]
+    pub fn has_portable_header(bytes: &[u8]) -> bool {
+        bytes.starts_with(MAGIC)
+            || bytes.starts_with(COLOR_EFFECT_MAGIC)
+            || bytes.starts_with(LEGACY_MAGIC)
+    }
+
     /// Encodes completed artwork and all five tool settings/colors, never RAM undo.
     /// # Errors
     /// Rejects a live stroke or exceeding the bounded portable size. Not a `.ntdr` file.
@@ -96,10 +104,11 @@ impl WebDocument {
         if bytes.len() < MAGIC.len() + CHECKSUM_BYTES {
             return Err(WebError::InvalidPortable);
         }
-        let has_color_effect = &bytes[..MAGIC.len()] == MAGIC;
-        if !has_color_effect && &bytes[..MAGIC.len()] != LEGACY_MAGIC {
+        if !Self::has_portable_header(bytes) {
             return Err(WebError::UnsupportedVersion);
         }
+        let has_mode = bytes.starts_with(MAGIC);
+        let has_color_effect = !bytes.starts_with(LEGACY_MAGIC);
         let (payload, checksum) = bytes.split_at(bytes.len() - CHECKSUM_BYTES);
         if blake3::hash(payload).as_bytes() != checksum {
             return Err(WebError::InvalidPortable);
@@ -119,7 +128,7 @@ impl WebDocument {
         document.foreground = reader.array()?;
         document.background = reader.array()?;
         for (tool, settings) in WebTool::ALL.into_iter().zip(&mut document.settings) {
-            *settings = decode_settings(&mut reader, tool)?;
+            *settings = decode_settings(&mut reader, tool, has_mode)?;
             if matches!(tool, WebTool::Pencil2H | WebTool::Pencil2B)
                 && settings.hardness.to_bits() != 1.0_f32.to_bits()
             {
@@ -169,22 +178,41 @@ fn encode_settings(bytes: &mut Vec<u8>, settings: BrushSettings) {
     for value in [settings.size_px, settings.opacity, settings.hardness] {
         put_u32(bytes, value.to_bits());
     }
-    bytes.push(u8::from(settings.size_pressure));
+    bytes.push(
+        u8::from(settings.size_pressure) | (u8::from(settings.mode == BrushMode::Coloring) << 1),
+    );
     bytes.push(u8::from(settings.opacity_pressure));
     bytes.push(settings.smoothing);
 }
 
-fn decode_settings(reader: &mut Reader<'_>, tool: WebTool) -> Result<BrushSettings, WebError> {
+fn decode_settings(
+    reader: &mut Reader<'_>,
+    tool: WebTool,
+    has_mode: bool,
+) -> Result<BrushSettings, WebError> {
+    let size_px = f32::from_bits(reader.u32()?);
+    let opacity = f32::from_bits(reader.u32()?);
+    let hardness = f32::from_bits(reader.u32()?);
+    let flags = reader.byte()?;
+    let max_flags = if has_mode { 3 } else { 1 };
+    if flags > max_flags {
+        return Err(WebError::InvalidPortable);
+    }
     BrushSettings {
-        size_px: f32::from_bits(reader.u32()?),
-        opacity: f32::from_bits(reader.u32()?),
-        hardness: f32::from_bits(reader.u32()?),
-        size_pressure: reader.boolean()?,
+        mode: if flags & 2 != 0 {
+            BrushMode::Coloring
+        } else {
+            BrushMode::Soft
+        },
+        size_px,
+        opacity,
+        hardness,
+        size_pressure: flags & 1 != 0,
         opacity_pressure: reader.boolean()?,
         smoothing: reader.byte()?,
         ..BrushSettings::for_tool(tool)
     }
-    .validate()
+    .validate(tool)
     .map_err(|_| WebError::InvalidPortable)
 }
 

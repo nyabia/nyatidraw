@@ -48,7 +48,7 @@
       <label>Initial tool
         <select id="tool"><option value="pen">Pen</option><option value="pencil2h">2H pencil</option><option value="pencil2b">2B pencil</option><option value="brush">Brush</option><option value="eraser">Eraser</option></select>
       </label>
-      <label>Brush size <input id="size" type="number" min="0.1" max="200" step="0.1" value="10"></label>
+      <label>Brush size <input id="size" type="number" min="0.1" max="400" step="0.1" value="10"></label>
       <label>Color <input id="color" type="color" value="#000000"></label>
       <label>Opacity <input id="opacity" type="number" min="0.01" max="1" step="0.05" value="1"></label>
       <div>Iframe controls</div>
@@ -81,6 +81,9 @@
     import { mountNyatiIframe, openNyatiPopup } from "./nyatidraw.js";
 
     const $ = id => document.getElementById(id);
+    $("tool").addEventListener("change", () => {
+      $("size").max = $("tool").value.startsWith("pencil") ? "200" : "400";
+    });
     $("editor-url").value = new URL("../", import.meta.url).href;
     let active;
     let previewUrl;

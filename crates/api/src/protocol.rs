@@ -314,6 +314,14 @@ pub enum DrawingTool {
 
 impl DrawingTool {
     #[must_use]
+    pub const fn max_size_tenths(self) -> u16 {
+        match self {
+            Self::Pen | Self::Brush | Self::Eraser => 4_000,
+            _ => 2_000,
+        }
+    }
+
+    #[must_use]
     pub const fn is_edit(self) -> bool {
         matches!(
             self,
@@ -387,10 +395,18 @@ impl Default for EditSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrushMode {
+    Soft,
+    Coloring,
+}
+
 /// Fixed-point, session-only controls for the current brush template.
 /// Ratios use the full `u16` range; no raw input or renderer state crosses UI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BrushSettings {
+    /// Applies to the Brush tool only; the soft-tip controls are retained in either mode.
+    pub mode: BrushMode,
     pub size_pressure: bool,
     pub opacity_pressure: bool,
     pub size_minimum_u16: u16,
@@ -407,6 +423,11 @@ impl BrushSettings {
             return Self::for_pencil_template(PencilTemplate::Mechanical2H);
         }
         Self {
+            mode: if matches!(tool, DrawingTool::Brush) {
+                BrushMode::Coloring
+            } else {
+                BrushMode::Soft
+            },
             size_pressure: true,
             opacity_pressure: false,
             size_minimum_u16: 0,
@@ -422,6 +443,7 @@ impl BrushSettings {
     #[must_use]
     pub const fn for_pencil_template(_template: PencilTemplate) -> Self {
         Self {
+            mode: BrushMode::Soft,
             size_pressure: true,
             opacity_pressure: true,
             size_minimum_u16: 0,
@@ -451,6 +473,7 @@ pub enum ToolCommand {
     CancelGesture,
     Select(DrawingTool),
     SelectPencilTemplate(PencilTemplate),
+    SelectBrushMode(BrushMode),
     CycleBrushFamily,
     CycleSelectionFamily,
     CycleFillFamily,

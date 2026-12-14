@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
 
 use nyatidraw_input::ViewportTransform;
 use nyatidraw_paint_gpu::GpuCompositeScene;
@@ -18,6 +21,8 @@ pub struct WebRenderer {
     presenter: TexturePresenter,
     failure: Arc<Mutex<Option<String>>>,
     zero_tile: Box<[u8]>,
+    uploaded_tiles: BTreeMap<TileKey, Option<nyatidraw_tiles::ObjectHash>>,
+    uploaded_masks: BTreeMap<nyatidraw_tiles::CoverageTileKey, Option<nyatidraw_tiles::ObjectHash>>,
     selection: Option<Arc<nyatidraw_paint_cpu::SelectionMask>>,
     transform_guide_active: bool,
 }
@@ -131,6 +136,8 @@ impl WebRenderer {
             presenter,
             failure,
             zero_tile: vec![0; TILE_BYTE_LEN].into_boxed_slice(),
+            uploaded_tiles: BTreeMap::new(),
+            uploaded_masks: BTreeMap::new(),
             selection: None,
             transform_guide_active: false,
         };
@@ -152,6 +159,7 @@ impl WebRenderer {
     }
 
     pub fn sync_document(&mut self, doc: &WebDocument) -> Result<(), String> {
+        self.reset_upload_cache();
         self.check_device()?;
         let size = document_size(doc);
         validate_texture_size(&self.device, size)?;
@@ -165,6 +173,7 @@ impl WebRenderer {
     pub fn sync_onion_scene(&mut self, doc: &WebDocument) -> Result<(), String> {
         self.check_device()?;
         if self.scene.tree() != doc.display_layers() {
+            self.reset_upload_cache();
             self.scene
                 .replace_tree(doc.display_layers().clone())
                 .map_err(|error| format!("Replace onion scene: {error:?}"))?;
@@ -223,6 +232,7 @@ impl WebRenderer {
         doc: &WebDocument,
         preview: &nyatidraw_web_core::ArtworkMovePreview,
     ) -> Result<(), String> {
+        self.reset_upload_cache();
         self.check_device()?;
         self.scene
             .replace_document(document_size(doc), doc.render_layers().clone())
@@ -284,23 +294,36 @@ impl WebRenderer {
         }
     }
 
-    pub fn upload_dirty(&mut self, doc: &WebDocument, keys: &[TileKey]) -> Result<(), String> {
+    pub fn reset_upload_cache(&mut self) {
+        self.uploaded_tiles.clear();
+        self.uploaded_masks.clear();
+    }
+
+    pub fn upload_dirty(
+        &mut self,
+        doc: &WebDocument,
+        keys: &BTreeSet<TileKey>,
+    ) -> Result<(), String> {
         self.check_device()?;
+        let snapshot = if doc.has_animation_display() {
+            doc.snapshot()
+        } else {
+            doc.display_snapshot()
+        };
         for key in keys {
             if doc.display_layers().raster(key.layer).is_none() {
                 continue;
             }
-            let snapshot = if doc.has_animation_display() {
-                doc.snapshot()
-            } else {
-                doc.display_snapshot()
-            };
-            let pixels = snapshot
-                .get(*key)
-                .map_or(self.zero_tile.as_ref(), |tile| tile.pixels());
+            let tile = snapshot.get(*key);
+            let hash = tile.map(nyatidraw_tiles::TileObject::hash);
+            if self.uploaded_tiles.get(key) == Some(&hash) {
+                continue;
+            }
+            let pixels = tile.map_or(self.zero_tile.as_ref(), |tile| tile.pixels());
             self.scene
                 .upload_closed_tile(*key, pixels)
                 .map_err(|error| format!("Upload changed canvas tile: {error:?}"))?;
+            self.uploaded_tiles.insert(*key, hash);
         }
         Ok(())
     }
@@ -308,7 +331,7 @@ impl WebRenderer {
     pub fn upload_dirty_masks(
         &mut self,
         doc: &WebDocument,
-        keys: &[nyatidraw_tiles::CoverageTileKey],
+        keys: &BTreeSet<nyatidraw_tiles::CoverageTileKey>,
     ) -> Result<(), String> {
         let snapshot = if doc.has_animation_display() {
             doc.snapshot()
@@ -320,14 +343,21 @@ impl WebRenderer {
             if !ids.contains(&key.mask) {
                 continue;
             }
-            if let Some(tile) = snapshot.get_coverage(key) {
+            let tile = snapshot.get_coverage(key);
+            let hash = tile.map(nyatidraw_tiles::CoverageTileObject::hash);
+            if self.uploaded_masks.get(&key) == Some(&hash) {
+                continue;
+            }
+            if let Some(tile) = tile {
                 self.scene
                     .upload_mask_tile(key, tile.pixels())
                     .map_err(|error| format!("Upload mask: {error:?}"))?;
+                self.uploaded_masks.insert(key, hash);
             } else {
                 self.scene
                     .replace_mask_tiles(snapshot)
                     .map_err(|error| format!("Restore mask: {error:?}"))?;
+                self.uploaded_masks.clear();
                 break;
             }
         }

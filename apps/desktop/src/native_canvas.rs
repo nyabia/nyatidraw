@@ -50,10 +50,10 @@ mod picker_preview;
 pub(crate) use picker_preview::PickerSnapshot;
 
 use nyatidraw_api::{
-    BrushSettings, CanvasSpec, CommandEnvelope, CommandRejectReason, ContentRootId, DockCommand,
-    DockTree, DrawingTool, EditCommand, EditorCommand, EditorEvent, GroupId, HistoryNodeId,
-    HistoryProjection, LayerCommand, LayerId, ProjectCommand, Revision, SnapshotId, ToolCommand,
-    ViewportCommand, ViewportProjection,
+    BrushMode, BrushSettings, CanvasSpec, CommandEnvelope, CommandRejectReason, ContentRootId,
+    DockCommand, DockTree, DrawingTool, EditCommand, EditorCommand, EditorEvent, GroupId,
+    HistoryNodeId, HistoryProjection, LayerCommand, LayerId, ProjectCommand, Revision, SnapshotId,
+    ToolCommand, ViewportCommand, ViewportProjection,
 };
 use nyatidraw_brush::{
     BrushDab, BrushEvaluator, BrushPreset, BrushPresetId, BrushSnapshot, LiveDabLimits,
@@ -377,7 +377,10 @@ impl DrawingConfig {
                 ..nyatidraw_brush::pencil_preset(kind)
             };
         }
+        let coloring =
+            self.tool == DrawingTool::Brush && self.brush_settings.mode == BrushMode::Coloring;
         let (id, flow, spacing_ratio) = match self.tool {
+            DrawingTool::Brush if coloring => (BrushPresetId(5), 1.0, 0.12),
             DrawingTool::Pencil => (BrushPresetId(2), 0.82, 0.08),
             DrawingTool::Pen => (BrushPresetId(3), 1.0, 0.08),
             DrawingTool::Eraser => (BrushPresetId(4), 1.0, 0.08),
@@ -390,11 +393,15 @@ impl DrawingConfig {
             flow,
             spacing_ratio,
             size_pressure: self.brush_settings.size_pressure,
-            opacity_pressure: self.brush_settings.opacity_pressure,
+            opacity_pressure: !coloring && self.brush_settings.opacity_pressure,
             size_min_ratio: f32::from(self.brush_settings.size_minimum_u16) / f32::from(u16::MAX),
             opacity_min_ratio: f32::from(self.brush_settings.opacity_minimum_u16)
                 / f32::from(u16::MAX),
-            hardness: f32::from(self.brush_settings.hardness_u16) / f32::from(u16::MAX),
+            hardness: if coloring {
+                1.0
+            } else {
+                f32::from(self.brush_settings.hardness_u16) / f32::from(u16::MAX)
+            },
             ..LIVE_BRUSH
         }
     }
@@ -2657,6 +2664,12 @@ impl ActiveCanvas {
                             self.drawing.select_tool(DrawingTool::Pencil);
                             self.stroke.live_ink.set_navigation_tool(false);
                         }
+                        ToolCommand::SelectBrushMode(mode) => {
+                            if self.drawing.tool != DrawingTool::Brush {
+                                return Err(CommandRejectReason::UnsupportedCommand);
+                            }
+                            self.drawing.brush_settings.mode = mode;
+                        }
                         ToolCommand::CycleBrushFamily => {
                             let tool = match self.drawing.tool {
                                 DrawingTool::Pencil => DrawingTool::Pen,
@@ -2689,7 +2702,9 @@ impl ActiveCanvas {
                             self.drawing.select_tool(tool);
                             self.stroke.live_ink.set_navigation_tool(false);
                         }
-                        ToolCommand::SetSizeTenths(size) if (1..=2_000).contains(&size) => {
+                        ToolCommand::SetSizeTenths(size)
+                            if (1..=self.drawing.tool.max_size_tenths()).contains(&size) =>
+                        {
                             self.drawing.size_tenths = size;
                         }
                         ToolCommand::AdjustSizeSteps { tool, steps }
@@ -2699,7 +2714,8 @@ impl ActiveCanvas {
                             for _ in 0..steps.unsigned_abs() {
                                 let size = self.drawing.size_tenths;
                                 self.drawing.size_tenths = if steps > 0 {
-                                    size.saturating_add((size / 10).max(1)).min(2_000)
+                                    size.saturating_add((size / 10).max(1))
+                                        .min(tool.max_size_tenths())
                                 } else {
                                     size.saturating_sub((size / 11).max(1)).max(1)
                                 };

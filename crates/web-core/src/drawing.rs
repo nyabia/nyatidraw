@@ -101,15 +101,23 @@ impl WebDocument {
     #[must_use]
     pub fn brush_preset(&self) -> BrushPreset {
         let settings = self.brush_settings();
+        let mut preset = self.tool.preset();
+        if settings.mode == crate::BrushMode::Coloring {
+            preset.id = nyatidraw_brush::BrushPresetId(21);
+            preset.flow = 1.0;
+            preset.hardness = 1.0;
+            preset.opacity_pressure = false;
+        } else {
+            preset.hardness = settings.hardness;
+            preset.opacity_pressure = settings.opacity_pressure;
+        }
         BrushPreset {
             size_px: settings.size_px,
             opacity: settings.opacity,
-            hardness: settings.hardness,
             size_pressure: settings.size_pressure,
-            opacity_pressure: settings.opacity_pressure,
             size_min_ratio: f32::from(settings.size_minimum_u16) / f32::from(u16::MAX),
             opacity_min_ratio: f32::from(settings.opacity_minimum_u16) / f32::from(u16::MAX),
-            ..self.tool.preset()
+            ..preset
         }
     }
 
@@ -449,46 +457,58 @@ impl WebDocument {
                         y,
                         mip: 0,
                     };
-                    if !tiles.contains_key(&key) {
-                        if tiles.len() >= MAX_UPDATE_TILES {
-                            return Err(WebError::LimitExceeded);
+                    let full = tiles.len() >= MAX_UPDATE_TILES;
+                    let canvas = match tiles.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            if full {
+                                return Err(WebError::LimitExceeded);
+                            }
+                            let pixels = self.artwork.tiles.get(key).map_or_else(
+                                || vec![0; TILE_BYTE_LEN],
+                                |tile| tile.pixels().to_vec(),
+                            );
+                            entry.insert(
+                                CpuCanvas::from_rgba8_premultiplied(TILE_EDGE, TILE_EDGE, pixels)
+                                    .map_err(|_| WebError::InvalidPixels)?,
+                            )
                         }
-                        let pixels = self
-                            .artwork
-                            .tiles
-                            .get(key)
-                            .map_or_else(|| vec![0; TILE_BYTE_LEN], |tile| tile.pixels().to_vec());
-                        tiles.insert(
-                            key,
-                            CpuCanvas::from_rgba8_premultiplied(TILE_EDGE, TILE_EDGE, pixels)
-                                .map_err(|_| WebError::InvalidPixels)?,
-                        );
-                    }
-                    let canvas = tiles.get_mut(&key).ok_or(WebError::InvalidPixels)?;
+                    };
                     apply_image_dab(canvas, stroke, key, dab);
                 }
             }
         }
+        // Only these image tiles can change. Avoid rehashing opaque overpaint
+        // and comparing the entire document (including other animation frames).
+        tiles.retain(|key, canvas| {
+            let pixels = canvas.pixels_rgba8_premultiplied();
+            match self.artwork.tiles.get(*key) {
+                Some(old) => old.pixels() != pixels,
+                None => pixels.iter().any(|&byte| byte != 0),
+            }
+        });
         if tiles.is_empty() {
             return Ok(CanvasUpdate::default());
         }
-        let mut next = self.artwork.clone();
-        next.tiles = self
+        let dirty_tiles = tiles.keys().copied().collect();
+        let next = self
             .artwork
             .tiles
-            .with_replacements(tiles.into_iter().map(|(key, canvas)| {
-                let pixels = canvas.pixels_rgba8_premultiplied().to_vec();
-                (key, pixels)
-            }))
+            .with_replacements(
+                tiles
+                    .into_iter()
+                    .map(|(key, canvas)| (key, canvas.into_rgba8_premultiplied())),
+            )
             .map_err(|_| WebError::InvalidPixels)?;
-        if !within_resident_tile_budget(&next.tiles) {
+        if !within_resident_tile_budget(&next) {
             return Err(WebError::LimitExceeded);
         }
-        let update = difference(&self.artwork, &next, false);
-        if update.changed {
-            self.artwork = next;
-        }
-        Ok(update)
+        self.artwork.tiles = next;
+        Ok(CanvasUpdate {
+            dirty_tiles,
+            changed: true,
+            ..CanvasUpdate::default()
+        })
     }
 }
 

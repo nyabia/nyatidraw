@@ -61,6 +61,44 @@ fn malicious_records() -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn broad_coloring_crosses_signed_tiles_without_losing_undo_or_tool_limits() {
+    let mut document = WebDocument::default();
+    document.select_tool(WebTool::SoftBrush).unwrap();
+    let mut settings = document.brush_settings();
+    settings.size_px = 400.0;
+    document.set_brush_settings(settings).unwrap();
+    let empty = document.snapshot().clone();
+    let at = point(0.0, 0.0, 1.0, 0.0);
+    let live = document.begin_stroke(at).unwrap();
+    let changed: Vec<_> = document.snapshot().iter().map(|(key, _)| key).collect();
+    assert_eq!(live.dirty_tiles, changed);
+    assert!(changed.iter().any(|key| key.x == -2));
+    assert!(changed.iter().any(|key| key.x == 1));
+    assert!(document.end_stroke(at).unwrap().committed);
+    let artwork = document.snapshot().clone();
+    document.undo().unwrap();
+    assert_eq!(document.snapshot(), &empty);
+    document.redo().unwrap();
+    assert_eq!(document.snapshot(), &artwork);
+    let restored = WebDocument::decode_portable(&document.encode_portable().unwrap()).unwrap();
+    assert_eq!(restored.snapshot(), &artwork);
+    assert_eq!(restored.brush_settings(), settings);
+
+    settings.size_px = 400.1;
+    assert_eq!(
+        document.set_brush_settings(settings),
+        Err(WebError::InvalidBrush)
+    );
+    document.select_tool(WebTool::Pencil2B).unwrap();
+    settings = document.brush_settings();
+    settings.size_px = 200.1;
+    assert_eq!(
+        document.set_brush_settings(settings),
+        Err(WebError::InvalidBrush)
+    );
+}
+
+#[test]
 fn shared_brush_history_and_cancellation_preserve_exact_artwork() {
     let mut roots = Vec::new();
     for tool in [
@@ -142,6 +180,48 @@ fn shared_brush_history_and_cancellation_preserve_exact_artwork() {
         assert!(!eraser.is_drawing());
         assert_eq!(eraser.snapshot(), &before);
         assert_eq!(eraser.history_len(), history);
+    }
+}
+
+#[test]
+fn coloring_tap_covers_fully_at_low_pressure_without_changing_the_soft_tip() {
+    let mut document = WebDocument::new(CanvasSpec {
+        width_px: 16,
+        height_px: 16,
+        pixels_per_inch: 96,
+    })
+    .unwrap();
+    document.select_tool(WebTool::SoftBrush).unwrap();
+    document.set_foreground([255, 0, 0, 255]);
+    let settings = BrushSettings {
+        size_px: 24.0,
+        opacity_pressure: true,
+        ..document.brush_settings()
+    };
+    assert_eq!(settings.mode, BrushMode::Coloring);
+    let tap = |time_ms| point(8.5, 8.5, 0.25, time_ms);
+    for (mode, opacity, expected_alpha) in [
+        (settings.mode, 1.0, Some(255)),
+        (BrushMode::Coloring, 0.5, Some(128)),
+        (BrushMode::Soft, 1.0, None),
+    ] {
+        document
+            .set_brush_settings(BrushSettings {
+                mode,
+                opacity,
+                ..settings
+            })
+            .unwrap();
+        document.begin_stroke(tap(1.0)).unwrap();
+        document.end_stroke(tap(2.0)).unwrap();
+        let pixels = document.export_rgba8().unwrap();
+        let pixel = &pixels[(8 * 16 + 8) * 4..][..4];
+        if let Some(alpha) = expected_alpha {
+            assert_eq!(pixel, &[255, 0, 0, alpha]);
+        } else {
+            assert!((1..32).contains(&pixel[3]));
+        }
+        document.undo().unwrap();
     }
 }
 
@@ -285,10 +365,16 @@ fn layer_color_metadata_preserves_raw_artwork_history_and_portable_recovery() {
     legacy.truncate(legacy.len() - 32);
     assert_eq!(legacy.remove(175), 0);
     legacy[..8].copy_from_slice(b"NYWEB001");
+    let brush_flags_offset = 29 + WebTool::SoftBrush as usize * 15 + 12;
+    legacy[brush_flags_offset] &= 1;
     let hash = blake3::hash(&legacy);
     legacy.extend_from_slice(hash.as_bytes());
     let reopened = WebDocument::decode_portable(&legacy).unwrap();
     assert_eq!(reopened.snapshot(), original.snapshot());
+    assert_eq!(
+        reopened.settings[WebTool::SoftBrush as usize].mode,
+        BrushMode::Soft
+    );
     assert_eq!(
         reopened
             .layers()

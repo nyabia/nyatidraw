@@ -15,6 +15,7 @@ pub(super) fn to_web(state: ProjectToolState) -> WebPreferences {
     for (index, tool) in NATIVE_TO_WEB.into_iter().enumerate() {
         let brush = state.remembered[index];
         brushes[tool as usize] = BrushSettings {
+            mode: brush.settings.mode,
             size_px: f32::from(brush.size_tenths) / 10.0,
             opacity: f32::from(brush.opacity_u16) / f32::from(u16::MAX),
             hardness: f32::from(brush.settings.hardness_u16) / f32::from(u16::MAX),
@@ -47,10 +48,12 @@ pub(super) fn to_native(
     for (index, tool) in NATIVE_TO_WEB.into_iter().enumerate() {
         let brush = preferences.brushes[tool as usize];
         let size = (brush.size_px * 10.0).round();
-        if (size / 10.0 - brush.size_px).abs() > 0.00001 || !(1.0..=2000.0).contains(&size) {
-            return Err(
-                "Native brush size must use 0.1 pixel increments between 0.1 and 200".into(),
-            );
+        let limit = f32::from(tool.drawing_tool().max_size_tenths());
+        if (size / 10.0 - brush.size_px).abs() > 0.00001 || !(1.0..=limit).contains(&size) {
+            return Err(format!(
+                "Native brush size must use 0.1 pixel increments between 0.1 and {}",
+                limit / 10.0
+            ));
         }
         let opacity = unit_u16(brush.opacity);
         if opacity == 0 {
@@ -62,6 +65,7 @@ pub(super) fn to_native(
             size_tenths,
             opacity_u16: opacity,
             settings: NativeBrushSettings {
+                mode: brush.mode,
                 size_pressure: brush.size_pressure,
                 opacity_pressure: brush.opacity_pressure,
                 size_minimum_u16: brush.size_minimum_u16,

@@ -93,8 +93,8 @@ impl WebDocument {
     /// Rejects invalid settings and active strokes without partial replacement.
     pub fn restore_preferences(&mut self, preferences: WebPreferences) -> Result<(), WebError> {
         self.require_idle()?;
-        for settings in preferences.brushes {
-            settings.validate()?;
+        for (tool, settings) in WebTool::ALL.into_iter().zip(preferences.brushes) {
+            settings.validate(tool)?;
         }
         if preferences.edit_settings.fill.gap_close_px > 8
             || preferences.edit_settings.fill.expand_px > 64
