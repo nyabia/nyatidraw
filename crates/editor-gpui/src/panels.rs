@@ -11,7 +11,7 @@ use gpui_kit::{prelude::*, *};
 use nyatidraw_api::*;
 
 use crate::{
-    EditorView,
+    EditorView, PenScrollTarget,
     controls::{compact_button, compact_ghost_button, editor_icon},
     theme,
 };
@@ -279,18 +279,22 @@ pub(crate) struct PanelState {
     confirm_preset: Option<(BrushPresetName, bool)>,
     selection_radius: Option<u8>,
     pub(super) input_error: Option<String>,
+    pub(super) dock_height: Option<Pixels>,
     thumbnails: BTreeMap<Thumbnail, (Arc<str>, Arc<RenderImage>)>,
     frames_collapsed: bool,
     timeline_play_requested: bool,
     timeline_close_receipt: Option<(u128, bool)>,
     frames_page: usize,
     tracks_scroll: UniformListScrollHandle,
+    tracks_pen_scroll: Option<PenScrollTarget>,
     last_track: Option<TrackId>,
     frames_focus: Option<FocusHandle>,
     last_frame: Option<FrameId>,
     requested: Option<(u64, u64, Vec<FrameId>)>,
-    brush_sample: Option<(BrushPresetValues, Result<Arc<str>, String>)>,
+    brush_sample: Option<(BrushSampleKey, Result<Arc<str>, String>)>,
 }
+
+type BrushSampleKey = (BrushPresetValues, [u8; 4], nyatidraw_input::PressurePreset);
 
 impl PanelState {
     pub(crate) fn frames_have_focus(&self, window: &Window) -> bool {
@@ -395,7 +399,7 @@ impl PanelUi<'_, '_> {
         );
         let display = row()
             .flex_nowrap()
-            .child(input.w(px(52.)).text_right())
+            .child(self.view.pen_native(input.w(px(52.)).text_right()))
             .child(unit);
         self.slider(label, value, range, display, enabled, command)
     }
@@ -446,7 +450,7 @@ impl PanelUi<'_, '_> {
         let value_editor = row()
             .flex_nowrap()
             .gap(px(3.))
-            .child(input.w(px(52.)).text_right())
+            .child(self.view.pen_native(input.w(px(52.)).text_right()))
             .when(!unit.is_empty(), |r| r.child(unit));
         if matches!(scale, NumberScale::Strength) {
             self.bound_slider(
@@ -626,6 +630,9 @@ impl PanelUi<'_, '_> {
                 .state
                 .update(self.cx, |s, cx| s.set_value(value as f32, self.window, cx));
         }
+        let slider = Slider::new(&control.state)
+            .accessibility_label(label)
+            .disabled(!enabled);
         column()
             .gap_0()
             .child(
@@ -635,11 +642,7 @@ impl PanelUi<'_, '_> {
                     .child(label)
                     .child(display),
             )
-            .child(
-                Slider::new(&control.state)
-                    .accessibility_label(label)
-                    .disabled(!enabled),
-            )
+            .child(self.view.pen_native(slider))
     }
 
     fn field(
@@ -652,7 +655,10 @@ impl PanelUi<'_, '_> {
         + 'static,
     ) -> Div {
         let input = self.field_input(label, target, value, enabled, false, commit);
-        column().gap_0().child(self.heading(label)).child(input)
+        column()
+            .gap_0()
+            .child(self.heading(label))
+            .child(self.view.pen_native(input))
     }
 
     fn field_input(
@@ -749,6 +755,27 @@ pub(crate) fn panel(
     window: &mut Window,
     cx: &mut Context<EditorView>,
 ) -> AnyElement {
+    panel_with_layout(kind, None, view, window, cx)
+}
+
+pub(super) fn docked_panel(
+    kind: PanelKind,
+    horizontal_rail: bool,
+    view: &mut EditorView,
+    window: &mut Window,
+    cx: &mut Context<EditorView>,
+) -> AnyElement {
+    panel_with_layout(kind, Some(horizontal_rail), view, window, cx)
+}
+
+fn panel_with_layout(
+    kind: PanelKind,
+    docked_horizontal_rail: Option<bool>,
+    view: &mut EditorView,
+    window: &mut Window,
+    cx: &mut Context<EditorView>,
+) -> AnyElement {
+    let horizontal_rail = docked_horizontal_rail == Some(true);
     let p = view.projection.clone();
     let preview_fields = kind == PanelKind::ToolProperties
         && (p.edit.transform.is_some() || p.edit.color_adjustment.is_some());
@@ -766,9 +793,9 @@ pub(crate) fn panel(
         preview_fields,
     };
     let content = match kind {
-        PanelKind::Tools => artwork::tools(&ui, &p),
+        PanelKind::Tools => artwork::tools(&ui, &p, horizontal_rail),
         PanelKind::Brush => artwork::presets(&mut ui, &p),
-        PanelKind::BrushSizes => artwork::sizes(&ui, &p),
+        PanelKind::BrushSizes => artwork::sizes(&ui, &p, horizontal_rail),
         PanelKind::ToolProperties => artwork::properties(&mut ui, &p),
         PanelKind::Color => colors(&mut ui, &p, false),
         PanelKind::QuickColors => colors(&mut ui, &p, true),
@@ -792,13 +819,42 @@ pub(crate) fn panel(
         PanelKind::ToolProperties => format!("panel-ToolProperties-{:?}", p.drawing_tool),
         _ => format!("panel-{kind:?}"),
     };
+    if docked_horizontal_rail.is_some() {
+        let content = div()
+            .id(panel_id)
+            .flex()
+            .flex_shrink_0()
+            .when(!horizontal_rail, |d| d.w_full().flex_col())
+            .when(
+                horizontal_rail || matches!(kind, PanelKind::Layers | PanelKind::Navigator),
+                |d| d.h_full(),
+            )
+            .when(horizontal_rail, |d| d.items_center())
+            .when(
+                matches!(kind, PanelKind::Tools | PanelKind::BrushSizes),
+                |d| d.p(px(2.)),
+            )
+            .when(
+                !matches!(kind, PanelKind::Tools | PanelKind::BrushSizes),
+                |d| d.p_2(),
+            )
+            .text_sm()
+            .child(content);
+        return ui.view.protect_panel_touch(kind, content);
+    }
+    let panel_id = SharedString::from(panel_id);
     let panel = div()
-        .id(panel_id)
+        .id(panel_id.clone())
         .size_full()
-        .overflow_y_scroll()
         .p_2()
         .text_sm()
         .child(content);
+    let panel = if matches!(kind, PanelKind::Layers | PanelKind::Navigator) {
+        panel.into_any_element()
+    } else {
+        let scroll = ui.view.pen_scroll_target(panel_id);
+        scroll.vertical(panel.overflow_y_scroll().track_scroll(scroll.handle()))
+    };
     ui.view.protect_panel_touch(kind, panel)
 }
 
@@ -1185,6 +1241,7 @@ fn navigator(ui: &mut PanelUi, p: &UiProjection) -> Div {
                             }),
                         )
                 });
+            let pen_scroll = ui.view.host.pen_scroll().clone();
             container_query(move |available, _, _| {
                 let width = available.width.min(available.height * ratio);
                 let height = width / ratio;
@@ -1195,7 +1252,10 @@ fn navigator(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     .items_center()
                     .justify_center()
                     .when(width > px(0.) && height > px(0.), |slot| {
-                        slot.child(frame.w(width).h(height).flex_shrink_0())
+                        slot.child(crate::touch_regions::pen_control(
+                            frame.w(width).h(height).flex_shrink_0(),
+                            &pen_scroll,
+                        ))
                     })
             })
             .flex_1()

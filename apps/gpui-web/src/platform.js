@@ -54,6 +54,147 @@ export function publish_protected_touch_bounds(width, height, edges) {
   window.dispatchEvent(new CustomEvent("nyati-palm-regions", { detail }));
 }
 
+// GPUI maps pen to mouse, so defer its press only on a registered scrollport.
+export function install_pen_scroll(route) {
+  let active;
+  const replayed = new WeakSet();
+  const options = { capture: true, passive: false };
+  const swallow = (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  const position = (canvas, event) => {
+    const { left, top } = canvas.getBoundingClientRect();
+    return [event.clientX - left, event.clientY - top];
+  };
+  const replay = (canvas, original) => {
+    const event = new PointerEvent(original.type, {
+      bubbles: true, cancelable: true,
+      pointerId: original.pointerId, pointerType: "pen", isPrimary: true,
+      clientX: original.clientX, clientY: original.clientY,
+      button: original.button, buttons: original.buttons, pressure: original.pressure,
+      altKey: original.altKey, ctrlKey: original.ctrlKey,
+      shiftKey: original.shiftKey, metaKey: original.metaKey,
+    });
+    replayed.add(event);
+    canvas.dispatchEvent(event);
+  };
+  const cancel = () => {
+    if (!active) return;
+    route(3, active.down.pointerId, 0, 0);
+    active = undefined;
+  };
+
+  window.addEventListener("pointerdown", (event) => {
+    const canvas = event.target;
+    if (active || replayed.has(event) || event.pointerType !== "pen" ||
+        !event.isPrimary || event.button !== 0 || !canvas.matches?.("body > canvas")) return;
+    if (!route(0, event.pointerId, ...position(canvas, event))) return;
+    active = { canvas, down: event };
+    swallow(event);
+    // Synthetic PointerEvents lack an active browser pointer; real Pencil
+    // contacts (including ones that leave the iframe) stay with this canvas.
+    try { canvas.setPointerCapture(event.pointerId); } catch {}
+  }, options);
+
+  for (const phase of ["pointermove", "pointerup", "pointercancel", "lostpointercapture"]) {
+    window.addEventListener(phase, (event) => {
+      if (!active || replayed.has(event) || event.pointerType !== "pen" ||
+          event.pointerId !== active.down.pointerId) return;
+      swallow(event);
+      const { canvas, down } = active;
+      if (phase === "pointermove") {
+        route(1, event.pointerId, ...position(canvas, event));
+      } else if (phase === "pointerup") {
+        active = undefined;
+        if (route(2, event.pointerId, ...position(canvas, event)) === 2) {
+          replay(canvas, down);
+          replay(canvas, event);
+        }
+      } else {
+        cancel();
+      }
+    }, options);
+  }
+  window.addEventListener("blur", cancel);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) cancel();
+  });
+  installHtmlPenScroll();
+}
+
+function installHtmlPenScroll() {
+  let active;
+  let suppressClick;
+  const options = { capture: true, passive: false };
+  const cancel = () => { active = undefined; };
+  const isPen = (event) => event.pointerType === "pen" && event.isPrimary;
+  const isScrollable = (overflow) => overflow === "auto" || overflow === "scroll";
+
+  window.addEventListener("pointerdown", (event) => {
+    if (!isPen(event) || event.button !== 0) return;
+    cancel();
+    suppressClick = undefined;
+    const target = event.target;
+    if (!target.closest?.("dialog, #integration") ||
+        target.closest("input, textarea, select, [contenteditable], [draggable=true]")) return;
+    for (const port of event.composedPath()) {
+      if (!(port instanceof HTMLElement)) break;
+      const style = getComputedStyle(port);
+      const x = isScrollable(style.overflowX) && port.scrollWidth > port.clientWidth;
+      const y = isScrollable(style.overflowY) && port.scrollHeight > port.clientHeight;
+      if (!x && !y) continue;
+      active = { port, id: event.pointerId, x, y, startX: event.clientX, startY: event.clientY };
+      break;
+    }
+  }, options);
+
+  for (const phase of ["pointermove", "pointerup"]) {
+    window.addEventListener(phase, (event) => {
+      if (!active || !isPen(event) || event.pointerId !== active.id) return;
+      const { port, x, y, startX, startY } = active;
+      const dx = event.clientX - startX, dy = event.clientY - startY;
+      if (Math.max(Math.abs(dx), Math.abs(dy)) >= 5) suppressClick = active.id;
+      let axis = active.axis;
+      if (!axis) {
+        if (x && Math.abs(dx) >= 5 && (!y || Math.abs(dx) >= Math.abs(dy))) axis = "x";
+        else if (y && Math.abs(dy) >= 5) axis = "y";
+        if (axis && phase === "pointermove") {
+          // HTML buttons keep real, trusted taps. Only a drag takes capture
+          // away from a button so its release cannot activate the button.
+          try { port.setPointerCapture(event.pointerId); } catch {}
+        }
+      }
+      if (axis && port.isConnected) {
+        if (axis === "x") port.scrollLeft += dx - (active.dx ?? 0);
+        else port.scrollTop += dy - (active.dy ?? 0);
+        active.axis = axis;
+        active.dx = dx;
+        active.dy = dy;
+        event.preventDefault();
+      }
+      if (phase === "pointerup") cancel();
+    }, options);
+  }
+
+  window.addEventListener("click", (event) => {
+    if (isPen(event) && event.pointerId === suppressClick) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      suppressClick = undefined;
+    }
+  }, options);
+  for (const phase of ["pointercancel", "lostpointercapture"]) {
+    window.addEventListener(phase, (event) => {
+      if (!active || !isPen(event) || event.pointerId !== active.id) return;
+      // Transferring implicit capture from a button to its scrollport also
+      // emits lostpointercapture on that button.
+      if (phase === "pointercancel" || !active.port.hasPointerCapture(active.id)) cancel();
+    }, options);
+  }
+  window.addEventListener("blur", cancel);
+}
+
 export function show_canvas(visible) {
   if (slot.hasAttribute("data-hidden") === !visible) return;
   if (!visible) slot.querySelector("canvas")?.dispatchEvent(new Event("nyati-hide-canvas"));

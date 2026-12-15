@@ -19,7 +19,7 @@ use nyatidraw_api::{
     CanvasSpec, EditCommand, EditorCommand, LayerId, ProjectCommand, Revision, TransformCommand,
     TransformScaleMode, UiProjection,
 };
-use nyatidraw_editor_gpui::{EditorHost, EditorView, FileAction};
+use nyatidraw_editor_gpui::{EditorHost, EditorView, FileAction, PenScroll};
 use nyatidraw_editor_ui::layout_store::PanelHeights;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{Foundation::HWND, System::Threading::DETACHED_PROCESS};
@@ -476,7 +476,8 @@ impl EditorHost for WindowsHost {
     fn brush_preview(&self, projection: &UiProjection) -> Result<Arc<str>, String> {
         nyatidraw_editor_ui::brush_preview::render(
             crate::native_canvas::preset_for_ui_preview(projection),
-            projection.drawing_tool,
+            projection,
+            self.ink.pressure_preset(),
         )
     }
     fn recent_projects(&self) -> Vec<String> {
@@ -498,6 +499,9 @@ impl EditorHost for WindowsHost {
         launch_drawing(&path, None)
     }
 
+    fn pen_scroll(&self) -> &PenScroll {
+        self.canvas.pen_scroll()
+    }
     fn input_mode(&self) -> nyatidraw_input::CanvasInputMode {
         self.ink.canvas_input_mode()
     }

@@ -138,8 +138,8 @@ fn shade_dab(input: VertexOutput) -> vec4<f32> {
     let distance2 = dot(offset, offset);
     let outer = input.radius_px + 1.0;
     if distance2 > outer * outer { discard; }
-    let inner = input.radius_px - 1.0;
-    if input.hardness >= 1.0 && inner > 0.0 && distance2 < inner * inner {
+    let inner = input.radius_px * input.hardness - 1.0;
+    if inner > 0.0 && distance2 < inner * inner {
         return vec4<f32>(brush_color.rgb, brush_color.a * input.opacity * selected);
     }
     let pixel_origin = input.position.xy - vec2<f32>(0.5, 0.5);

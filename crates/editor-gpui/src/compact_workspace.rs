@@ -164,6 +164,13 @@ impl EditorView {
             Page::More => self.compact_more(window, cx),
             Page::Canvas => unreachable!(),
         };
+        let sheet = div().id("compact-sheet").flex_1().min_h_0().child(content);
+        let sheet = if matches!(page, Page::Panel(_)) {
+            sheet.into_any_element()
+        } else {
+            let scroll = self.pen_scroll_target("compact-sheet");
+            scroll.vertical(sheet.overflow_y_scroll().track_scroll(scroll.handle()))
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -171,14 +178,7 @@ impl EditorView {
             .flex_col()
             .bg(rgb(crate::theme::COMPACT_SHEET))
             .child(header)
-            .child(
-                div()
-                    .id("compact-sheet")
-                    .flex_1()
-                    .min_h_0()
-                    .when(!matches!(page, Page::Panel(_)), |d| d.overflow_y_scroll())
-                    .child(content),
-            )
+            .child(sheet)
     }
 
     fn compact_more(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {

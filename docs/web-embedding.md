@@ -82,7 +82,7 @@ const options = {
 | `exportFormat` | `png` 또는 `webp` (무손실, 알파 보존) | `png` |
 | `animation` | `exportFormat: "webp"`에서 `true`이면 여러 프레임이 있는 문서는 움직이는 WebP로 받는다. 한 프레임이면 정지 WebP다. | `false` (선택 프레임만) |
 | `tool` | `pen`, `pencil2h`, `pencil2b`, `brush`, `eraser` | `pen` |
-| `size` | 0.1–400px (연필 0.1–200px); 가장 가까운 0.1px로 반올림 | 10 |
+| `size` | 0.1–2000px (연필 0.1–200px); 가장 가까운 0.1px로 반올림 | 10 |
 | `color` | `#RRGGBB` | `#000000` |
 | `opacity` | 0.01–1 | 1 |
 | `ui` | 아래 키 각각 boolean | 모두 `true` |

@@ -88,6 +88,7 @@ impl EditorView {
         if !menu.recent.is_empty() {
             let recent = menu.recent.clone();
             let view = cx.weak_entity();
+            let pen = self.host.pen_scroll().clone();
             let dropdown = menu_button("최근 그림 ▾", true)
                 .accessibility_label("최근 그림")
                 .on_click(|event, window, cx| {
@@ -95,7 +96,8 @@ impl EditorView {
                         window.dispatch_action(Box::new(Confirm { secondary: false }), cx);
                     }
                 })
-                .dropdown_menu(move |popup, _, _| {
+                .dropdown_menu(move |popup, _, cx| {
+                    pen.block_stock_popup(cx);
                     let mut popup = popup.min_w(width).max_w(width).scrollable(true);
                     for (index, path) in recent.iter().enumerate() {
                         let row = PopupMenuItem::new(recent_label(path, &recent));

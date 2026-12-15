@@ -11,7 +11,7 @@ Procreate, Clip Studio Paint(CSP), Krita, MyPaint/libmypaint와 보조 비교 �
 Fresco의 공식 문서·공개 소스를 비교한다. Procreate는 iPad 드로잉 앱의 주요 참고 대상으로
 포함한다. 목적은 외부 엔진을 가져오는 것이 아니라 표현 원리를 비교하여 NyatiDraw
 자체 엔진의 설계에 참고하는 것이다. 외부 엔진 채택, 코드 복사, C FFI 연결은 하지 않는다.
-필수 템플릿은 **2H 샤프펜슬과 2B 연필**이며, 다양한 Brush 가족 템플릿은 후속이다.
+[Krita의 기본 프리셋](https://docs.krita.org/en/reference_manual/krita_4_preset_bundle.html)은 펜의 굵기와 농도, 단단한 지우개와 부드러운 지우개를 용도별로 구분한다. [Procreate의 Brush Studio](https://help.procreate.com/procreate/handbook/brushes/brush-studio-settings)는 압력이 크기·불투명도·흐름에 미치는 영향을 따로 조절한다. NyatiDraw도 가볍게 대면 흐릿하게 그어지는 잉크 펜과, 가벼운 접촉부터 흑연 흔적을 내는 2H·2B를 구분한다. 채색은 하드 브러시로 시작하고, 소프트 브러시는 가장자리를 흐리되 최대 압력에서 중심까지 반투명하게 만들지 않는다. 지우개는 두 경도를 모두 제공한다. 이미 놓인 색을 끄는 문지르기와 인접 색을 섞는 흐리기는 전경색을 찍는 붓과 구분한다.
 현재 우선순위는 W0~W5의 기본 그림 작업이다.
 
 NyatiDraw에는 이미 입력 평가, dab 생성, CPU/GPU 그리기, 저장 재생을 구분하는 기반이 있다.

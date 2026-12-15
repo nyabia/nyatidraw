@@ -1067,6 +1067,8 @@ pub fn preflight_stroke_decode(bytes: &[u8], max_affected_tiles: usize) -> Resul
     decoder.finish()
 }
 
+const IMPORT_RASTER_WORK: f64 = 134_217_728.0;
+
 struct StrokeReplayBudget {
     preset: BrushPreset,
     radius: f64,
@@ -1074,6 +1076,10 @@ struct StrokeReplayBudget {
     max: Point,
     previous: Option<StylusSample>,
     estimated_dabs: f64,
+    wide: Option<(
+        nyatidraw_brush::RoundBrushStroke,
+        Vec<nyatidraw_brush::BrushDab>,
+    )>,
     max_tiles: u32,
 }
 
@@ -1081,7 +1087,7 @@ impl StrokeReplayBudget {
     fn new(preset: BrushPreset, max_tiles: u32) -> Result<Self, WireError> {
         if !matches!(
             preset.engine_version,
-            1..=nyatidraw_brush::PENCIL_ENGINE_VERSION
+            1..=nyatidraw_brush::MAX_BRUSH_ENGINE_VERSION
         ) || !preset.size_px.is_finite()
             || !preset.spacing_ratio.is_finite()
         {
@@ -1101,6 +1107,7 @@ impl StrokeReplayBudget {
             },
             previous: None,
             estimated_dabs: if preset.engine_version >= 4 { 2.0 } else { 1.0 },
+            wide: None,
             max_tiles,
         })
     }
@@ -1129,7 +1136,43 @@ impl StrokeReplayBudget {
                 "stroke samples exceed import tile budget",
             ));
         }
-        if let Some(previous) = self.previous {
+        let dab_edge = (self.radius * 2.0).ceil() + 2.0;
+        if self.preset.engine_version == nyatidraw_brush::WIDE_ROUND_ENGINE_VERSION {
+            // A broad stamp spans many tiles. Counting one for every input
+            // packet would reject even short, slowly drawn strokes on reopen.
+            let mut evaluator = nyatidraw_brush::RoundBrushEvaluator::default();
+            if let Some((token, scratch)) = &mut self.wide {
+                scratch.clear();
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let max_dabs = (IMPORT_RASTER_WORK / (dab_edge * dab_edge)).min(65_536.0) as u64;
+                evaluator.push_live(
+                    token,
+                    &[sample],
+                    scratch,
+                    nyatidraw_brush::LiveDabLimits {
+                        per_segment: max_dabs,
+                        per_stroke: max_dabs,
+                    },
+                );
+                if token.is_discontinuous() {
+                    return Err(WireError::InvalidData(
+                        "wide stroke replay exceeds dab budget",
+                    ));
+                }
+                self.estimated_dabs +=
+                    f64::from(u32::try_from(scratch.len()).expect("bounded dabs"));
+            } else {
+                let mut scratch = Vec::new();
+                let token = nyatidraw_brush::begin_round_stroke(
+                    &mut evaluator,
+                    &self.preset,
+                    sample,
+                    &mut scratch,
+                );
+                self.wide = Some((token, scratch));
+                self.estimated_dabs = 1.0;
+            }
+        } else if let Some(previous) = self.previous {
             let distance = (point.x - previous.position_document.x)
                 .hypot(point.y - previous.position_document.y);
             let spacing = f64::from(nyatidraw_brush::segment_spacing_px(
@@ -1140,9 +1183,8 @@ impl StrokeReplayBudget {
             self.estimated_dabs += (distance / spacing).ceil() + 1.0;
         }
         self.previous = Some(sample);
-        let dab_edge = (self.radius * 2.0).ceil() + 2.0;
         if self.estimated_dabs > 65_536.0
-            || self.estimated_dabs * dab_edge * dab_edge > 134_217_728.0
+            || self.estimated_dabs * dab_edge * dab_edge > IMPORT_RASTER_WORK
             || self.estimated_dabs * tile_area > 16_777_216.0
         {
             return Err(WireError::InvalidData(
@@ -1382,7 +1424,7 @@ fn decode_brush_preset(decoder: &mut Decoder<'_>) -> Result<BrushPreset, WireErr
     };
     if !matches!(
         preset.engine_version,
-        1..=nyatidraw_brush::PENCIL_ENGINE_VERSION
+        1..=nyatidraw_brush::MAX_BRUSH_ENGINE_VERSION
     ) {
         return Err(WireError::InvalidData("unsupported brush engine version"));
     }
@@ -1929,7 +1971,7 @@ mod project_head_compatibility_tests {
             eraser: false,
             viewport_revision: 0,
         };
-        for engine_version in 1..=nyatidraw_brush::PENCIL_ENGINE_VERSION {
+        for engine_version in 1..=nyatidraw_brush::MAX_BRUSH_ENGINE_VERSION {
             let preset = if nyatidraw_brush::pencil_grain_version(engine_version).is_some() {
                 BrushPreset {
                     engine_version,
@@ -1945,6 +1987,28 @@ mod project_head_compatibility_tests {
             };
             let ordinary = stroke_budget_payload(preset, &[sample]);
             assert_eq!(preflight_stroke_decode(&ordinary, 1_024), Ok(()));
+            if engine_version == nyatidraw_brush::WIDE_ROUND_ENGINE_VERSION {
+                let wide = BrushPreset {
+                    size_px: 2_000.0,
+                    spacing_ratio: 0.18,
+                    ..preset
+                };
+                let stream: Vec<_> = (0..96)
+                    .map(|x| StylusSample {
+                        position_document: Point {
+                            x: f64::from(x) * 4.0,
+                            y: 4.0,
+                        },
+                        pressure: if x == 0 { 0.0 } else { 1.0 },
+                        ..sample
+                    })
+                    .collect();
+                assert_eq!(
+                    preflight_stroke_decode(&stroke_budget_payload(wide, &stream), 1_024),
+                    Ok(()),
+                    "recorded input count must not be mistaken for actual wide dabs",
+                );
+            }
             for x in [f64::NAN, f64::INFINITY, 1.0e30] {
                 let distant = StylusSample {
                     position_document: Point { x, y: 4.0 },

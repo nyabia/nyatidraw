@@ -1,6 +1,6 @@
 use crate::layout_store::PANELS;
 use nyatidraw_api::{DockAxis, DockLayoutError, DockNode, DockTree, PanelKind};
-const MAGIC: &[u8; 8] = b"NYDOCK03";
+const MAGIC: &[u8; 8] = b"NYDOCK04";
 const MAX_BYTES: usize = 4096;
 
 /// # Panics
@@ -92,7 +92,8 @@ pub fn decode(bytes: &[u8]) -> Result<DockTree, DockLayoutError> {
     }
     let legacy = bytes.starts_with(b"NYDOCK01");
     let combined_brush = legacy || bytes.starts_with(b"NYDOCK02");
-    if bytes.len() > MAX_BYTES || !(bytes.starts_with(MAGIC) || combined_brush) {
+    let pre_rail = combined_brush || bytes.starts_with(b"NYDOCK03");
+    if bytes.len() > MAX_BYTES || !(bytes.starts_with(MAGIC) || pre_rail) {
         return Err(DockLayoutError::CorruptPayload);
     }
     let mut remaining = &bytes[MAGIC.len()..];
@@ -134,5 +135,36 @@ pub fn decode(bytes: &[u8]) -> Result<DockTree, DockLayoutError> {
         }
         root = expand(root);
     }
-    DockTree::with_top(root, top)
+    let tree = DockTree::with_top(root, top)?;
+    Ok(if pre_rail {
+        tree.migrate_legacy_default()
+    } else {
+        tree
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_does_not_overwrite_saved_workspace_customizations() {
+        let old_default = b"NYDOCK03\x03\x07\x08\x09\
+            \x02\x00\x1e\x00\x00\x01\
+            \x02\x00\x50\x00\x02\x01\x5e\x01\x00\x04\x02\x01\x90\x01\x00\x0a\x00\x0b\
+            \x02\x00\x34\x03\x00\x00\x02\x01\xfa\x00\x00\x02\
+            \x02\x01\x4a\x01\x00\x05\x01\x00\x02\x03\x06";
+        assert_eq!(decode(old_default), Ok(DockTree::safe_default()));
+
+        let mut resized = *old_default;
+        resized[14] = 31;
+        assert_eq!(&encode(&decode(&resized).unwrap())[8..], &resized[8..]);
+
+        let mut intentionally_restored = *old_default;
+        intentionally_restored[..8].copy_from_slice(MAGIC);
+        assert_eq!(
+            encode(&decode(&intentionally_restored).unwrap()).as_slice(),
+            &intentionally_restored
+        );
+    }
 }

@@ -121,6 +121,7 @@ impl WebTool {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushSettings {
     pub mode: BrushMode,
+    pub legacy_tip: bool,
     pub size_px: f32,
     pub opacity: f32,
     pub hardness: f32,
@@ -133,33 +134,42 @@ pub struct BrushSettings {
 
 impl BrushSettings {
     #[must_use]
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn for_tool(tool: WebTool) -> Self {
-        let preset = tool.preset();
+        let settings = nyatidraw_api::BrushSettings::for_tool(tool.drawing_tool());
+        Self::from_protocol(
+            match tool {
+                WebTool::Pencil2H => 20,
+                WebTool::Pen => 100,
+                _ => 50,
+            },
+            u16::MAX,
+            settings,
+        )
+    }
+
+    #[must_use]
+    pub fn from_protocol(
+        size_tenths: u16,
+        opacity_u16: u16,
+        settings: nyatidraw_api::BrushSettings,
+    ) -> Self {
         Self {
-            mode: if tool == WebTool::SoftBrush {
-                BrushMode::Coloring
-            } else {
-                BrushMode::Soft
-            },
-            size_px: if tool == WebTool::Pen {
-                10.0
-            } else {
-                preset.size_px
-            },
-            opacity: preset.opacity,
-            hardness: preset.hardness,
-            size_pressure: preset.size_pressure,
-            opacity_pressure: preset.opacity_pressure,
-            size_minimum_u16: 0,
-            opacity_minimum_u16: 0,
-            smoothing: 0,
+            mode: settings.mode,
+            legacy_tip: settings.legacy_tip,
+            size_px: f32::from(size_tenths) / 10.0,
+            opacity: f32::from(opacity_u16) / f32::from(u16::MAX),
+            hardness: f32::from(settings.hardness_u16) / f32::from(u16::MAX),
+            size_pressure: settings.size_pressure,
+            opacity_pressure: settings.opacity_pressure,
+            size_minimum_u16: settings.size_minimum_u16,
+            opacity_minimum_u16: settings.opacity_minimum_u16,
+            smoothing: settings.smoothing,
         }
     }
 
     fn validate(self, tool: WebTool) -> Result<Self, WebError> {
         let max_px = f32::from(tool.drawing_tool().max_size_tenths()) / 10.0;
-        if (self.mode == BrushMode::Coloring && tool != WebTool::SoftBrush)
+        if !self.mode.is_valid_for(tool.drawing_tool())
             || !(0.1..=max_px).contains(&self.size_px)
             || !self.opacity.is_finite()
             || !(0.0..=1.0).contains(&self.opacity)

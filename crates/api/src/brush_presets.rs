@@ -58,7 +58,7 @@ impl BrushPresetValues {
         ) && (1..=self.tool.max_size_tenths()).contains(&self.size_tenths)
             && self.opacity_u16 > 0
             && self.settings.smoothing <= 100
-            && (self.tool == DrawingTool::Brush || self.settings.mode == BrushMode::Soft)
+            && self.settings.mode.is_valid_for(self.tool)
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,7 +122,7 @@ pub fn edit_brush_presets(
 }
 #[must_use]
 pub fn encode_brush_presets(presets: &[NamedBrushPreset]) -> Vec<u8> {
-    let mut bytes = b"NYBRSH02".to_vec();
+    let mut bytes = b"NYBRSH03".to_vec();
     bytes.push(u8::try_from(presets.len()).unwrap_or(u8::MAX));
     for preset in presets {
         bytes.extend_from_slice(&preset.name.0);
@@ -142,7 +142,8 @@ pub fn encode_brush_presets(presets: &[NamedBrushPreset]) -> Vec<u8> {
         bytes.push(
             u8::from(value.settings.size_pressure)
                 | (u8::from(value.settings.opacity_pressure) << 1)
-                | (u8::from(value.settings.mode == BrushMode::Coloring) << 2),
+                | (value.settings.mode.tag() << 2)
+                | (u8::from(value.settings.legacy_tip) << 4),
         );
         bytes.extend_from_slice(&value.settings.size_minimum_u16.to_le_bytes());
         bytes.extend_from_slice(&value.settings.opacity_minimum_u16.to_le_bytes());
@@ -157,9 +158,10 @@ pub fn decode_brush_presets(bytes: &[u8]) -> Option<Vec<NamedBrushPreset>> {
     if bytes.len() < 9 || bytes.len() > BRUSH_PRESETS_MAX_BYTES {
         return None;
     }
-    let has_mode = match &bytes[..8] {
-        b"NYBRSH01" => false,
-        b"NYBRSH02" => true,
+    let max_flags = match &bytes[..8] {
+        b"NYBRSH01" => 3,
+        b"NYBRSH02" => 7,
+        b"NYBRSH03" => 31,
         _ => return None,
     };
     let count = usize::from(bytes[8]);
@@ -187,12 +189,8 @@ pub fn decode_brush_presets(bytes: &[u8]) -> Option<Vec<NamedBrushPreset>> {
             _ => return None,
         };
         let number = |i| u16::from_le_bytes([record[i], record[i + 1]]);
-        let max_flags = if has_mode && tool == DrawingTool::Brush {
-            7
-        } else {
-            3
-        };
-        if record[102] > max_flags {
+        let flags = record[102];
+        if flags > max_flags {
             return None;
         }
         let values = BrushPresetValues {
@@ -201,13 +199,10 @@ pub fn decode_brush_presets(bytes: &[u8]) -> Option<Vec<NamedBrushPreset>> {
             size_tenths: number(98),
             opacity_u16: number(100),
             settings: BrushSettings {
-                mode: if record[102] & 4 != 0 {
-                    BrushMode::Coloring
-                } else {
-                    BrushMode::Soft
-                },
-                size_pressure: record[102] & 1 != 0,
-                opacity_pressure: record[102] & 2 != 0,
+                mode: BrushMode::from_tag((flags >> 2) & 3)?,
+                legacy_tip: max_flags < 31 || flags & 16 != 0,
+                size_pressure: flags & 1 != 0,
+                opacity_pressure: flags & 2 != 0,
                 size_minimum_u16: number(103),
                 opacity_minimum_u16: number(105),
                 hardness_u16: number(107),
@@ -235,6 +230,8 @@ mod tests {
             (DrawingTool::Pen, PencilTemplate::Graphite2B),
             (DrawingTool::Brush, PencilTemplate::Mechanical2H),
             (DrawingTool::Eraser, PencilTemplate::Mechanical2H),
+            (DrawingTool::Brush, PencilTemplate::Mechanical2H),
+            (DrawingTool::Brush, PencilTemplate::Mechanical2H),
         ]
         .into_iter()
         .enumerate()
@@ -242,10 +239,15 @@ mod tests {
             let values = BrushPresetValues {
                 tool,
                 pencil_template,
-                size_tenths: 173,
+                size_tenths: if index >= 5 { 20_000 } else { 173 },
                 opacity_u16: 42_123,
                 settings: BrushSettings {
-                    mode: BrushSettings::for_tool(tool).mode,
+                    mode: match index {
+                        5 => BrushMode::Smudge,
+                        6 => BrushMode::Blur,
+                        _ => BrushSettings::for_tool(tool).mode,
+                    },
+                    legacy_tip: index < 5,
                     size_pressure: true,
                     opacity_pressure: false,
                     size_minimum_u16: 923,
@@ -265,15 +267,21 @@ mod tests {
         }
         let encoded = encode_brush_presets(&presets);
         assert_eq!(decode_brush_presets(&encoded), Some(presets.clone()));
-        let mut legacy = encoded.clone();
+        let mut legacy = encoded[..9 + 5 * 110].to_vec();
+        legacy[8] = 5;
+        legacy[..8].copy_from_slice(b"NYBRSH02");
+        let mut legacy_presets = presets[..5].to_vec();
+        for record in legacy[9..].chunks_exact_mut(110) {
+            record[102] &= 7;
+        }
+        assert_eq!(decode_brush_presets(&legacy), Some(legacy_presets.clone()));
         legacy[..8].copy_from_slice(b"NYBRSH01");
-        let mut legacy_presets = presets.clone();
         for (record, preset) in legacy[9..].chunks_exact_mut(110).zip(&mut legacy_presets) {
             record[102] &= 3;
             preset.values.settings.mode = BrushMode::Soft;
         }
         assert_eq!(decode_brush_presets(&legacy), Some(legacy_presets));
-        for (offset, value) in [(0, b'X'), (8, 65), (109, 0), (111, 4), (118, 101)] {
+        for (offset, value) in [(0, b'X'), (8, 65), (109, 0), (111, 9), (118, 101)] {
             let mut corrupt = encoded.clone();
             corrupt[offset] = value;
             if offset == 109 {

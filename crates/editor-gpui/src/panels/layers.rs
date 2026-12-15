@@ -413,16 +413,17 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
             .as_ref()
             .filter(|rename| rename.node == id)
         {
-            row_control(
-                "layer-rename-control",
-                Input::new(&rename.input)
-                    .small()
-                    .w_full()
-                    .h(px(24.))
-                    .aria_label(format!("{} 이름 변경", layer.name)),
+            ui.view.pen_native(
+                row_control(
+                    "layer-rename-control",
+                    Input::new(&rename.input)
+                        .small()
+                        .w_full()
+                        .h(px(24.))
+                        .aria_label(format!("{} 이름 변경", layer.name)),
+                )
+                .w_full(),
             )
-            .w_full()
-            .into_any_element()
         } else {
             let name_focus = focus.focus.clone();
             compact_ghost_button("layer-name")
@@ -652,26 +653,28 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 .filter(|(node, _)| *node == id)
                 .map(|(_, position)| position);
             line = line
-                .child(row_control(
-                    "drag-control",
-                    div()
-                        .id("move-layer")
-                        .cursor_move()
-                        .flex_shrink_0()
-                        .w(px(16.))
-                        .h(px(26.))
-                        .flex()
-                        .items_center()
-                        .child(icon(IconName::GripVertical))
-                        .on_drag(
-                            LayerDrag {
-                                node: id,
-                                revision: based_on,
-                                label: layer.name.clone(),
-                            },
-                            |drag, _, _, cx| cx.new(|_| drag.clone()),
-                        ),
-                ))
+                .child(
+                    ui.view.pen_native(row_control(
+                        "drag-control",
+                        div()
+                            .id("move-layer")
+                            .cursor_move()
+                            .flex_shrink_0()
+                            .w(px(16.))
+                            .h(px(26.))
+                            .flex()
+                            .items_center()
+                            .child(icon(IconName::GripVertical))
+                            .on_drag(
+                                LayerDrag {
+                                    node: id,
+                                    revision: based_on,
+                                    label: layer.name.clone(),
+                                },
+                                |drag, _, _, cx| cx.new(|_| drag.clone()),
+                            ),
+                    )),
+                )
                 .drag_over::<LayerDrag>(move |style, _, _, _| {
                     let style = style.border_color(rgb(0x71aee1));
                     match hint {
@@ -728,13 +731,17 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
         .layer_interaction
         .rows
         .retain(|_, row| row.rendered);
+    let scroll = ui.view.pen_scroll_target("layer-list");
     panel.child(
-        div()
-            .id("layer-list")
-            .flex_1()
-            .min_h(px(42.))
-            .overflow_y_scroll()
-            .child(list),
+        scroll.vertical(
+            div()
+                .id("layer-list")
+                .flex_1()
+                .min_h(px(42.))
+                .overflow_y_scroll()
+                .track_scroll(scroll.handle())
+                .child(list),
+        ),
     )
 }
 
@@ -756,7 +763,8 @@ fn style_controls(ui: &mut PanelUi, p: &UiProjection, l: &LayerProjection) -> Di
         )
         .accessibility_label("합성 모드")
         .disabled(!enabled)
-        .dropdown_menu(move |mut menu, _, _| {
+        .dropdown_menu(move |mut menu, _, cx| {
+            host.pen_scroll().block_stock_popup(cx);
             for (label, mode) in modes {
                 let cmd = EditorCommand::Layer(LayerCommand::SetBlendMode {
                     node: id,

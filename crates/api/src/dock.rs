@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
-const MIN_SPLIT_PER_MILLE: u16 = 20;
-const MAX_SPLIT_PER_MILLE: u16 = 980;
+const MIN_SPLIT_PER_MILLE: u16 = 1;
+const MAX_SPLIT_PER_MILLE: u16 = 999;
 const MAX_DOCK_DEPTH: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -156,37 +156,68 @@ impl DockTree {
 
     #[must_use]
     pub fn safe_default() -> Self {
-        let root = DockNode::Split {
+        let brush_column = DockNode::Split {
+            axis: DockAxis::Vertical,
+            first_per_mille: 240,
+            first: Box::new(DockNode::Panel(PanelKind::Brush)),
+            second: Box::new(DockNode::Panel(PanelKind::ToolProperties)),
+        };
+        Self::default_with_brush_column(brush_column, true)
+    }
+
+    /// Replace the exact pre-rail default, not layouts with custom splits, tabs, or toolbars.
+    #[must_use]
+    pub fn migrate_legacy_default(self) -> Self {
+        let combined_column = Self::brush_stack(DockNode::Panel(PanelKind::Brush));
+        if self == Self::default_with_brush_column(combined_column, false) {
+            Self::safe_default()
+        } else {
+            self
+        }
+    }
+
+    fn default_with_brush_column(brush_column: DockNode, size_rail: bool) -> Self {
+        let workspace = DockNode::Split {
             axis: DockAxis::Horizontal,
-            first_per_mille: 30,
-            first: Box::new(DockNode::Panel(PanelKind::Tools)),
+            first_per_mille: 80,
+            first: Box::new(brush_column),
             second: Box::new(DockNode::Split {
                 axis: DockAxis::Horizontal,
-                first_per_mille: 80,
-                first: Box::new(Self::brush_stack(DockNode::Panel(PanelKind::Brush))),
+                first_per_mille: 820,
+                first: Box::new(DockNode::Panel(PanelKind::Canvas)),
                 second: Box::new(DockNode::Split {
-                    axis: DockAxis::Horizontal,
-                    first_per_mille: 820,
-                    first: Box::new(DockNode::Panel(PanelKind::Canvas)),
+                    axis: DockAxis::Vertical,
+                    first_per_mille: 250,
+                    first: Box::new(DockNode::Panel(PanelKind::Navigator)),
                     second: Box::new(DockNode::Split {
                         axis: DockAxis::Vertical,
-                        first_per_mille: 250,
-                        first: Box::new(DockNode::Panel(PanelKind::Navigator)),
-                        second: Box::new(DockNode::Split {
-                            axis: DockAxis::Vertical,
-                            first_per_mille: 330,
-                            first: Box::new(DockNode::Panel(PanelKind::Color)),
-                            second: Box::new(DockNode::Tabs {
-                                active: 0,
-                                panels: vec![PanelKind::Layers, PanelKind::History],
-                            }),
+                        first_per_mille: 330,
+                        first: Box::new(DockNode::Panel(PanelKind::Color)),
+                        second: Box::new(DockNode::Tabs {
+                            active: 0,
+                            panels: vec![PanelKind::Layers, PanelKind::History],
                         }),
                     }),
                 }),
             }),
         };
+        let workspace = if size_rail {
+            DockNode::Split {
+                axis: DockAxis::Horizontal,
+                first_per_mille: 26,
+                first: Box::new(DockNode::Panel(PanelKind::BrushSizes)),
+                second: Box::new(workspace),
+            }
+        } else {
+            workspace
+        };
         Self {
-            root,
+            root: DockNode::Split {
+                axis: DockAxis::Horizontal,
+                first_per_mille: 30,
+                first: Box::new(DockNode::Panel(PanelKind::Tools)),
+                second: Box::new(workspace),
+            },
             top: PanelKind::TOOLBARS.to_vec(),
         }
     }
@@ -526,14 +557,14 @@ mod tests {
     fn corrupt_session_layout_recovers_to_the_complete_safe_default() {
         let corrupt = DockNode::Split {
             axis: DockAxis::Horizontal,
-            first_per_mille: 999,
+            first_per_mille: 1000,
             first: Box::new(DockNode::Panel(PanelKind::Canvas)),
             second: Box::new(DockNode::Panel(PanelKind::Canvas)),
         };
         let recovery = DockTree::recover(Ok(corrupt));
         assert_eq!(
             recovery.status,
-            DockLayoutRecoveryStatus::SafeDefault(DockLayoutError::InvalidSplitRatio(999)),
+            DockLayoutRecoveryStatus::SafeDefault(DockLayoutError::InvalidSplitRatio(1000)),
             "corrupt session geometry must never leak into the active layout"
         );
         assert_eq!(recovery.tree, DockTree::safe_default());

@@ -316,9 +316,22 @@ impl DrawingTool {
     #[must_use]
     pub const fn max_size_tenths(self) -> u16 {
         match self {
-            Self::Pen | Self::Brush | Self::Eraser => 4_000,
+            Self::Pen | Self::Brush | Self::Eraser => 20_000,
             _ => 2_000,
         }
+    }
+
+    #[must_use]
+    pub fn adjust_size_steps(self, mut size: u16, steps: i8) -> u16 {
+        for _ in 0..steps.unsigned_abs() {
+            size = if steps > 0 {
+                size.saturating_add((size / 10).max(1))
+                    .min(self.max_size_tenths())
+            } else {
+                size.saturating_sub((size / 11).max(1)).max(1)
+            };
+        }
+        size
     }
 
     #[must_use]
@@ -399,14 +412,51 @@ impl Default for EditSettings {
 pub enum BrushMode {
     Soft,
     Coloring,
+    Smudge,
+    Blur,
+}
+
+impl BrushMode {
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Soft => 0,
+            Self::Coloring => 1,
+            Self::Smudge => 2,
+            Self::Blur => 3,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Soft),
+            1 => Some(Self::Coloring),
+            2 => Some(Self::Smudge),
+            3 => Some(Self::Blur),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_wet(self) -> bool {
+        matches!(self, Self::Smudge | Self::Blur)
+    }
+
+    #[must_use]
+    pub const fn is_valid_for(self, tool: DrawingTool) -> bool {
+        matches!(tool, DrawingTool::Brush) || matches!(self, Self::Soft)
+    }
 }
 
 /// Fixed-point, session-only controls for the current brush template.
 /// Ratios use the full `u16` range; no raw input or renderer state crosses UI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BrushSettings {
-    /// Applies to the Brush tool only; the soft-tip controls are retained in either mode.
+    /// Applies to the Brush tool only. Switching modes keeps the working controls.
     pub mode: BrushMode,
+    /// Old tool state and named presets retain their original tip and pressure response.
+    pub legacy_tip: bool,
     pub size_pressure: bool,
     pub opacity_pressure: bool,
     pub size_minimum_u16: u16,
@@ -417,6 +467,8 @@ pub struct BrushSettings {
 }
 
 impl BrushSettings {
+    pub const SOFT_ERASER_HARDNESS_U16: u16 = 16_384;
+
     #[must_use]
     pub const fn for_tool(tool: DrawingTool) -> Self {
         if matches!(tool, DrawingTool::Pencil) {
@@ -428,12 +480,14 @@ impl BrushSettings {
             } else {
                 BrushMode::Soft
             },
+            legacy_tip: false,
             size_pressure: true,
-            opacity_pressure: false,
+            opacity_pressure: matches!(tool, DrawingTool::Pen | DrawingTool::Brush),
             size_minimum_u16: 0,
             opacity_minimum_u16: 0,
             hardness_u16: match tool {
-                DrawingTool::Brush => 0,
+                DrawingTool::Brush => 7_864,
+                DrawingTool::Pen => 60_292,
                 _ => u16::MAX,
             },
             smoothing: 0,
@@ -444,6 +498,7 @@ impl BrushSettings {
     pub const fn for_pencil_template(_template: PencilTemplate) -> Self {
         Self {
             mode: BrushMode::Soft,
+            legacy_tip: false,
             size_pressure: true,
             opacity_pressure: true,
             size_minimum_u16: 0,
@@ -474,6 +529,10 @@ pub enum ToolCommand {
     Select(DrawingTool),
     SelectPencilTemplate(PencilTemplate),
     SelectBrushMode(BrushMode),
+    SelectInkPen,
+    SelectEraserTip {
+        soft: bool,
+    },
     CycleBrushFamily,
     CycleSelectionFamily,
     CycleFillFamily,

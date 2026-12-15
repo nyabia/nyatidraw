@@ -9,7 +9,8 @@ use crate::{
     MAX_RESIDENT_TILE_KEYS, TILE_BYTE_LEN, TileKey, TileSnapshot, WebDocument, WebError, WebTool,
 };
 
-const MAGIC: &[u8; 8] = b"NYWEB003";
+const MAGIC: &[u8; 8] = b"NYWEB004";
+const COLORING_MAGIC: &[u8; 8] = b"NYWEB003";
 const COLOR_EFFECT_MAGIC: &[u8; 8] = b"NYWEB002";
 const LEGACY_MAGIC: &[u8; 8] = b"NYWEB001";
 const CHECKSUM_BYTES: usize = 32;
@@ -20,6 +21,7 @@ impl WebDocument {
     #[must_use]
     pub fn has_portable_header(bytes: &[u8]) -> bool {
         bytes.starts_with(MAGIC)
+            || bytes.starts_with(COLORING_MAGIC)
             || bytes.starts_with(COLOR_EFFECT_MAGIC)
             || bytes.starts_with(LEGACY_MAGIC)
     }
@@ -85,6 +87,10 @@ impl WebDocument {
             reserve_payload(&mut bytes, payload.len())?;
             bytes.extend_from_slice(payload);
         }
+        for settings in self.settings {
+            bytes.extend_from_slice(&settings.size_minimum_u16.to_le_bytes());
+            bytes.extend_from_slice(&settings.opacity_minimum_u16.to_le_bytes());
+        }
         if bytes.len() + CHECKSUM_BYTES > MAX_PORTABLE_BYTES {
             return Err(WebError::LimitExceeded);
         }
@@ -107,7 +113,14 @@ impl WebDocument {
         if !Self::has_portable_header(bytes) {
             return Err(WebError::UnsupportedVersion);
         }
-        let has_mode = bytes.starts_with(MAGIC);
+        let artist_settings = bytes.starts_with(MAGIC);
+        let max_flags = if artist_settings {
+            15
+        } else if bytes.starts_with(COLORING_MAGIC) {
+            3
+        } else {
+            1
+        };
         let has_color_effect = !bytes.starts_with(LEGACY_MAGIC);
         let (payload, checksum) = bytes.split_at(bytes.len() - CHECKSUM_BYTES);
         if blake3::hash(payload).as_bytes() != checksum {
@@ -128,7 +141,7 @@ impl WebDocument {
         document.foreground = reader.array()?;
         document.background = reader.array()?;
         for (tool, settings) in WebTool::ALL.into_iter().zip(&mut document.settings) {
-            *settings = decode_settings(&mut reader, tool, has_mode)?;
+            *settings = decode_settings(&mut reader, tool, max_flags)?;
             if matches!(tool, WebTool::Pencil2H | WebTool::Pencil2B)
                 && settings.hardness.to_bits() != 1.0_f32.to_bits()
             {
@@ -167,6 +180,12 @@ impl WebDocument {
         document.artwork.active = active;
         document.next_layer_id = next;
         document.artwork.tiles = decode_tiles(&mut reader, &ids)?;
+        if artist_settings {
+            for settings in &mut document.settings {
+                settings.size_minimum_u16 = u16::from_le_bytes(reader.array()?);
+                settings.opacity_minimum_u16 = u16::from_le_bytes(reader.array()?);
+            }
+        }
         if reader.offset != reader.bytes.len() {
             return Err(WebError::InvalidPortable);
         }
@@ -179,7 +198,9 @@ fn encode_settings(bytes: &mut Vec<u8>, settings: BrushSettings) {
         put_u32(bytes, value.to_bits());
     }
     bytes.push(
-        u8::from(settings.size_pressure) | (u8::from(settings.mode == BrushMode::Coloring) << 1),
+        u8::from(settings.size_pressure)
+            | (settings.mode.tag() << 1)
+            | (u8::from(settings.legacy_tip) << 3),
     );
     bytes.push(u8::from(settings.opacity_pressure));
     bytes.push(settings.smoothing);
@@ -188,22 +209,18 @@ fn encode_settings(bytes: &mut Vec<u8>, settings: BrushSettings) {
 fn decode_settings(
     reader: &mut Reader<'_>,
     tool: WebTool,
-    has_mode: bool,
+    max_flags: u8,
 ) -> Result<BrushSettings, WebError> {
     let size_px = f32::from_bits(reader.u32()?);
     let opacity = f32::from_bits(reader.u32()?);
     let hardness = f32::from_bits(reader.u32()?);
     let flags = reader.byte()?;
-    let max_flags = if has_mode { 3 } else { 1 };
     if flags > max_flags {
         return Err(WebError::InvalidPortable);
     }
     BrushSettings {
-        mode: if flags & 2 != 0 {
-            BrushMode::Coloring
-        } else {
-            BrushMode::Soft
-        },
+        mode: BrushMode::from_tag((flags >> 1) & 3).ok_or(WebError::InvalidPortable)?,
+        legacy_tip: max_flags < 15 || flags & 8 != 0,
         size_px,
         opacity,
         hardness,

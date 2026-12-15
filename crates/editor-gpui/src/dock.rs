@@ -1,30 +1,79 @@
 use std::cell::Cell;
 
-use nyatidraw_editor_ui::layout_store::PanelHeights;
+use nyatidraw_editor_ui::layout_store::{PanelHeights, minimum_width};
 
 use super::*;
 
 const DIVIDER_WIDTH: f32 = 4.;
-const KEYBOARD_MIN_HEIGHT: f32 = 64.;
+const TAB_STRIP_HEIGHT: f32 = 29.;
+const GRIP_EXTENT: f32 = 14.;
+const HORIZONTAL_RAIL_THRESHOLD: f32 = 96.;
 
-fn stack_min_height(node: &DockNode) -> f32 {
+fn icon_rail(panel: PanelKind) -> bool {
+    matches!(panel, PanelKind::Tools | PanelKind::BrushSizes)
+}
+
+fn supports_horizontal_rail(panel: PanelKind) -> bool {
+    icon_rail(panel) || matches!(panel, PanelKind::CanvasActions | PanelKind::Viewport)
+}
+
+fn minimum_panel_height(panel: PanelKind) -> f32 {
+    if supports_horizontal_rail(panel) {
+        44.
+    } else {
+        match panel {
+            PanelKind::Layers => 168.,
+            PanelKind::Navigator => 120.,
+            PanelKind::Canvas | PanelKind::Color => 96.,
+            _ => 64.,
+        }
+    }
+}
+
+fn minimum_extent(
+    node: &DockNode,
+    measure_axis: DockAxis,
+    panel_extent: impl Fn(PanelKind) -> f32 + Copy,
+) -> f32 {
     match node {
+        DockNode::Panel(panel) => panel_extent(*panel),
+        DockNode::Tabs { panels, .. } => {
+            let (visible, extent) = panels
+                .iter()
+                .copied()
+                .map(panel_extent)
+                .filter(|&extent| extent > 0.)
+                .fold((0, 0_f32), |(count, max), extent| {
+                    (count + 1, max.max(extent))
+                });
+            if visible > 1 {
+                match measure_axis {
+                    DockAxis::Vertical => extent + TAB_STRIP_HEIGHT,
+                    DockAxis::Horizontal => extent.max(110.),
+                }
+            } else {
+                extent
+            }
+        }
         DockNode::Split {
             axis,
             first,
             second,
             ..
         } => {
-            let first = stack_min_height(first);
-            let second = stack_min_height(second);
-            if *axis == DockAxis::Vertical {
+            let first = minimum_extent(first, measure_axis, panel_extent);
+            let second = minimum_extent(second, measure_axis, panel_extent);
+            if *axis == measure_axis && first > 0. && second > 0. {
                 first + second + DIVIDER_WIDTH
             } else {
                 first.max(second)
             }
         }
-        _ => KEYBOARD_MIN_HEIGHT,
     }
+}
+
+fn stack_min_height(node: &DockNode) -> f32 {
+    minimum_extent(node, DockAxis::Vertical, minimum_panel_height)
 }
 
 fn restore_stack_heights(node: &mut DockNode, height: f32, heights: &PanelHeights) -> bool {
@@ -54,7 +103,12 @@ fn restore_stack_heights(node: &mut DockNode, height: f32, heights: &PanelHeight
             *first_per_mille = ratio;
         }
     }
-    let first_height = extent * f32::from(*first_per_mille) / 1000.;
+    let first_height = split_offset(
+        extent,
+        *first_per_mille,
+        stack_min_height(first),
+        stack_min_height(second),
+    );
     changed
         | restore_stack_heights(first, first_height, heights)
         | restore_stack_heights(second, extent - first_height, heights)
@@ -88,11 +142,7 @@ impl Render for PanelDrag {
     }
 }
 
-pub(crate) fn handle(
-    kind: PanelKind,
-    label: &'static str,
-    cx: &Context<EditorView>,
-) -> Stateful<Div> {
+fn drag_handle(kind: PanelKind, cx: &Context<EditorView>) -> Stateful<Div> {
     let view = cx.weak_entity();
     div()
         .id(("panel-handle", kind as usize))
@@ -106,6 +156,14 @@ pub(crate) fn handle(
             });
             cx.new(|_| *drag)
         })
+}
+
+pub(crate) fn handle(
+    kind: PanelKind,
+    label: &'static str,
+    cx: &Context<EditorView>,
+) -> Stateful<Div> {
+    drag_handle(kind, cx)
         .when(label != "⠿", |d| d.child(label))
         .when(label == "⠿", |d| {
             d.h(px(26.))
@@ -117,6 +175,27 @@ pub(crate) fn handle(
                     (0..4).map(|_| div().w(px(3.)).h(px(2.)).bg(rgb(crate::theme::DRAG_GRIP))),
                 )
         })
+}
+
+fn rail_handle(kind: PanelKind, horizontal_rail: bool, cx: &Context<EditorView>) -> Stateful<Div> {
+    drag_handle(kind, cx)
+        .aria_label(title(kind))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(2.))
+        .when(horizontal_rail, |d| {
+            d.w(px(GRIP_EXTENT)).h_full().flex_col()
+        })
+        .when(!horizontal_rail, |d| d.w_full().h(px(GRIP_EXTENT)))
+        .children((0..4).map(move |_| {
+            let (width, height) = if horizontal_rail { (4., 2.) } else { (2., 4.) };
+            div()
+                .w(px(width))
+                .h(px(height))
+                .bg(rgb(crate::theme::DRAG_GRIP))
+        }))
 }
 
 pub(super) fn title(panel: PanelKind) -> &'static str {
@@ -167,7 +246,7 @@ impl EditorView {
                     );
                 }
             }))
-            .child(handle(kind, "⠿", cx))
+            .child(self.pen_native(handle(kind, "⠿", cx)))
             .child(content)
     }
 
@@ -199,7 +278,11 @@ impl EditorView {
         })
     }
     pub(super) fn dock_min_width(&self, node: &DockNode, compact: bool) -> f32 {
-        let panel_width = |kind| {
+        self.dock_min_extent(node, DockAxis::Horizontal, compact)
+    }
+
+    fn dock_min_extent(&self, node: &DockNode, measure_axis: DockAxis, compact: bool) -> f32 {
+        minimum_extent(node, measure_axis, |kind| {
             if !(if compact {
                 self.visible(kind)
             } else {
@@ -207,33 +290,16 @@ impl EditorView {
             }) {
                 return 0.;
             }
-            if compact && self.compact_dock && kind == PanelKind::Canvas {
-                return 96.;
-            }
-            f32::from(nyatidraw_editor_ui::layout_store::minimum_width(
-                &DockNode::Panel(kind),
-            ))
-        };
-        match node {
-            DockNode::Panel(p) => panel_width(*p),
-            DockNode::Tabs { panels, .. } => {
-                panels.iter().copied().map(panel_width).fold(0., f32::max)
-            }
-            DockNode::Split {
-                axis,
-                first,
-                second,
-                ..
-            } => {
-                let first = self.dock_min_width(first, compact);
-                let second = self.dock_min_width(second, compact);
-                if *axis == DockAxis::Horizontal && first > 0. && second > 0. {
-                    first + second + DIVIDER_WIDTH
-                } else {
-                    first.max(second)
+            match measure_axis {
+                DockAxis::Vertical => minimum_panel_height(kind),
+                DockAxis::Horizontal
+                    if compact && self.compact_dock && kind == PanelKind::Canvas =>
+                {
+                    96.
                 }
+                DockAxis::Horizontal => f32::from(minimum_width(kind)),
             }
-        }
+        })
     }
 
     pub(super) fn compact_dock_controls(&self, cx: &mut Context<Self>) -> Div {
@@ -266,6 +332,47 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let measured = self.panels.dock_height;
+        let height = f32::from(measured.unwrap_or(window.viewport_size().height));
+        let view = cx.weak_entity();
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .children(self.legacy_height_seed(cx))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let height = bounds.size.height;
+                        if measured != Some(height) {
+                            let view = view.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    if view.panels.dock_height != Some(height) {
+                                        view.panels.dock_height = Some(height);
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(self.dock_subtree(node, id, size(width, height), window, cx))
+            .into_any_element()
+    }
+
+    fn dock_subtree(
+        &mut self,
+        node: &DockNode,
+        id: usize,
+        extent: Size<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match node {
             DockNode::Split {
                 axis,
@@ -273,13 +380,13 @@ impl EditorView {
                 first,
                 second,
             } => {
-                let min_first = self.dock_min_width(first, true);
-                let min_second = self.dock_min_width(second, true);
+                let min_first = self.dock_min_extent(first, *axis, true);
+                let min_second = self.dock_min_extent(second, *axis, true);
                 if min_first == 0. {
-                    return self.dock_node(second, id * 2 + 1, width, window, cx);
+                    return self.dock_subtree(second, id * 2 + 1, extent, window, cx);
                 }
                 if min_second == 0. {
-                    return self.dock_node(first, id * 2, width, window, cx);
+                    return self.dock_subtree(first, id * 2, extent, window, cx);
                 }
                 let horizontal = *axis == DockAxis::Horizontal;
                 let ratio = self
@@ -292,21 +399,25 @@ impl EditorView {
                     })
                     .filter(|(key, _)| *key == id)
                     .map_or(*first_per_mille, |(_, ratio)| ratio);
-                let fraction = f32::from(ratio) / 1000.;
-                let room = (width - DIVIDER_WIDTH).max(0.);
-                let left = if min_first + min_second <= room {
-                    (room * fraction).clamp(min_first, room - min_second)
+                let length = if horizontal {
+                    extent.width
                 } else {
-                    room * min_first / (min_first + min_second)
+                    extent.height
                 };
-                let (first_width, second_width) = if horizontal {
-                    (left, room - left)
+                let room = (length - DIVIDER_WIDTH).max(0.);
+                let offset = split_offset(room, ratio, min_first, min_second);
+                let (first_extent, second_extent) = if horizontal {
+                    (
+                        size(offset, extent.height),
+                        size(room - offset, extent.height),
+                    )
                 } else {
-                    (width, width)
+                    (
+                        size(extent.width, offset),
+                        size(extent.width, room - offset),
+                    )
                 };
-                let layout = Rc::new(self.projection.dock.clone());
-                let vertical_extent = (!horizontal).then(|| Rc::new(Cell::new(0.)));
-                let keyboard_extent = vertical_extent.clone();
+                let projection = self.projection.clone();
                 let divider = div()
                     .id(("split-handle", id))
                     .focusable()
@@ -329,38 +440,24 @@ impl EditorView {
                         } else {
                             12.
                         };
-                        let (extent, current, low, high, step) = if horizontal {
-                            (room, left, min_first, room - min_second, step)
-                        } else {
-                            let extent = keyboard_extent.as_ref().unwrap().get();
-                            let min = KEYBOARD_MIN_HEIGHT.min(extent / 2.);
-                            (
-                                extent,
-                                extent * fraction,
-                                min,
-                                extent - min,
-                                extent * step / 1000.,
-                            )
-                        };
+                        let high = room - min_second;
                         let next = match (horizontal, key) {
-                            (_, "home") => low,
+                            (_, "home") => min_first,
                             (_, "end") => high,
-                            (true, "left") | (false, "up") => current - step,
-                            (true, "right") | (false, "down") => current + step,
+                            (true, "left") | (false, "up") => offset - step,
+                            (true, "right") | (false, "down") => offset + step,
                             _ => return,
                         };
                         cx.stop_propagation();
-                        if extent <= 0. || low >= high {
+                        if min_first >= high {
                             return;
                         }
-                        let ratio = resize_ratio(next.clamp(low, high), extent);
+                        let ratio = resize_ratio(next.clamp(min_first, high), room);
                         view.save_split_ratio(id, ratio, None, cx);
                     }))
-                    .on_drag(SplitDrag { id, layout }, |drag, _, _, cx| {
+                    .on_drag(SplitDrag { id, projection }, |drag, _, _, cx| {
                         cx.new(|_| drag.clone())
                     });
-
-                let restore_heights = (id == 1).then(|| self.legacy_height_seed(cx)).flatten();
 
                 div()
                     .relative()
@@ -390,40 +487,25 @@ impl EditorView {
                             cx.notify();
                         }
                     }))
-                    .children(restore_heights)
-                    .children(vertical_extent.map(|height| {
-                        canvas(
-                            move |bounds, _, _| {
-                                height.set((f32::from(bounds.size.height) - DIVIDER_WIDTH).max(0.));
-                            },
-                            |_, (), _, _| {},
-                        )
-                        .absolute()
-                        .inset_0()
-                    }))
                     .child(
                         div()
-                            .when(horizontal, |d| d.w(px(first_width)).h_full())
-                            .when(!horizontal, |d| {
-                                d.w_full().min_h_0().flex_basis(px(0.)).flex_grow(fraction)
-                            })
+                            .when(horizontal, |d| d.w(px(offset)).h_full())
+                            .when(!horizontal, |d| d.w_full().h(px(offset)))
                             .flex_shrink_0()
-                            .overflow_hidden()
-                            .child(self.dock_node(first, id * 2, first_width, window, cx)),
-                    )
-                    .child(divider)
-                    .child(
-                        div()
-                            .flex_1()
-                            .when(!horizontal, |d| d.flex_grow(1. - fraction))
                             .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
-                            .child(self.dock_node(second, id * 2 + 1, second_width, window, cx)),
+                            .child(self.dock_subtree(first, id * 2, first_extent, window, cx)),
+                    )
+                    .child(divider)
+                    .child(
+                        div().flex_1().min_w_0().min_h_0().overflow_hidden().child(
+                            self.dock_subtree(second, id * 2 + 1, second_extent, window, cx),
+                        ),
                     )
                     .into_any_element()
             }
-            DockNode::Panel(p) => self.dock_panel(*p, None, window, cx),
+            DockNode::Panel(p) => self.dock_panel(*p, extent.height, None, window, cx),
             DockNode::Tabs { active, panels } => {
                 let properties = PanelKind::ToolProperties;
                 let correction_tab = self.projection.edit.color_adjustment.is_some()
@@ -436,13 +518,20 @@ impl EditorView {
                 else {
                     return div().into_any_element();
                 };
-                if panels.iter().filter(|p| self.visible(**p)).count() == 1 {
-                    return self.dock_panel(selected, None, window, cx);
-                }
+                let mut visible = panels.iter().copied().filter(|p| self.visible(*p));
+                let (Some(first_tab), Some(_)) = (visible.next(), visible.next()) else {
+                    return self.dock_panel(selected, extent.height, None, window, cx);
+                };
+                let scroll = self.pen_scroll_target(("dock-tab-scroll", first_tab as usize));
                 let mut tabs = div()
                     .id(("dock-tabs", id))
                     .flex()
-                    .flex_wrap()
+                    .flex_nowrap()
+                    .overflow_hidden()
+                    .overflow_x_scroll()
+                    .track_scroll(scroll.handle())
+                    .h(px(TAB_STRIP_HEIGHT))
+                    .flex_shrink_0()
                     .px_1()
                     .pt(px(2.))
                     .gap(px(3.))
@@ -450,58 +539,73 @@ impl EditorView {
                     .bg(rgb(crate::theme::TAB_STRIP));
                 for p in panels.iter().copied().filter(|p| self.visible(*p)) {
                     tabs = tabs.child(
-                        self.protect_panel_touch(
-                            p,
-                            handle(p, title(p), cx)
-                                .role(Role::Tab)
-                                .aria_label(title(p))
-                                .aria_selected(p == selected)
-                                .focusable()
-                                .tab_index(0)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .h(px(25.))
-                                .px(px(10.))
-                                .rounded_t(px(4.))
-                                .border_1()
-                                .border_color(rgb(crate::theme::DRAG_GRIP).opacity(0.45))
-                                .hover(|s| s.bg(rgb(crate::theme::PANEL)))
-                                .focus_visible(|s| s.border_color(rgb(crate::theme::FOREGROUND)))
-                                .when(p == selected, |d| {
-                                    d.bg(rgb(crate::theme::ACTIVE_PANEL))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .border_b_2()
-                                        .border_color(rgb(crate::theme::ACTIVE_TAB_LINE))
-                                })
-                                .when(p != selected, |tab| {
-                                    tab.on_key_down(cx.listener(
-                                        move |view, e: &KeyDownEvent, _, cx| {
-                                            if matches!(e.keystroke.key.as_str(), "enter" | "space")
-                                            {
-                                                cx.stop_propagation();
+                        self.pen_native(
+                            self.protect_panel_touch(
+                                p,
+                                handle(p, title(p), cx)
+                                    .role(Role::Tab)
+                                    .aria_label(title(p))
+                                    .aria_selected(p == selected)
+                                    .focusable()
+                                    .tab_index(0)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .items_center()
+                                    .h(px(25.))
+                                    .px(px(10.))
+                                    .rounded_t(px(4.))
+                                    .border_1()
+                                    .border_color(rgb(crate::theme::DRAG_GRIP).opacity(0.45))
+                                    .hover(|s| s.bg(rgb(crate::theme::PANEL)))
+                                    .focus_visible(|s| {
+                                        s.border_color(rgb(crate::theme::FOREGROUND))
+                                    })
+                                    .when(p == selected, |d| {
+                                        d.bg(rgb(crate::theme::ACTIVE_PANEL))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .border_b_2()
+                                            .border_color(rgb(crate::theme::ACTIVE_TAB_LINE))
+                                    })
+                                    .when(p != selected, |tab| {
+                                        tab.on_key_down(cx.listener(
+                                            move |view, e: &KeyDownEvent, _, cx| {
+                                                if matches!(
+                                                    e.keystroke.key.as_str(),
+                                                    "enter" | "space"
+                                                ) {
+                                                    cx.stop_propagation();
+                                                    view.send(
+                                                        EditorCommand::Dock(
+                                                            DockCommand::ActivatePanel(p),
+                                                        ),
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
+                                        .on_click(
+                                            cx.listener(move |view, _, _, cx| {
                                                 view.send(
                                                     EditorCommand::Dock(
                                                         DockCommand::ActivatePanel(p),
                                                     ),
                                                     cx,
-                                                );
-                                            }
-                                        },
-                                    ))
-                                    .on_click(cx.listener(
-                                        move |view, _, _, cx| {
-                                            view.send(
-                                                EditorCommand::Dock(DockCommand::ActivatePanel(p)),
-                                                cx,
-                                            )
-                                        },
-                                    ))
-                                }),
+                                                )
+                                            }),
+                                        )
+                                    }),
+                            ),
                         ),
                     );
                 }
-                self.dock_panel(selected, Some(div().child(tabs)), window, cx)
+                let tabs = crate::touch_regions::pen_scroll(
+                    tabs,
+                    &scroll,
+                    crate::PenScrollAxis::Horizontal,
+                );
+                self.dock_panel(selected, extent.height, Some(tabs), window, cx)
             }
         }
     }
@@ -561,28 +665,80 @@ impl EditorView {
     fn dock_panel(
         &mut self,
         kind: PanelKind,
-        header: Option<Div>,
+        height: f32,
+        header: Option<AnyElement>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if !self.visible(kind) {
             return div().into_any_element();
         }
+        let content_height = height
+            - if header.is_some() {
+                TAB_STRIP_HEIGHT
+            } else {
+                0.
+            };
+        let horizontal_rail =
+            supports_horizontal_rail(kind) && content_height <= HORIZONTAL_RAIL_THRESHOLD;
+        let grip_on_side = horizontal_rail && header.is_none();
+        let grip = (header.is_none() && kind != PanelKind::Canvas).then(|| {
+            let handle = if icon_rail(kind) || horizontal_rail {
+                rail_handle(kind, horizontal_rail, cx)
+            } else {
+                handle(kind, title(kind), cx).w_full().flex_shrink_0()
+            };
+            self.protect_panel_touch(kind, handle)
+        });
         let panel = if kind == PanelKind::Canvas {
             self.canvas_drawn = true;
             self.canvas_workspace(window, cx)
         } else if matches!(kind, PanelKind::CanvasActions | PanelKind::Viewport) {
-            self.toolbar(kind, false, window, cx)
+            div()
+                .flex_shrink_0()
+                .child(self.toolbar(kind, horizontal_rail, window, cx))
+                .into_any_element()
         } else {
-            panels::panel(kind, self, window, cx)
+            panels::docked_panel(kind, horizontal_rail, self, window, cx)
         };
-        let top = header.or_else(|| {
-            (kind != PanelKind::Canvas).then(|| {
-                div()
-                    .bg(rgb(crate::theme::PANEL_HEADER))
-                    .child(self.protect_panel_touch(kind, handle(kind, title(kind), cx)))
+        let body = div()
+            .id(("panel-scroll", kind as usize))
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .when(kind == PanelKind::Color, |d| {
+                d.child(self.wheel.measure_panel())
             })
-        });
+            .child(panel);
+        let body = if matches!(
+            kind,
+            PanelKind::Canvas | PanelKind::Layers | PanelKind::Navigator
+        ) {
+            body.into_any_element()
+        } else {
+            let key = if horizontal_rail {
+                "dock-panel-scroll-x"
+            } else {
+                "dock-panel-scroll-y"
+            };
+            let scroll = self.pen_scroll_target((key, kind as usize));
+            let (body, axis) = if horizontal_rail {
+                (
+                    body.flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .overflow_x_scroll(),
+                    crate::PenScrollAxis::Horizontal,
+                )
+            } else {
+                (
+                    body.flex().flex_col().overflow_hidden().overflow_y_scroll(),
+                    crate::PenScrollAxis::Vertical,
+                )
+            };
+            crate::touch_regions::pen_scroll(body.track_scroll(scroll.handle()), &scroll, axis)
+        };
         let hint = self
             .dock_hint
             .filter(|(target, _)| *target == kind)
@@ -640,21 +796,18 @@ impl EditorView {
                 .absolute()
                 .inset_0(),
             )
-            .children(top)
+            .children(header)
             .child(
                 div()
-                    .id(("panel-scroll", kind as usize))
-                    .relative()
-                    .when(kind == PanelKind::Color, |d| {
-                        d.child(self.wheel.measure_panel())
-                    })
+                    .flex()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .when(kind != PanelKind::Canvas, |d| d.overflow_y_scroll())
-                    .child(panel),
+                    .when(!grip_on_side, |d| d.flex_col())
+                    .children(grip)
+                    .child(body),
             )
-            .children(hint.map(|position| drop_marker(position, kind == PanelKind::Canvas)))
+            .children(hint.map(drop_marker))
             .into_any_element()
     }
 }
@@ -662,7 +815,7 @@ impl EditorView {
 #[derive(Clone)]
 pub(super) struct SplitDrag {
     id: usize,
-    layout: Rc<DockTree>,
+    projection: Rc<UiProjection>,
 }
 
 impl Render for SplitDrag {
@@ -691,23 +844,30 @@ fn dock_position(bounds: Bounds<Pixels>, point: Point<Pixels>) -> Option<DockPos
     })
 }
 
-fn resize_ratio(offset: f32, room: f32) -> u16 {
-    (offset / room.max(1.) * 1000.).clamp(20., 980.).round() as u16
+fn split_offset(room: f32, ratio: u16, min_first: f32, min_second: f32) -> f32 {
+    if min_first + min_second <= room {
+        (room * f32::from(ratio) / 1000.).clamp(min_first, room - min_second)
+    } else {
+        room * min_first / (min_first + min_second)
+    }
 }
 
-fn drop_marker(position: DockPosition, canvas: bool) -> Div {
+fn resize_ratio(offset: f32, room: f32) -> u16 {
+    (offset / room.max(1.) * 1000.).clamp(1., 999.).round() as u16
+}
+
+fn drop_marker(position: DockPosition) -> Div {
     let marker = div().absolute().bg(rgb(crate::theme::DOCK_TARGET));
     match position {
         DockPosition::Left => marker.left_0().top_0().bottom_0().w(px(3.)),
         DockPosition::Right => marker.right_0().top_0().bottom_0().w(px(3.)),
         DockPosition::Top => marker.top_0().left_0().right_0().h(px(3.)),
         DockPosition::Bottom => marker.bottom_0().left_0().right_0().h(px(3.)),
-        DockPosition::Tab if canvas => div()
+        DockPosition::Tab => div()
             .absolute()
             .inset_0()
             .border(px(3.))
             .border_color(rgb(crate::theme::DOCK_TARGET)),
-        DockPosition::Tab => marker.top(px(18.)).left_0().right_0().h(px(3.)),
     }
 }
 
@@ -719,7 +879,7 @@ impl EditorView {
         if id != drag.id {
             return;
         }
-        self.save_split_ratio(id, ratio, Some(drag.layout.clone()), cx);
+        self.save_split_ratio(id, ratio, Some(&drag.projection.dock), cx);
     }
 
     pub(super) fn poll_dock_resize(&mut self) {
@@ -738,14 +898,13 @@ impl EditorView {
         &mut self,
         id: usize,
         ratio: u16,
-        expected: Option<Rc<DockTree>>,
+        expected: Option<&DockTree>,
         cx: &mut Context<Self>,
     ) {
         self.poll_dock_resize();
         let snapshot = self.host.snapshot();
         let dock = snapshot.dock;
-        if self.pending_dock_resize.is_some()
-            || expected.as_ref().is_some_and(|expected| **expected != dock)
+        if self.pending_dock_resize.is_some() || expected.is_some_and(|expected| *expected != dock)
         {
             return;
         }
@@ -772,14 +931,14 @@ impl EditorView {
             *first_per_mille = ratio;
             if let Ok(layout) = DockTree::with_top(root, dock.top().to_vec()) {
                 let command = EditorCommand::Dock(DockCommand::Replace(layout));
-                if let Some(previous) = expected {
+                if expected.is_some() {
                     match self.host.begin_tracked_command(snapshot.revision, command) {
                         Ok(Some(receipt)) => {
                             self.pending_dock_resize = Some(PendingResize {
                                 receipt,
                                 split: id,
                                 ratio,
-                                previous,
+                                previous: Rc::new(dock),
                             })
                         }
                         Ok(None) => self.notice = None,

@@ -289,7 +289,7 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
     };
     panel
         .child(ui.heading(frame.name.clone()))
-        .child(area)
+        .child(ui.view.pen_native(area))
         .child(controls)
 }
 

@@ -57,32 +57,69 @@ enum Role {
     Workspace {
         host: Rc<dyn EditorHost>,
         enabled: bool,
+        regions: Rc<RefCell<TouchRegions>>,
     },
-    Protected,
-    Notice,
+    Protected(Rc<RefCell<TouchRegions>>),
+    Notice(Rc<RefCell<TouchRegions>>),
     Menu(Rc<dyn EditorHost>),
+    PenFrame(PenScroll),
+    PenPort(PenScrollTarget, PenScrollAxis),
+    PenBlock(PenScroll, bool),
 }
 
 // Forward the child's own layout and hitboxes. Recording during paint gets the
 // final scrolled bounds under its ancestors' masks, not an abandoned prepaint.
 pub(super) struct TouchGeometry {
     child: AnyElement,
-    regions: Rc<RefCell<TouchRegions>>,
     role: Role,
 }
 
+fn geometry(child: impl IntoElement, role: Role) -> TouchGeometry {
+    TouchGeometry {
+        child: child.into_any_element(),
+        role,
+    }
+}
+
+pub(super) fn pen_scroll(
+    child: impl IntoElement,
+    target: &PenScrollTarget,
+    axis: PenScrollAxis,
+) -> AnyElement {
+    geometry(child, Role::PenPort(target.clone(), axis)).into_any_element()
+}
+
+pub(super) fn pen_control(child: impl IntoElement, router: &PenScroll) -> AnyElement {
+    geometry(child, Role::PenBlock(router.clone(), false)).into_any_element()
+}
+
 impl EditorView {
+    pub(super) fn pen_scroll_target(&self, id: impl Into<ElementId>) -> PenScrollTarget {
+        self.pen_scroll_targets
+            .borrow_mut()
+            .entry(id.into())
+            .or_insert_with(|| self.host.pen_scroll().target())
+            .clone()
+    }
+
+    pub(super) fn pen_native(&self, child: impl IntoElement) -> AnyElement {
+        pen_control(child, self.host.pen_scroll())
+    }
+
+    pub(super) fn pen_overlay(&self, child: impl IntoElement) -> AnyElement {
+        geometry(child, Role::PenBlock(self.host.pen_scroll().clone(), true)).into_any_element()
+    }
+
+    pub(super) fn pen_frame(&self, child: impl IntoElement) -> AnyElement {
+        geometry(child, Role::PenFrame(self.host.pen_scroll().clone())).into_any_element()
+    }
+
     pub(super) fn measure_menu_surface(&self, child: impl IntoElement) -> AnyElement {
         let child = child.into_any_element();
         if !self.host.menus_over_live_canvas() {
             return child;
         }
-        TouchGeometry {
-            child,
-            regions: self.touch_regions.clone(),
-            role: Role::Menu(self.host.clone()),
-        }
-        .into_any_element()
+        geometry(child, Role::Menu(self.host.clone())).into_any_element()
     }
 
     pub(super) fn protect_panel_touch(
@@ -92,34 +129,28 @@ impl EditorView {
     ) -> AnyElement {
         let child = child.into_any_element();
         if matches!(kind, PanelKind::Layers | PanelKind::History) {
-            TouchGeometry {
-                child,
-                regions: self.touch_regions.clone(),
-                role: Role::Protected,
-            }
-            .into_any_element()
+            geometry(child, Role::Protected(self.touch_regions.clone())).into_any_element()
         } else {
             child
         }
     }
 
     pub(super) fn exclude_notice_touch(&self, child: impl IntoElement) -> TouchGeometry {
-        TouchGeometry {
-            child: child.into_any_element(),
-            regions: self.touch_regions.clone(),
-            role: Role::Notice,
-        }
+        geometry(
+            self.pen_native(child),
+            Role::Notice(self.touch_regions.clone()),
+        )
     }
 
     pub(super) fn track_touch_geometry(&self, child: impl IntoElement) -> TouchGeometry {
-        TouchGeometry {
-            child: child.into_any_element(),
-            regions: self.touch_regions.clone(),
-            role: Role::Workspace {
+        geometry(
+            child,
+            Role::Workspace {
                 host: self.host.clone(),
                 enabled: !self.blocking_overlay(),
+                regions: self.touch_regions.clone(),
             },
-        }
+        )
     }
 }
 
@@ -162,6 +193,11 @@ impl Element for TouchGeometry {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Role::PenFrame(router) = &self.role {
+            // Deferred overlays paint after the workspace; they also register
+            // in this frame, in the same back-to-front order as GPUI paints.
+            router.begin_frame();
+        }
         let _ = self.child.prepaint(window, cx);
     }
 
@@ -176,29 +212,33 @@ impl Element for TouchGeometry {
         cx: &mut App,
     ) {
         match &self.role {
-            Role::Workspace { host, enabled } => {
+            Role::Workspace {
+                host,
+                enabled,
+                regions,
+            } => {
                 {
-                    let mut regions = self.regions.borrow_mut();
+                    let mut regions = regions.borrow_mut();
                     regions.painted.clear();
                     regions.notice = None;
                     regions.visible = enabled.then(|| window.fully_visible_bounds());
                 }
                 self.child.paint(window, cx);
-                self.regions.borrow_mut().publish(host.as_ref(), window);
+                regions.borrow_mut().publish(host.as_ref(), window);
             }
             Role::Menu(host) => {
                 host.paint_menu_bounds(bounds.intersect(&window.content_mask().bounds));
                 self.child.paint(window, cx);
             }
-            role => {
+            role @ (Role::Protected(regions) | Role::Notice(regions)) => {
                 {
-                    let mut regions = self.regions.borrow_mut();
+                    let mut regions = regions.borrow_mut();
                     if let Some(visible) = regions.visible {
                         let clipped = bounds
                             .intersect(&window.content_mask().bounds)
                             .intersect(&visible);
                         if !clipped.is_empty() {
-                            if matches!(role, Role::Protected) {
+                            if matches!(role, Role::Protected(_)) {
                                 regions.painted.push(clipped);
                             } else {
                                 regions.notice = Some(clipped);
@@ -208,6 +248,21 @@ impl Element for TouchGeometry {
                 }
                 self.child.paint(window, cx);
             }
+            Role::PenPort(target, axis) => {
+                let bounds = pen_scroll::clipped(bounds, window);
+                if !bounds.is_empty() {
+                    target.register(*axis, bounds);
+                }
+                self.child.paint(window, cx);
+            }
+            Role::PenBlock(router, overlay) => {
+                let bounds = pen_scroll::clipped(bounds, window);
+                if !bounds.is_empty() {
+                    router.block(bounds, *overlay);
+                }
+                self.child.paint(window, cx);
+            }
+            Role::PenFrame(_) => self.child.paint(window, cx),
         }
     }
 }

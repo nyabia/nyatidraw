@@ -14,17 +14,8 @@ pub(super) fn to_web(state: ProjectToolState) -> WebPreferences {
     let mut brushes = WebTool::ALL.map(BrushSettings::for_tool);
     for (index, tool) in NATIVE_TO_WEB.into_iter().enumerate() {
         let brush = state.remembered[index];
-        brushes[tool as usize] = BrushSettings {
-            mode: brush.settings.mode,
-            size_px: f32::from(brush.size_tenths) / 10.0,
-            opacity: f32::from(brush.opacity_u16) / f32::from(u16::MAX),
-            hardness: f32::from(brush.settings.hardness_u16) / f32::from(u16::MAX),
-            size_pressure: brush.settings.size_pressure,
-            opacity_pressure: brush.settings.opacity_pressure,
-            size_minimum_u16: brush.settings.size_minimum_u16,
-            opacity_minimum_u16: brush.settings.opacity_minimum_u16,
-            smoothing: brush.settings.smoothing,
-        };
+        brushes[tool as usize] =
+            BrushSettings::from_protocol(brush.size_tenths, brush.opacity_u16, brush.settings);
     }
     WebPreferences {
         edit_settings: state.edit_settings,
@@ -66,6 +57,7 @@ pub(super) fn to_native(
             opacity_u16: opacity,
             settings: NativeBrushSettings {
                 mode: brush.mode,
+                legacy_tip: brush.legacy_tip,
                 size_pressure: brush.size_pressure,
                 opacity_pressure: brush.opacity_pressure,
                 size_minimum_u16: brush.size_minimum_u16,

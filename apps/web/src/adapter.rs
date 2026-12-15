@@ -297,6 +297,10 @@ impl WebUiBackend {
     }
 
     fn select_tool(&self, tool: DrawingTool) -> Result<(), String> {
+        self.select_tool_with_tip(tool, false)
+    }
+
+    fn select_tool_with_tip(&self, tool: DrawingTool, use_artist_tip: bool) -> Result<(), String> {
         if self
             .editor
             .read(|r| r.document.color_adjustment_projection().is_some())
@@ -330,8 +334,17 @@ impl WebUiBackend {
             _ => None,
         };
         if let Some(tool) = web_tool {
-            self.editor
-                .try_preferences(|document| document.select_tool(tool))?;
+            self.editor.try_preferences(|document| {
+                document.select_tool(tool)?;
+                if use_artist_tip {
+                    let settings = document.brush_settings();
+                    document.set_brush_settings(nyatidraw_web_core::BrushSettings {
+                        legacy_tip: false,
+                        ..settings
+                    })?;
+                }
+                Ok(())
+            })?;
         }
         if let Some(runtime) = self.editor.runtime.peek().borrow_mut().as_mut() {
             runtime.cancel_artwork_move()?;
@@ -396,17 +409,11 @@ impl WebUiBackend {
                 };
                 self.editor.try_preferences(|document| {
                     document.select_tool(tool)?;
-                    document.set_brush_settings(nyatidraw_web_core::BrushSettings {
-                        mode: value.settings.mode,
-                        size_px: f32::from(value.size_tenths) / 10.0,
-                        opacity: f32::from(value.opacity_u16) / 65535.0,
-                        hardness: f32::from(value.settings.hardness_u16) / 65535.0,
-                        size_pressure: value.settings.size_pressure,
-                        opacity_pressure: value.settings.opacity_pressure,
-                        size_minimum_u16: value.settings.size_minimum_u16,
-                        opacity_minimum_u16: value.settings.opacity_minimum_u16,
-                        smoothing: value.settings.smoothing,
-                    })
+                    document.set_brush_settings(nyatidraw_web_core::BrushSettings::from_protocol(
+                        value.size_tenths,
+                        value.opacity_u16,
+                        value.settings,
+                    ))
                 })?;
                 if value.tool == DrawingTool::Pencil {
                     self.preferences.borrow_mut().pencil = value.pencil_template;
@@ -452,7 +459,7 @@ impl WebUiBackend {
             ToolCommand::SelectPencilTemplate(template) => {
                 let previous = self.preferences.borrow().pencil;
                 self.preferences.borrow_mut().pencil = template;
-                if let Err(error) = self.select_tool(DrawingTool::Pencil) {
+                if let Err(error) = self.select_tool_with_tip(DrawingTool::Pencil, true) {
                     self.preferences.borrow_mut().pencil = previous;
                     return Err(error);
                 }
@@ -462,7 +469,41 @@ impl WebUiBackend {
                 if self.editor.read(|runtime| runtime.selected_tool) != Some(DrawingTool::Brush) {
                     return Err("브러시를 먼저 선택하세요.".into());
                 }
-                self.brush(|s| s.mode = mode)
+                self.brush(|s| {
+                    s.mode = mode;
+                    if !mode.is_wet() {
+                        s.legacy_tip = false;
+                    }
+                })
+            }
+            ToolCommand::SelectInkPen => {
+                if self.editor.read(|runtime| runtime.selected_tool) != Some(DrawingTool::Pen) {
+                    return Err("펜을 먼저 선택하세요.".into());
+                }
+                self.brush(|s| {
+                    if s.legacy_tip {
+                        s.legacy_tip = false;
+                        s.opacity_pressure = true;
+                        if s.hardness >= 1.0 {
+                            s.hardness =
+                                nyatidraw_web_core::BrushSettings::for_tool(WebTool::Pen).hardness;
+                        }
+                    }
+                })
+            }
+            ToolCommand::SelectEraserTip { soft } => {
+                if self.editor.read(|runtime| runtime.selected_tool) != Some(DrawingTool::Eraser) {
+                    return Err("지우개를 먼저 선택하세요.".into());
+                }
+                self.brush(|s| {
+                    s.legacy_tip = false;
+                    if !soft {
+                        s.hardness = 1.0;
+                    } else if s.hardness >= 1.0 {
+                        s.hardness = f32::from(BrushSettings::SOFT_ERASER_HARDNESS_U16)
+                            / f32::from(u16::MAX);
+                    }
+                })
             }
             ToolCommand::CycleBrushFamily => {
                 let tool = self
@@ -555,8 +596,13 @@ impl WebUiBackend {
                 self.brush(|s| s.size_px = f32::from(value) / 10.0)
             }
             ToolCommand::AdjustSizeSteps { steps, tool } => {
-                let max_px = f32::from(tool.max_size_tenths()) / 10.0;
-                self.brush(|s| s.size_px = (s.size_px + f32::from(steps)).clamp(0.1, max_px))
+                if self.editor.read(|runtime| runtime.selected_tool) != Some(tool) {
+                    return Err("현재 도구의 크기만 조절할 수 있습니다.".into());
+                }
+                self.brush(|s| {
+                    let size = tool.adjust_size_steps(ratio_u16(s.size_px * 10.0), steps);
+                    s.size_px = f32::from(size) / 10.0;
+                })
             }
             ToolCommand::SetOpacityU16(value) => {
                 if value == 0 {
@@ -757,6 +803,7 @@ impl WebUiBackend {
             projection.brush_opacity_u16 = ratio_u16(settings.opacity * 65535.0);
             projection.brush_settings = BrushSettings {
                 mode: settings.mode,
+                legacy_tip: settings.legacy_tip,
                 size_pressure: settings.size_pressure,
                 opacity_pressure: settings.opacity_pressure,
                 size_minimum_u16: settings.size_minimum_u16,

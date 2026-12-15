@@ -18,8 +18,8 @@ use crate::{
 const MAX_DABS_PER_UPDATE: u32 = 2048;
 const MAX_SAMPLES_PER_STROKE: u64 = 65_536;
 const MAX_DABS_PER_STROKE: usize = 262_144;
-const MAX_UPDATE_RASTER_WORK: f64 = 8_388_608.0;
-const MAX_UPDATE_TILES: usize = 128;
+const MAX_UPDATE_RASTER_WORK: f64 = 24_000_000.0;
+const MAX_UPDATE_TILES: usize = 384;
 const MAX_GRID_SAMPLES: usize = 4096;
 // Memory bound for staging: covers a full-size diagonal at the minimum dab spacing.
 // `paint_dabs` also bounds raster work and tiles, independently of the dab count.
@@ -34,6 +34,7 @@ pub(super) struct ActiveStroke {
     alpha_locked: bool,
     mask: Option<nyatidraw_document::LayerMask>,
     mask_work: nyatidraw_paint_cpu::MaskStrokeBudget,
+    wet: Option<nyatidraw_paint_cpu::wet::WetStroke>,
     selection: Option<std::sync::Arc<nyatidraw_paint_cpu::SelectionMask>>,
 }
 
@@ -100,6 +101,7 @@ impl GridReplay {
 impl WebDocument {
     #[must_use]
     pub fn brush_preset(&self) -> BrushPreset {
+        use nyatidraw_brush::ArtistTip;
         let settings = self.brush_settings();
         let mut preset = self.tool.preset();
         if settings.mode == crate::BrushMode::Coloring {
@@ -111,13 +113,34 @@ impl WebDocument {
             preset.hardness = settings.hardness;
             preset.opacity_pressure = settings.opacity_pressure;
         }
-        BrushPreset {
+        let mut preset = BrushPreset {
             size_px: settings.size_px,
             opacity: settings.opacity,
             size_pressure: settings.size_pressure,
             size_min_ratio: f32::from(settings.size_minimum_u16) / f32::from(u16::MAX),
             opacity_min_ratio: f32::from(settings.opacity_minimum_u16) / f32::from(u16::MAX),
             ..preset
+        };
+        if !matches!(self.tool, WebTool::Pencil2H | WebTool::Pencil2B) {
+            preset = preset.with_wide_round_spacing();
+        }
+        if settings.mode.is_wet() {
+            return ArtistTip::Wet.configure(preset);
+        }
+        if settings.legacy_tip {
+            if matches!(self.tool, WebTool::Pencil2H | WebTool::Pencil2B) {
+                preset.engine_version = nyatidraw_brush::CONTINUOUS_PENCIL_ENGINE_VERSION;
+            }
+            return preset;
+        }
+        match self.tool {
+            WebTool::Pencil2H | WebTool::Pencil2B => preset,
+            WebTool::Pen => ArtistTip::InkPen.configure(preset),
+            WebTool::Eraser => ArtistTip::Eraser.configure(preset),
+            WebTool::SoftBrush if settings.mode == crate::BrushMode::Coloring => {
+                ArtistTip::HardRound.configure(preset)
+            }
+            WebTool::SoftBrush => ArtistTip::SoftRound.configure(preset),
         }
     }
 
@@ -177,16 +200,21 @@ impl WebDocument {
         }
         self.require_idle()?;
         let mut sample = make_sample(point, 1, PointerPhase::Begin)?;
+        let wet = nyatidraw_paint_cpu::wet::WetStroke::new(self.brush_settings().mode);
+        let mask_target = matches!(
+            self.raster_target(),
+            nyatidraw_api::RasterEditTarget::Mask { .. }
+        );
+        if wet.is_some() && mask_target {
+            return Err(WebError::EditRejected(
+                "문지르기와 흐리기는 레이어의 이미지 대상을 선택한 뒤 사용하세요.".into(),
+            ));
+        }
         let layer = self
             .render_layers()
             .raster(self.active_layer())
             .ok_or(WebError::InvalidLayer)?;
-        let mask = matches!(
-            self.raster_target(),
-            nyatidraw_api::RasterEditTarget::Mask { .. }
-        )
-        .then_some(layer.mask)
-        .flatten();
+        let mask = mask_target.then_some(layer.mask).flatten();
         if !layer.visible
             || layer.locked
             || (mask.is_none() && layer.alpha_locked && self.tool == WebTool::Eraser)
@@ -216,7 +244,9 @@ impl WebDocument {
             last: sample,
             evaluated_samples: 1,
         };
-        let grid = grid_view.map(|view| GridReplay {
+        // A wet stroke feeds its previous result back into each dab. Keep the
+        // exact live path rather than rerendering a different curve on release.
+        let grid = grid_view.filter(|_| wet.is_none()).map(|view| GridReplay {
             view,
             initial: evaluation.clone(),
             first_dab: dabs[0],
@@ -233,6 +263,7 @@ impl WebDocument {
             alpha_locked,
             mask,
             mask_work: nyatidraw_paint_cpu::MaskStrokeBudget::default(),
+            wet,
             selection: self.selection.clone(),
         });
         self.paint_or_cancel(&dabs)
@@ -374,7 +405,7 @@ impl WebDocument {
     ) -> Result<Vec<BrushDab>, WebError> {
         let stroke = self.stroke.as_mut().ok_or(WebError::NoStroke)?;
         let mut dabs = Vec::new();
-        stroke.evaluation.append(
+        let evaluated = stroke.evaluation.append(
             &mut self.evaluator,
             point,
             phase,
@@ -388,6 +419,17 @@ impl WebDocument {
                 .is_some_and(|grid| grid.record(point).is_none())
         {
             stroke.grid = None;
+        }
+        if phase == PointerPhase::End
+            && self.brush_settings().mode == crate::BrushMode::Smudge
+            && dabs
+                .last()
+                .is_none_or(|dab| dab.center != evaluated.position_document)
+        {
+            if dabs.len() >= MAX_DABS_PER_UPDATE as usize {
+                return Err(WebError::LimitExceeded);
+            }
+            dabs.push(nyatidraw_brush::dab_for(&self.brush_preset(), evaluated));
         }
         Ok(dabs)
     }
@@ -427,9 +469,60 @@ impl WebDocument {
         Ok(update)
     }
 
+    fn paint_wet_dabs(&mut self, dabs: &[BrushDab]) -> Result<CanvasUpdate, WebError> {
+        let stroke = self.stroke.as_mut().ok_or(WebError::NoStroke)?;
+        let wet = stroke.wet.as_mut().ok_or(WebError::InvalidBrush)?;
+        let mut work = 0.0;
+        for dab in dabs {
+            work += (f64::from(dab.radius_px) * 2.0 + 2.0).powi(2);
+            if work > MAX_UPDATE_RASTER_WORK {
+                return Err(WebError::LimitExceeded);
+            }
+        }
+        let mut edits = BTreeMap::new();
+        let dirty = wet
+            .paint(
+                self.artwork.active,
+                dabs,
+                stroke.alpha_locked,
+                stroke.selection.as_deref(),
+                |key| {
+                    self.artwork
+                        .tiles
+                        .get(key)
+                        .map(nyatidraw_tiles::TileObject::pixels)
+                },
+                &mut edits,
+            )
+            .map_err(|_| WebError::LimitExceeded)?;
+        if dirty.is_empty() {
+            return Ok(CanvasUpdate::default());
+        }
+        if dirty.len() > MAX_UPDATE_TILES {
+            return Err(WebError::LimitExceeded);
+        }
+        let next = self
+            .artwork
+            .tiles
+            .with_replacements(edits)
+            .map_err(|_| WebError::InvalidPixels)?;
+        if !within_resident_tile_budget(&next) {
+            return Err(WebError::LimitExceeded);
+        }
+        self.artwork.tiles = next;
+        Ok(CanvasUpdate {
+            dirty_tiles: dirty.into_iter().collect(),
+            changed: true,
+            ..CanvasUpdate::default()
+        })
+    }
+
     #[allow(clippy::cast_possible_truncation)]
     fn paint_dabs(&mut self, dabs: &[BrushDab]) -> Result<CanvasUpdate, WebError> {
         let stroke = self.stroke.as_ref().ok_or(WebError::NoStroke)?;
+        if stroke.wet.is_some() {
+            return self.paint_wet_dabs(dabs);
+        }
         if stroke.mask.is_some() {
             return self.paint_mask_dabs(dabs);
         }
@@ -461,10 +554,14 @@ impl WebDocument {
                     let canvas = match tiles.entry(key) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::btree_map::Entry::Vacant(entry) => {
+                            let existing = self.artwork.tiles.get(key);
+                            if existing.is_none() && (stroke.erase || stroke.alpha_locked) {
+                                continue;
+                            }
                             if full {
                                 return Err(WebError::LimitExceeded);
                             }
-                            let pixels = self.artwork.tiles.get(key).map_or_else(
+                            let pixels = existing.map_or_else(
                                 || vec![0; TILE_BYTE_LEN],
                                 |tile| tile.pixels().to_vec(),
                             );
@@ -520,7 +617,7 @@ impl StrokeEvaluation {
         phase: PointerPhase,
         dabs: &mut Vec<BrushDab>,
         dab_limit: u64,
-    ) -> Result<(), WebError> {
+    ) -> Result<StylusSample, WebError> {
         if self.last.sequence >= MAX_SAMPLES_PER_STROKE {
             return Err(WebError::LimitExceeded);
         }
@@ -550,7 +647,7 @@ impl StrokeEvaluation {
             }
         }
         self.last = sample;
-        Ok(())
+        Ok(evaluated.as_slice().last().copied().unwrap_or(sample))
     }
 }
 
@@ -1006,6 +1103,111 @@ mod tests {
             assert_eq!(doc.snapshot(), &before);
             doc.redo().unwrap();
             assert_eq!(doc.export_rgba8().unwrap(), painted);
+        }
+    }
+
+    #[test]
+    fn wet_smudge_shorter_than_dab_spacing_moves_pigment_but_tapping_does_not() {
+        let mut pixels = vec![0; 16 * 8 * 4];
+        pixels[(4 * 16 + 6) * 4..(4 * 16 + 7) * 4].copy_from_slice(&[255, 0, 0, 255]);
+        let mut doc = WebDocument::import_rgba8(16, 8, &pixels).unwrap();
+        doc.select_tool(WebTool::SoftBrush).unwrap();
+        doc.set_brush_settings(crate::BrushSettings {
+            mode: crate::BrushMode::Smudge,
+            size_px: 96.0,
+            smoothing: 0,
+            hardness: 1.0,
+            opacity: 1.0,
+            ..doc.brush_settings()
+        })
+        .unwrap();
+        let start = StrokePoint {
+            x: 6.5,
+            y: 4.5,
+            pressure: 1.0,
+            time_ms: 1.0,
+        };
+        doc.begin_stroke(start).unwrap();
+        assert!(!doc.end_stroke(start).unwrap().committed);
+        doc.begin_stroke(start).unwrap();
+        assert!(
+            doc.end_stroke(StrokePoint {
+                x: 8.5,
+                time_ms: 2.0,
+                ..start
+            })
+            .unwrap()
+            .committed
+        );
+        assert_eq!(doc.sample_rgba8(8, 4).unwrap(), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn wet_live_pixels_survive_cancel_undo_redo_and_portable_reopen_without_foreground_ink() {
+        let mut rgba = vec![0; 160 * 16 * 4];
+        for row in rgba.chunks_exact_mut(160 * 4) {
+            for pixel in row[..128 * 4].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        for mode in [crate::BrushMode::Smudge, crate::BrushMode::Blur] {
+            let mut doc = WebDocument::import_rgba8(160, 16, &rgba).unwrap();
+            doc.select_tool(WebTool::SoftBrush).unwrap();
+            doc.set_brush_settings(crate::BrushSettings {
+                mode,
+                size_px: 12.0,
+                smoothing: 0,
+                hardness: 1.0,
+                opacity: 1.0,
+                ..doc.brush_settings()
+            })
+            .unwrap();
+            doc.set_foreground([0, 255, 0, 255]);
+            let begin = StrokePoint {
+                x: 126.5,
+                y: 8.5,
+                pressure: 1.0,
+                time_ms: 1.0,
+            };
+            let end = StrokePoint {
+                x: 132.5,
+                time_ms: 2.0,
+                ..begin
+            };
+            let before = doc.snapshot().clone();
+            for cancel in [true, false] {
+                doc.begin_stroke(begin).unwrap();
+                doc.move_stroke(end).unwrap();
+                let changed = doc.sample_rgba8(128, 8).unwrap();
+                assert!(changed[0] > 0 && changed[3] > 0);
+                assert_eq!(changed[1], 0);
+                if cancel {
+                    doc.cancel_stroke();
+                    assert_eq!(doc.snapshot(), &before);
+                } else {
+                    assert!(doc.end_stroke(end).unwrap().committed);
+                    let closed = doc.snapshot().clone();
+                    doc.undo().unwrap();
+                    assert_eq!(doc.snapshot(), &before);
+                    doc.redo().unwrap();
+                    assert_eq!(doc.snapshot(), &closed);
+                    let reopened =
+                        WebDocument::decode_portable(&doc.encode_portable().unwrap()).unwrap();
+                    assert_eq!(reopened.snapshot(), &closed);
+                    assert_eq!(
+                        reopened.export_rgba8().unwrap(),
+                        doc.export_rgba8().unwrap()
+                    );
+                }
+            }
+            doc.apply_mask_command(nyatidraw_api::MaskCommand::AddRevealAll(doc.active_layer()))
+                .unwrap();
+            let masked = doc.snapshot().clone();
+            assert!(matches!(
+                doc.begin_stroke(begin),
+                Err(WebError::EditRejected(_))
+            ));
+            assert_eq!(doc.snapshot(), &masked);
         }
     }
 

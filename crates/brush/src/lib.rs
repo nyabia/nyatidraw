@@ -11,11 +11,14 @@ use nyatidraw_input::{Point, StylusSample};
 
 mod pencil;
 pub use pencil::{
-    PENCIL_ENGINE_VERSION, PENCIL_GRAIN_VERSION, PENCIL_PAPER_SEED, PENCIL_PRESET_SCHEMA_VERSION,
-    PencilGrain, PencilKind, pencil_coverage_units, pencil_grain_version, pencil_preset,
+    CONTINUOUS_PENCIL_ENGINE_VERSION, PENCIL_ENGINE_VERSION, PENCIL_GRAIN_VERSION,
+    PENCIL_PAPER_SEED, PENCIL_PRESET_SCHEMA_VERSION, PencilGrain, PencilKind,
+    pencil_coverage_units, pencil_grain_version, pencil_preset,
 };
 
 pub const ROUND_BRUSH_ENGINE_VERSION: u32 = 6;
+pub const WIDE_ROUND_ENGINE_VERSION: u32 = 9;
+pub const MAX_BRUSH_ENGINE_VERSION: u32 = WIDE_ROUND_ENGINE_VERSION;
 pub const ROUND_BRUSH_PRESET_SCHEMA_VERSION: u32 = 2;
 pub const MAX_PENCIL_DABS_PER_SEGMENT: u64 = 4_096;
 pub const MAX_PENCIL_DABS_PER_STROKE: u64 = 1_048_576;
@@ -50,6 +53,57 @@ pub struct BrushPreset {
     pub opacity_min_ratio: f32,
     /// Opaque inner radius fraction. One preserves the legacy hard circle.
     pub hardness: f32,
+}
+
+impl BrushPreset {
+    #[must_use]
+    pub fn with_wide_round_spacing(mut self) -> Self {
+        if self.size_px > 400.0 {
+            self.engine_version = WIDE_ROUND_ENGINE_VERSION;
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ArtistTip {
+    InkPen,
+    HardRound,
+    SoftRound,
+    Eraser,
+    Wet,
+}
+
+impl ArtistTip {
+    /// Resolves a working tip into ordinary, immutable round replay parameters.
+    #[must_use]
+    pub fn configure(self, mut preset: BrushPreset) -> BrushPreset {
+        preset.flow = 1.0;
+        preset.spacing_ratio = match self {
+            Self::InkPen => 0.12,
+            Self::HardRound => 0.22,
+            Self::SoftRound | Self::Wet => 0.16,
+            Self::Eraser => 0.18,
+        };
+        match self {
+            Self::InkPen => {
+                // Never scale a fine ink edge into a broad airbrush fringe.
+                preset.hardness = preset.hardness.max(1.0 - 2.4 / preset.size_px);
+            }
+            Self::HardRound => {
+                preset.hardness = 1.0;
+                preset.opacity_pressure = false;
+            }
+            Self::SoftRound => {
+                preset.hardness = 0.34 + 0.58 * preset.hardness;
+            }
+            Self::Wet => {
+                preset.hardness *= 0.70;
+            }
+            Self::Eraser => {}
+        }
+        preset
+    }
 }
 
 /// Immutable brush configuration captured when a stroke is sealed.
@@ -265,7 +319,7 @@ pub fn replay_round_stroke(
     out: &mut Vec<BrushDab>,
 ) -> Result<(), RoundBrushReplayError> {
     let preset = snapshot.preset;
-    if !matches!(preset.engine_version, 1..=PENCIL_ENGINE_VERSION)
+    if !matches!(preset.engine_version, 1..=MAX_BRUSH_ENGINE_VERSION)
         || recorded.brush_engine_version != preset.engine_version
     {
         return Err(RoundBrushReplayError::UnsupportedEngineVersion(
@@ -450,15 +504,28 @@ pub fn segment_spacing_px(preset: &BrushPreset, start: StylusSample, end: Stylus
     if preset.engine_version < 6 {
         return spacing_px(preset);
     }
-    let diameter = 2.0
-        * dab_for(preset, start)
+    let diameter = if preset.engine_version == WIDE_ROUND_ENGINE_VERSION {
+        // A zero-pressure endpoint must not turn a broad pressure ramp into
+        // hundreds of nearly full-size stamps at the minimum spacing.
+        2.0 * dab_for(
+            preset,
+            StylusSample {
+                pressure: unit(start.pressure).midpoint(unit(end.pressure)),
+                ..start
+            },
+        )
+        .radius_px
+    } else {
+        2.0 * dab_for(preset, start)
             .radius_px
-            .min(dab_for(preset, end).radius_px);
+            .min(dab_for(preset, end).radius_px)
+    };
     (diameter * preset.spacing_ratio.clamp(0.01, 4.0)).max(0.25)
 }
 
+/// Evaluates a single contact, including pressure mapping, without advancing stroke spacing.
 #[must_use]
-fn dab_for(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
+pub fn dab_for(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
     if pencil_grain_version(preset.engine_version).is_some() {
         return pencil::dab_for(preset, sample);
     }
@@ -867,6 +934,51 @@ mod tests {
             2,
             "fallback counts toward the cumulative stroke budget"
         );
+    }
+
+    #[test]
+    fn broad_round_contact_ramps_do_not_flood_the_raster_or_change_on_replay() {
+        let preset = BrushPreset {
+            size_px: 2_000.0,
+            size_min_ratio: 0.0,
+            opacity_pressure: true,
+            ..ArtistTip::InkPen.configure(preset())
+        }
+        .with_wide_round_spacing();
+        let samples = [
+            sample(1, 0.0, 0.0),
+            sample(2, 48.0, 0.65),
+            sample(3, 120.0, 1.0),
+            sample(4, 360.0, 1.0),
+            sample(5, 376.0, 0.0),
+        ];
+        let mut evaluator = RoundBrushEvaluator::default();
+        let mut drawn = Vec::new();
+        let mut token = begin_round_stroke(&mut evaluator, &preset, samples[0], &mut drawn);
+        for &entry in &samples[1..] {
+            evaluator.push_live(
+                &mut token,
+                &[entry],
+                &mut drawn,
+                LiveDabLimits {
+                    per_segment: 4,
+                    per_stroke: 12,
+                },
+            );
+        }
+        assert!(!token.is_discontinuous());
+        let recorded = evaluator.end(token, &mut drawn);
+        assert_eq!(drawn[0].opacity.to_bits(), 0);
+        assert!(drawn.iter().skip(1).any(|dab| dab.radius_px > 900.0));
+        let mut replayed = Vec::new();
+        replay_round_stroke(
+            &BrushSnapshot { preset },
+            &recorded,
+            &samples,
+            &mut replayed,
+        )
+        .unwrap();
+        assert_eq!(drawn, replayed);
     }
 
     #[test]

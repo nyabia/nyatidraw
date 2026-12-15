@@ -65,15 +65,15 @@ fn broad_coloring_crosses_signed_tiles_without_losing_undo_or_tool_limits() {
     let mut document = WebDocument::default();
     document.select_tool(WebTool::SoftBrush).unwrap();
     let mut settings = document.brush_settings();
-    settings.size_px = 400.0;
+    settings.size_px = 2_000.0;
     document.set_brush_settings(settings).unwrap();
     let empty = document.snapshot().clone();
     let at = point(0.0, 0.0, 1.0, 0.0);
     let live = document.begin_stroke(at).unwrap();
     let changed: Vec<_> = document.snapshot().iter().map(|(key, _)| key).collect();
     assert_eq!(live.dirty_tiles, changed);
-    assert!(changed.iter().any(|key| key.x == -2));
-    assert!(changed.iter().any(|key| key.x == 1));
+    assert!(changed.iter().any(|key| key.x == -8));
+    assert!(changed.iter().any(|key| key.x == 7));
     assert!(document.end_stroke(at).unwrap().committed);
     let artwork = document.snapshot().clone();
     document.undo().unwrap();
@@ -84,7 +84,7 @@ fn broad_coloring_crosses_signed_tiles_without_losing_undo_or_tool_limits() {
     assert_eq!(restored.snapshot(), &artwork);
     assert_eq!(restored.brush_settings(), settings);
 
-    settings.size_px = 400.1;
+    settings.size_px = 2_000.1;
     assert_eq!(
         document.set_brush_settings(settings),
         Err(WebError::InvalidBrush)
@@ -184,7 +184,7 @@ fn shared_brush_history_and_cancellation_preserve_exact_artwork() {
 }
 
 #[test]
-fn coloring_tap_covers_fully_at_low_pressure_without_changing_the_soft_tip() {
+fn artist_and_legacy_round_taps_keep_their_distinct_opacity_and_falloff() {
     let mut document = WebDocument::new(CanvasSpec {
         width_px: 16,
         height_px: 16,
@@ -199,27 +199,29 @@ fn coloring_tap_covers_fully_at_low_pressure_without_changing_the_soft_tip() {
         ..document.brush_settings()
     };
     assert_eq!(settings.mode, BrushMode::Coloring);
-    let tap = |time_ms| point(8.5, 8.5, 0.25, time_ms);
-    for (mode, opacity, expected_alpha) in [
-        (settings.mode, 1.0, Some(255)),
-        (BrushMode::Coloring, 0.5, Some(128)),
-        (BrushMode::Soft, 1.0, None),
+    let tap = |pressure, time_ms| point(8.5, 8.5, pressure, time_ms);
+    for (mode, legacy_tip, opacity, pressure, alpha) in [
+        (settings.mode, false, 1.0, 0.25, 255),
+        (BrushMode::Coloring, false, 0.5, 0.25, 128),
+        (BrushMode::Soft, false, 1.0, 1.0, 255),
+        (BrushMode::Soft, false, 1.0, 0.25, 64),
+        (BrushMode::Soft, true, 1.0, 0.25, 10),
     ] {
         document
             .set_brush_settings(BrushSettings {
                 mode,
+                legacy_tip,
                 opacity,
                 ..settings
             })
             .unwrap();
-        document.begin_stroke(tap(1.0)).unwrap();
-        document.end_stroke(tap(2.0)).unwrap();
+        document.begin_stroke(tap(pressure, 1.0)).unwrap();
+        document.end_stroke(tap(pressure, 2.0)).unwrap();
         let pixels = document.export_rgba8().unwrap();
-        let pixel = &pixels[(8 * 16 + 8) * 4..][..4];
-        if let Some(alpha) = expected_alpha {
-            assert_eq!(pixel, &[255, 0, 0, alpha]);
-        } else {
-            assert!((1..32).contains(&pixel[3]));
+        let pixel_alpha = |x: usize| pixels[(8 * 16 + x) * 4 + 3];
+        assert_eq!(pixel_alpha(8), alpha);
+        if mode == BrushMode::Soft && alpha == u8::MAX {
+            assert!((1..255).contains(&pixel_alpha(0)));
         }
         document.undo().unwrap();
     }
@@ -233,6 +235,8 @@ fn portable_round_trip_keeps_pixels_layers_preferences_and_rejects_damage_atomic
     document
         .set_brush_settings(BrushSettings {
             size_px: 12.0,
+            size_minimum_u16: 3_000,
+            opacity_minimum_u16: 5_000,
             smoothing: 15,
             ..document.brush_settings()
         })
@@ -362,7 +366,7 @@ fn layer_color_metadata_preserves_raw_artwork_history_and_portable_recovery() {
 
     let original = WebDocument::import_rgba8(1, 1, &[255; 4]).unwrap();
     let mut legacy = original.encode_portable().unwrap();
-    legacy.truncate(legacy.len() - 32);
+    legacy.truncate(legacy.len() - 32 - 4 * WebTool::ALL.len());
     assert_eq!(legacy.remove(175), 0);
     legacy[..8].copy_from_slice(b"NYWEB001");
     let brush_flags_offset = 29 + WebTool::SoftBrush as usize * 15 + 12;

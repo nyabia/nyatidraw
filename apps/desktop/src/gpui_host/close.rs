@@ -13,10 +13,25 @@ pub(super) struct CloseScreen {
     recover: FocusHandle,
     previous: Option<FocusHandle>,
     failed: bool,
+    scroll: nyatidraw_editor_gpui::PenScrollTarget,
 }
 
 impl CloseScreen {
-    fn open(window: &mut Window, cx: &mut App) -> Self {
+    fn title(status: &CloseStatus) -> &'static str {
+        match status {
+            CloseStatus::SavingProject => "프로젝트 저장 중…",
+            CloseStatus::Exporting => "PNG 내보내는 중…",
+            CloseStatus::Ready => "종료 중…",
+            CloseStatus::Failed { .. } => "저장 결과를 확인해주세요",
+            CloseStatus::Open => unreachable!(),
+        }
+    }
+
+    fn open(
+        window: &mut Window,
+        cx: &mut App,
+        scroll: nyatidraw_editor_gpui::PenScrollTarget,
+    ) -> Self {
         let previous = window.focused(cx);
         let dialog = cx.focus_handle();
         window.focus(&dialog, cx);
@@ -28,6 +43,7 @@ impl CloseScreen {
             recover: cx.focus_handle(),
             previous,
             failed: false,
+            scroll,
         }
     }
 }
@@ -47,14 +63,10 @@ impl WindowsHost {
             return None;
         }
         self.backdrop.borrow_mut().clear(window, cx);
-        let focus = screen.get_or_insert_with(|| CloseScreen::open(window, cx));
-        let title = match &status {
-            CloseStatus::SavingProject => "프로젝트 저장 중…",
-            CloseStatus::Exporting => "PNG 내보내는 중…",
-            CloseStatus::Ready => "종료 중…",
-            CloseStatus::Failed { .. } => "저장 결과를 확인해주세요",
-            CloseStatus::Open => unreachable!(),
-        };
+        let focus = screen.get_or_insert_with(|| {
+            CloseScreen::open(window, cx, self.canvas.pen_scroll().target())
+        });
+        let title = CloseScreen::title(&status);
         let viewport = window.viewport_size();
         let mut card = div()
             .id("close-dialog")
@@ -68,6 +80,7 @@ impl WindowsHost {
             .w(px(460.).min(viewport.width * 0.94))
             .max_h(viewport.height * 0.95)
             .overflow_y_scroll()
+            .track_scroll(focus.scroll.handle())
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_key_down(|event, _, cx| {
@@ -132,7 +145,11 @@ impl WindowsHost {
                 .items_center()
                 .justify_center()
                 .bg(cx.theme().muted)
-                .child(card.focus_trap("close-trap", &focus.dialog))
+                .child(
+                    focus
+                        .scroll
+                        .vertical(card.focus_trap("close-trap", &focus.dialog)),
+                )
                 .into_any_element(),
         )
     }

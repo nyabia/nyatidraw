@@ -1,6 +1,6 @@
 use super::{CpuCanvas, PremultipliedRgba8};
 use nyatidraw_brush::{
-    BrushEvaluator, BrushPreset, BrushPresetId, BrushSnapshot, PencilKind,
+    ArtistTip, BrushEvaluator, BrushPreset, BrushPresetId, BrushSnapshot, PencilKind,
     ROUND_BRUSH_ENGINE_VERSION, ROUND_BRUSH_PRESET_SCHEMA_VERSION, RoundBrushEvaluator,
     begin_round_stroke, pencil_preset, replay_round_stroke,
 };
@@ -44,6 +44,60 @@ fn render(preset: BrushPreset, samples: &[StylusSample]) -> Vec<u8> {
 
 fn has_ink(pixels: &[u8]) -> bool {
     pixels.chunks_exact(4).any(|pixel| pixel[3] != 0)
+}
+
+#[test]
+fn artist_pencil_taps_mark_light_contact_without_ghost_ink_or_losing_tones() {
+    for kind in [PencilKind::Mechanical2H, PencilKind::Graphite2B] {
+        let preset = BrushPreset {
+            size_min_ratio: 0.0,
+            opacity_min_ratio: 0.0,
+            ..pencil_preset(kind)
+        };
+        for offset in [0.0, 0.25, 0.5, 0.75] {
+            let center = Point {
+                x: 16.0 + offset,
+                y: 17.0 - offset,
+            };
+            let mass = |p| {
+                render(preset, &[sample(1, center, p, PointerPhase::Begin)])
+                    .chunks_exact(4)
+                    .map(|pixel| u32::from(pixel[3]))
+                    .sum::<u32>()
+            };
+            let [zero, light, mid, full] = [0.0, 0.005, 0.25, 1.0].map(mass);
+            assert_eq!(zero, 0, "{kind:?} at {center:?}");
+            assert!(
+                0 < light && light < mid && mid < full,
+                "{kind:?} at {center:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ink_pen_does_not_leave_an_opaque_onset_dot_and_retains_an_antialiased_edge() {
+    let pen = ArtistTip::InkPen.configure(BrushPreset {
+        id: BrushPresetId(3),
+        engine_version: ROUND_BRUSH_ENGINE_VERSION,
+        schema_version: ROUND_BRUSH_PRESET_SCHEMA_VERSION,
+        size_px: 10.0,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing_ratio: 0.12,
+        size_pressure: true,
+        opacity_pressure: true,
+        size_min_ratio: 0.0,
+        opacity_min_ratio: 0.0,
+        hardness: 0.92,
+    });
+    let center = Point { x: 15.5, y: 15.5 };
+    let light = render(pen, &[sample(1, center, 0.04, PointerPhase::Begin)]);
+    let full = render(pen, &[sample(1, center, 1.0, PointerPhase::Begin)]);
+    let alpha = |pixels: &[u8], x: usize| pixels[(15 * 32 + x) * 4 + 3];
+    assert!((1..16).contains(&alpha(&light, 15)));
+    assert_eq!(alpha(&full, 15), 255);
+    assert!((1..255).contains(&alpha(&full, 20)));
 }
 
 #[test]

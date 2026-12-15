@@ -3,7 +3,8 @@
 use crate::{BrushDab, BrushPreset, BrushPresetId, pressure_factor, unit};
 use nyatidraw_input::{Point, StylusSample};
 
-pub const PENCIL_ENGINE_VERSION: u32 = 7;
+pub const CONTINUOUS_PENCIL_ENGINE_VERSION: u32 = 7;
+pub const PENCIL_ENGINE_VERSION: u32 = 8;
 pub const PENCIL_PRESET_SCHEMA_VERSION: u32 = 3;
 pub const PENCIL_GRAIN_VERSION: u8 = 3;
 /// One immutable procedural paper for v3. It does not restart for each stroke.
@@ -14,7 +15,7 @@ pub const fn pencil_grain_version(engine: u32) -> Option<u8> {
     match engine {
         3 => Some(1),
         5 => Some(2),
-        PENCIL_ENGINE_VERSION => Some(PENCIL_GRAIN_VERSION),
+        CONTINUOUS_PENCIL_ENGINE_VERSION | PENCIL_ENGINE_VERSION => Some(PENCIL_GRAIN_VERSION),
         _ => None,
     }
 }
@@ -102,16 +103,37 @@ pub(super) fn valid_preset(preset: &BrushPreset) -> bool {
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(super) fn dab_for(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
-    let continuous = preset.engine_version >= 7;
+    let continuous = preset.engine_version >= CONTINUOUS_PENCIL_ENGINE_VERSION;
+    let effective = unit(sample.pressure);
     let pressure = if continuous {
-        unit(sample.pressure).sqrt()
+        effective.sqrt()
     } else {
-        unit(sample.pressure)
+        effective
     };
     let kind = PencilKind::from_preset_id(preset.id).unwrap_or(PencilKind::Mechanical2H);
-    let size = pressure_factor(preset.size_pressure, preset.size_min_ratio, pressure);
-    let deposit_pressure =
-        pressure_factor(preset.opacity_pressure, preset.opacity_min_ratio, pressure);
+    let (size_response, tone_response) = if preset.engine_version < PENCIL_ENGINE_VERSION {
+        (pressure, pressure)
+    } else if effective == 0.0 {
+        (0.0, 0.0)
+    } else {
+        let contact_width = match kind {
+            PencilKind::Mechanical2H => 0.68,
+            PencilKind::Graphite2B => 0.32,
+        };
+        (
+            contact_width + (1.0 - contact_width) * pressure,
+            0.08 + 0.92 * pressure.sqrt(),
+        )
+    };
+    let size = pressure_factor(preset.size_pressure, preset.size_min_ratio, size_response);
+    let deposit_pressure = pressure_factor(
+        preset.opacity_pressure,
+        preset.opacity_min_ratio,
+        tone_response,
+    );
+    let no_contact = preset.engine_version == PENCIL_ENGINE_VERSION
+        && effective == 0.0
+        && (preset.size_pressure || preset.opacity_pressure);
     let (minimum, range) = match kind {
         PencilKind::Mechanical2H => (80.0, 128.0),
         PencilKind::Graphite2B => (128.0, 127.0),
@@ -130,7 +152,11 @@ pub(super) fn dab_for(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
         } else {
             ((preset.size_px * size * 0.5 * 16.0).round() / 16.0).max(0.0)
         },
-        opacity: unit(preset.opacity) * deposit_pressure,
+        opacity: if no_contact {
+            0.0
+        } else {
+            unit(preset.opacity) * deposit_pressure
+        },
         flow: unit(preset.flow),
         hardness: 1.0,
         grain: Some(PencilGrain {

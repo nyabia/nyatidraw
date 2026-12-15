@@ -49,6 +49,7 @@ use crate::{
 
 mod composition_surface;
 mod palm_rejection;
+mod pen_scroll;
 mod picker_overlay;
 mod present_trace;
 #[cfg(test)]
@@ -68,6 +69,7 @@ pub(crate) struct DesktopCanvasHandle {
     hwnd: HWND,
     live_ink: LiveInkBridge,
     lifetime: Arc<RenderLifetime>,
+    pen_scroll: nyatidraw_editor_gpui::PenScroll,
 }
 
 impl DesktopCanvasHandle {
@@ -110,11 +112,14 @@ impl DesktopCanvasHandle {
         let host = RenderHost::new(hwnd.0 as isize, live_ink.clone());
         state.host = Some(host.clone());
 
+        let pen_scroll = pen_scroll::WindowPenScroll::default();
+        let pen_scroll_router = pen_scroll.router.clone();
         let close = Box::into_raw(Box::new(CloseWindowState {
             child: hwnd,
             live_ink: live_ink.clone(),
             host: host.clone(),
             palm: state.palm.clone(),
+            pen_scroll,
         }));
         // SAFETY: the parent and child share this UI thread. The subclass owns
         // the allocation until parent WM_NCDESTROY, independently of child state.
@@ -170,7 +175,12 @@ impl DesktopCanvasHandle {
             hwnd,
             live_ink: live_ink.clone(),
             lifetime: Arc::new(RenderLifetime(host)),
+            pen_scroll: pen_scroll_router,
         })
+    }
+
+    pub(crate) fn pen_scroll(&self) -> &nyatidraw_editor_gpui::PenScroll {
+        &self.pen_scroll
     }
 
     pub(crate) fn start_render_worker(&self) {
@@ -356,6 +366,7 @@ struct CloseWindowState {
     live_ink: LiveInkBridge,
     host: RenderHost,
     palm: Rc<palm_rejection::PalmRejection>,
+    pen_scroll: pen_scroll::WindowPenScroll,
 }
 
 unsafe extern "system" fn close_wnd_proc(
@@ -380,6 +391,21 @@ unsafe extern "system" fn close_wnd_proc(
             .filter(palm_rejection::TouchTarget::Editor(hwnd), message, wparam)
     {
         return result;
+    }
+    if let Some(handled) = state.pen_scroll.filter(hwnd, message, wparam) {
+        match handled {
+            pen_scroll::Handled::Consumed => {}
+            pen_scroll::Handled::Redraw => state.live_ink.notify_ui(),
+            pen_scroll::Handled::Tap(down, up) => {
+                // SAFETY: replay through the remaining subclass chain on this same
+                // live parent window. GPUI runs its normal focus/click-count code.
+                unsafe {
+                    let _ = DefSubclassProc(hwnd, WM_LBUTTONDOWN, WPARAM(1), down);
+                    let _ = DefSubclassProc(hwnd, WM_LBUTTONUP, WPARAM(0), up);
+                }
+            }
+        }
+        return LRESULT(0);
     }
     if message == windows::Win32::UI::WindowsAndMessaging::WM_DESTROY {
         // An external DestroyWindow bypasses WM_CLOSE. Retire the surface

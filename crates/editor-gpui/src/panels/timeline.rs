@@ -522,7 +522,13 @@ fn exposure_grid(
                     })),
             )
     });
+    let pen = ui.view.host.pen_scroll();
+    let tracks_pen_scroll = ui
+        .view
+        .panels
+        .tracks_pen_scroll
+        .get_or_insert_with(|| pen.track(scroll.0.borrow().base_handle.clone()));
     panel
         .children(page_controls)
-        .child(grid.child(header).child(rows))
+        .child(grid.child(header).child(tracks_pen_scroll.vertical(rows)))
 }

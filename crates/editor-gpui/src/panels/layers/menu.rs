@@ -7,7 +7,7 @@ pub(super) struct LayerMenu {
     focus: FocusHandle,
     buttons: Vec<FocusHandle>,
     enabled: Vec<usize>,
-    scroll: ScrollHandle,
+    scroll: PenScrollTarget,
     removal: Option<Removal>,
     anchored: bool,
     initial_focus: bool,
@@ -154,7 +154,7 @@ impl EditorView {
             focus,
             buttons: Vec::new(),
             enabled: Vec::new(),
-            scroll: ScrollHandle::new(),
+            scroll: self.host.pen_scroll().target(),
             removal: None,
             anchored: false,
             initial_focus: true,
@@ -221,7 +221,7 @@ impl EditorView {
                 )
             });
         Some(
-            deferred(backdrop)
+            deferred(self.pen_overlay(backdrop))
                 .with_priority(BACKDROP_PRIORITY)
                 .into_any_element(),
         )
@@ -255,6 +255,7 @@ impl EditorView {
                 };
                 if let Some(index) = next.map(|i| menu.enabled[i]) {
                     menu.scroll
+                        .handle()
                         .scroll_to_item(index + usize::from(menu.removal.is_some()));
                     window.focus(&menu.buttons[index], cx);
                     window.refresh();
@@ -350,7 +351,7 @@ impl EditorView {
                     .expect("menu target checked");
                 menu.removal = Some(*removal);
                 menu.error = None;
-                menu.scroll = ScrollHandle::new();
+                menu.scroll = self.host.pen_scroll().target();
                 // Cancel is always first and gets focus, never the destructive button.
                 if let Some(cancel) = menu.buttons.first() {
                     window.focus(cancel, cx);
@@ -446,7 +447,7 @@ pub(super) fn popup(
         .flex_col()
         .min_h_0()
         .overflow_y_scroll()
-        .track_scroll(&menu.scroll)
+        .track_scroll(menu.scroll.handle())
         .p_1()
         .when_some(removal, |list, removal| {
             list.child(div().px_2().py_1().child(removal.question(p, layer)))
@@ -532,7 +533,7 @@ pub(super) fn popup(
                     .child(title),
             )
         })
-        .child(list)
+        .child(menu.scroll.vertical(list))
         .when_some(menu.error.as_ref(), |d, error| {
             d.child(
                 div()

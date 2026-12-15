@@ -89,10 +89,12 @@ impl EditorView {
                 ))
             });
 
+        let scroll = self.pen_scroll_target("canvas-resize-dialog");
         let dialog = dialog::surface("canvas-resize-dialog", "캔버스")
             .w(width)
             .max_h(viewport.height * 0.8)
             .overflow_y_scroll()
+            .track_scroll(scroll.handle())
             .p(px(DIALOG_PADDING))
             .text_color(cx.theme().foreground)
             .text_size(px(12.))
@@ -109,7 +111,7 @@ impl EditorView {
                     .occlude()
                     .on_click(cx.listener(|view, _, window, cx| view.close_page(window, cx))),
             )
-            .child(dialog)
+            .child(scroll.vertical(dialog))
             .into_any_element()
     }
 
@@ -168,6 +170,7 @@ impl EditorView {
             .find(|preset| Some(preset.name) == selected);
         let label = current.map_or_else(|| "더보기…".into(), preset_label);
         let view = cx.weak_entity();
+        let pen = self.host.pen_scroll().clone();
         let dropdown = resize_button("canvas-more-presets", ROW_HEIGHT, !controls.busy)
             .w(width)
             .px(px(8.))
@@ -189,7 +192,8 @@ impl EditorView {
                     .child(div().min_w_0().text_size(px(12.)).truncate().child(label))
                     .children(resize_icon(IconName::ChevronDown, 12., cx)),
             )
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, _, cx| {
+                pen.block_stock_popup(cx);
                 MORE_PRESETS.into_iter().enumerate().fold(
                     menu.min_w(width).max_w(width).scrollable(true),
                     |menu, (index, preset)| {
@@ -271,17 +275,19 @@ impl EditorView {
                 .gap_1()
                 .child(label)
                 .child(
-                    Input::new(entity)
-                        .small()
-                        .aria_label(a11y_label)
-                        .disabled(busy)
-                        .text_right()
-                        .text_size(px(12.))
-                        .w_full()
-                        .refine_style(&StyleRefinement::default().h(px(FIELD_HEIGHT)))
-                        .px(px(5.))
-                        .py_0()
-                        .line_height(px(15.)),
+                    self.pen_native(
+                        Input::new(entity)
+                            .small()
+                            .aria_label(a11y_label)
+                            .disabled(busy)
+                            .text_right()
+                            .text_size(px(12.))
+                            .w_full()
+                            .refine_style(&StyleRefinement::default().h(px(FIELD_HEIGHT)))
+                            .px(px(5.))
+                            .py_0()
+                            .line_height(px(15.)),
+                    ),
                 )
         };
         div()

@@ -691,7 +691,7 @@ impl EditorView {
                 .flex_col()
                 .gap_1()
                 .child(label)
-                .child(page_input(&native.dimensions[axis], label, controls.busy))
+                .child(self.pen_native(page_input(&native.dimensions[axis], label, controls.busy)))
         };
         let fields = div()
             .flex()
@@ -704,6 +704,7 @@ impl EditorView {
                 })),
             )
             .child(field(1, "세로 (px)"));
+        let scroll = self.pen_scroll_target("canvas-dimensions-dialog");
         let dialog = dialog::surface("canvas-dimensions-dialog", "새 그림")
             .gap_2()
             .p_4()
@@ -711,6 +712,7 @@ impl EditorView {
             .max_w_full()
             .max_h_full()
             .overflow_y_scroll()
+            .track_scroll(scroll.handle())
             .child("새 그림")
             .child(presets)
             .child(scale)
@@ -733,7 +735,11 @@ impl EditorView {
                             .on_click(cx.listener(|v, _, w, cx| v.commit_page(false, w, cx))),
                     ),
             );
-        Some(dialog::overlay().child(dialog).into_any_element())
+        Some(
+            dialog::overlay()
+                .child(scroll.vertical(dialog))
+                .into_any_element(),
+        )
     }
 
     fn export_dialog(

@@ -18,7 +18,8 @@ const GRADIENT_MAGIC: &[u8; 8] = b"NYWORK05";
 const ANIMATION_MAGIC: &[u8; 8] = b"NYWORK06";
 const COVERAGE_MAGIC: &[u8; 8] = b"NYWORK07";
 const MASK_MAGIC: &[u8; 8] = b"NYWORK08";
-const MAGIC: &[u8; 8] = b"NYWORK09";
+const COLORING_MAGIC: &[u8; 8] = b"NYWORK09";
+const MAGIC: &[u8; 8] = b"NYWORK10";
 const MAX_METADATA_BYTES: usize = 128 * 1024;
 const MAX_REQUEST_BYTES: usize = MAX_NTDR_BYTES
     + MAX_RESIDENT_TILE_KEYS * (TILE_BYTE_LEN + 25)
@@ -224,7 +225,8 @@ fn read_request(
         bytes if bytes == ANIMATION_MAGIC => 6,
         bytes if bytes == COVERAGE_MAGIC => 7,
         bytes if bytes == MASK_MAGIC => 8,
-        bytes if bytes == MAGIC => 9,
+        bytes if bytes == COLORING_MAGIC => 9,
+        bytes if bytes == MAGIC => 10,
         _ => return Err("Unknown recovery protocol".into()),
     };
     let epoch = u64::from_le_bytes(reader.array()?);
@@ -463,7 +465,9 @@ fn put_preferences(
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.extend_from_slice(&[
-            u8::from(brush.size_pressure) | (u8::from(brush.mode == BrushMode::Coloring) << 1),
+            u8::from(brush.size_pressure)
+                | (brush.mode.tag() << 1)
+                | (u8::from(brush.legacy_tip) << 3),
             u8::from(brush.opacity_pressure),
             brush.smoothing,
         ]);
@@ -471,6 +475,15 @@ fn put_preferences(
         bytes.extend_from_slice(&brush.opacity_minimum_u16.to_le_bytes());
     }
     Ok(())
+}
+
+fn read_edit_source(reader: &mut Reader<'_>) -> Result<nyatidraw_api::EditSource, String> {
+    match reader.byte()? {
+        0 => Ok(nyatidraw_api::EditSource::ActiveLayer),
+        1 => Ok(nyatidraw_api::EditSource::AllVisible),
+        2 => Ok(nyatidraw_api::EditSource::ReferenceLayers),
+        _ => Err("Invalid edit source".into()),
+    }
 }
 
 fn read_preferences(
@@ -486,12 +499,7 @@ fn read_preferences(
         .ok_or("Invalid recovery brush")?;
     let foreground = reader.array()?;
     let background = reader.array()?;
-    let source = match reader.byte()? {
-        0 => nyatidraw_api::EditSource::ActiveLayer,
-        1 => nyatidraw_api::EditSource::AllVisible,
-        2 => nyatidraw_api::EditSource::ReferenceLayers,
-        _ => return Err("Invalid edit source".into()),
-    };
+    let source = read_edit_source(reader)?;
     let tolerance = reader.byte()?;
     let selection_mode = match reader.byte()? {
         0 => nyatidraw_api::SelectionMode::Replace,
@@ -510,12 +518,7 @@ fn read_preferences(
     let fill_source = if version == 3 {
         source
     } else {
-        match reader.byte()? {
-            0 => nyatidraw_api::EditSource::ActiveLayer,
-            1 => nyatidraw_api::EditSource::AllVisible,
-            2 => nyatidraw_api::EditSource::ReferenceLayers,
-            _ => return Err("Invalid fill source".into()),
-        }
+        read_edit_source(reader)?
     };
     let fill_tolerance = if version == 3 {
         tolerance
@@ -541,21 +544,23 @@ fn read_preferences(
         fill,
     };
     let mut brushes = WebTool::ALL.map(BrushSettings::for_tool);
-    for brush in &mut brushes {
+    for (web_tool, brush) in WebTool::ALL.into_iter().zip(&mut brushes) {
         let size_px = f32::from_le_bytes(reader.array()?);
         let opacity = f32::from_le_bytes(reader.array()?);
         let hardness = f32::from_le_bytes(reader.array()?);
         let flags = reader.byte()?;
-        let max_flags = if version >= 9 { 3 } else { 1 };
-        if flags > max_flags {
+        let max_flags = match version {
+            10.. => 15,
+            9 => 3,
+            _ => 1,
+        };
+        let mode = BrushMode::from_tag((flags >> 1) & 3).ok_or("Invalid recovery brush mode")?;
+        if flags > max_flags || !mode.is_valid_for(web_tool.drawing_tool()) {
             return Err("Invalid recovery brush flags".into());
         }
         *brush = BrushSettings {
-            mode: if flags & 2 != 0 {
-                BrushMode::Coloring
-            } else {
-                BrushMode::Soft
-            },
+            mode,
+            legacy_tip: version < 10 || flags & 8 != 0,
             size_px,
             opacity,
             hardness,
@@ -662,5 +667,15 @@ mod tests {
         let (current, _) = read_preferences(&mut Reader(&bytes), 9).unwrap();
         assert_eq!(current.brushes[brush].mode, BrushMode::Coloring);
         assert_eq!(current.edit_settings, preferences.edit_settings);
+
+        for mode in [BrushMode::Smudge, BrushMode::Blur] {
+            preferences.brushes[brush].mode = mode;
+            preferences.brushes[brush].size_px = 2_000.0;
+            bytes.clear();
+            put_preferences(&mut bytes, preferences, Some(DrawingTool::Brush)).unwrap();
+            assert!(read_preferences(&mut Reader(&bytes), 9).is_err());
+            let (current, _) = read_preferences(&mut Reader(&bytes), 10).unwrap();
+            assert_eq!(current, preferences);
+        }
     }
 }

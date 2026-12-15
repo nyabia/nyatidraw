@@ -26,6 +26,7 @@ mod selection;
 #[cfg(test)]
 mod short_stroke_tests;
 mod transform;
+pub mod wet;
 pub use affine::{AffineResult, affine_preview_corners, transform_selection_affine};
 pub use affine_draft::{AffineDraft, AffineDraftError};
 pub use color_adjustment::{ColorAdjustment, adjust_raster_colors};
@@ -713,7 +714,8 @@ fn circle_coverage(center: Point, radius: f64, hardness: f32, x: u32, y: u32) ->
     } else {
         0.0
     };
-    if hardness >= 1.0 && radius > 1.0 && distance_squared < (radius - 1.0) * (radius - 1.0) {
+    let solid = radius * hardness - 1.0;
+    if solid > 0.0 && distance_squared < solid * solid {
         return 1.0;
     }
     if hardness == 0.0 {

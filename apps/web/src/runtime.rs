@@ -1009,7 +1009,9 @@ impl Editor {
                 runtime.recent_sizes.insert(0, size);
                 runtime.recent_sizes.truncate(4);
                 let color = runtime.document.foreground();
-                if runtime.document.tool() != WebTool::Eraser {
+                if runtime.document.tool() != WebTool::Eraser
+                    && !runtime.document.brush_settings().mode.is_wet()
+                {
                     runtime.recent_colors.retain(|previous| *previous != color);
                     runtime.recent_colors.insert(0, color);
                     runtime.recent_colors.truncate(10);

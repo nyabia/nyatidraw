@@ -6,12 +6,15 @@ mod controls;
 mod dialog;
 mod dock;
 mod panels;
+mod pen_scroll;
 mod preferences;
 mod theme;
 mod touch_regions;
 mod work_menu;
 pub use canvas_dialog::{CanvasDialog, CanvasDialogAction};
 use controls::{action_control, control};
+use pen_scroll::PenScrollAxis;
+pub use pen_scroll::{PenScroll, PenScrollResult, PenScrollTarget};
 
 use gpui_kit::{
     component::{button::Button, input::InputState},
@@ -60,6 +63,7 @@ pub trait EditorHost {
     fn update_control(&self) -> Option<AnyElement> {
         None
     }
+    fn pen_scroll(&self) -> &PenScroll;
     fn input_mode(&self) -> nyatidraw_input::CanvasInputMode;
     fn set_input_mode(&self, mode: nyatidraw_input::CanvasInputMode) -> Result<(), String>;
     fn transform_scale_mode(&self) -> TransformScaleMode;
@@ -160,6 +164,7 @@ pub struct EditorView {
     compact_page: compact_workspace::Page,
     canvas_drawn: bool,
     touch_regions: Rc<std::cell::RefCell<touch_regions::TouchRegions>>,
+    pen_scroll_targets: std::cell::RefCell<std::collections::HashMap<ElementId, PenScrollTarget>>,
     dismissed: Option<String>,
     menu: Option<work_menu::WorkMenu>,
     settings: Option<preferences::BackgroundPicker>,
@@ -186,6 +191,7 @@ impl EditorView {
             compact_page: compact_workspace::Page::Canvas,
             canvas_drawn: false,
             touch_regions: Default::default(),
+            pen_scroll_targets: Default::default(),
             epoch: host.project_epoch(),
             dismissed: None,
             host,
@@ -362,13 +368,13 @@ impl EditorView {
                 let enabled = self.host.supports_command(&EditorCommand::Viewport(
                     ViewportCommand::SetRotationMillidegrees(0),
                 ));
+                let rotation = self
+                    .rotation
+                    .get_or_insert_with(|| controls::RotationField::new(angle, window, cx))
+                    .render(angle, enabled, window, cx);
                 bar = bar
                     .child(format!("{}%", snap.viewport.zoom_ppm / 10_000))
-                    .child(
-                        self.rotation
-                            .get_or_insert_with(|| controls::RotationField::new(angle, window, cx))
-                            .render(angle, enabled, window, cx),
-                    )
+                    .child(self.pen_native(rotation))
                     .child(self.command_button(
                         "0°",
                         EditorCommand::Viewport(ViewportCommand::ResetRotation),
@@ -469,6 +475,12 @@ impl EditorView {
         } else {
             self.drawing_actions(top, window, cx)
         };
+        let scroll_id = if self.menu.is_some() {
+            "work-menu-scroll"
+        } else {
+            "actions-scroll"
+        };
+        let scroll = self.pen_scroll_target(scroll_id);
         div()
             .relative()
             .flex()
@@ -492,13 +504,9 @@ impl EditorView {
                     .flex_shrink_0()
                     .on_click(cx.listener(|v, _, w, cx| v.toggle_work_menu(w, cx))),
             )
-            .child(
+            .child(touch_regions::pen_scroll(
                 div()
-                    .id(if self.menu.is_some() {
-                        "work-menu-scroll"
-                    } else {
-                        "actions-scroll"
-                    })
+                    .id(scroll_id)
                     .min_h(px(36.))
                     .items_center()
                     .whitespace_nowrap()
@@ -506,8 +514,11 @@ impl EditorView {
                     .flex_1()
                     .min_w_0()
                     .overflow_x_scroll()
+                    .track_scroll(scroll.handle())
                     .child(bar),
-            )
+                &scroll,
+                PenScrollAxis::Horizontal,
+            ))
             .when(self.compact_dock, |d| {
                 d.child(self.compact_dock_controls(cx))
             })
@@ -680,7 +691,7 @@ impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(screen) = self.host.close_screen(window, cx) {
             self.host.document_canvas_visible(false);
-            return div().size_full().child(screen).into_any_element();
+            return self.pen_frame(div().size_full().child(screen));
         }
         if !cx.has_active_drag() {
             self.resizing = None;
@@ -688,6 +699,7 @@ impl Render for EditorView {
         }
         let epoch = self.host.project_epoch();
         if self.epoch != epoch {
+            self.host.pen_scroll().invalidate_contact();
             self.epoch = epoch;
             self.panels.reset_document(window, cx);
             self.wheel.cancel();
@@ -784,10 +796,10 @@ impl Render for EditorView {
                 .present_canvas_dialog(self.browser_canvas_dialog());
         }
         if let Some(dialog) = self.page_dialog(window, cx) {
-            root = root.child(dialog);
+            root = root.child(self.pen_overlay(dialog));
         }
         if let Some(picker) = &self.settings {
-            root = root.child(self.preferences(picker, cx));
+            root = root.child(self.pen_overlay(self.preferences(picker, cx)));
         }
         if let Some(message) = self
             .notice
@@ -828,6 +840,6 @@ impl Render for EditorView {
         if let Some(menu) = self.render_layer_menu(window, cx) {
             root = root.child(menu);
         }
-        self.track_touch_geometry(root).into_any_element()
+        self.pen_frame(self.track_touch_geometry(root))
     }
 }

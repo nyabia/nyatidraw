@@ -401,8 +401,8 @@ impl EditorView {
             .w_full()
             .h(edge)
             .flex_shrink_0()
-            .child(picker)
-            .child(strip)
+            .child(self.pen_native(picker))
+            .child(self.pen_native(strip))
             .into_any_element()
     }
 }

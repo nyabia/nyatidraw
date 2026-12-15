@@ -56,7 +56,7 @@ use nyatidraw_api::{
     ToolCommand, ViewportCommand, ViewportProjection,
 };
 use nyatidraw_brush::{
-    BrushDab, BrushEvaluator, BrushPreset, BrushPresetId, BrushSnapshot, LiveDabLimits,
+    ArtistTip, BrushDab, BrushEvaluator, BrushPreset, BrushPresetId, BrushSnapshot, LiveDabLimits,
     ROUND_BRUSH_ENGINE_VERSION, ROUND_BRUSH_PRESET_SCHEMA_VERSION, RecordedStroke,
     RoundBrushEvaluator, RoundBrushStroke, begin_round_stroke,
 };
@@ -215,6 +215,7 @@ mod project_open;
 mod scaled_export;
 mod sprite_export;
 mod tool_state;
+mod wet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DrawingConfig {
@@ -240,10 +241,10 @@ struct RememberedBrush {
 impl RememberedBrush {
     const fn for_tool(tool: DrawingTool) -> Self {
         Self {
-            size_tenths: if matches!(tool, DrawingTool::Pen) {
-                100
-            } else {
-                50
+            size_tenths: match tool {
+                DrawingTool::Pencil => 20,
+                DrawingTool::Pen => 100,
+                _ => 50,
             },
             opacity_u16: u16::MAX,
             settings: BrushSettings::for_tool(tool),
@@ -279,6 +280,7 @@ impl DrawingConfig {
                 RememberedBrush::for_tool(DrawingTool::Brush),
                 RememberedBrush::for_tool(DrawingTool::Eraser),
                 RememberedBrush {
+                    size_tenths: 50,
                     settings: BrushSettings::for_pencil_template(
                         nyatidraw_api::PencilTemplate::Graphite2B,
                     ),
@@ -365,6 +367,10 @@ impl DrawingConfig {
                     nyatidraw_brush::PencilKind::Graphite2B
                 }
             };
+            let mut preset = nyatidraw_brush::pencil_preset(kind);
+            if self.brush_settings.legacy_tip {
+                preset.engine_version = nyatidraw_brush::CONTINUOUS_PENCIL_ENGINE_VERSION;
+            }
             return BrushPreset {
                 size_px: f32::from(self.size_tenths) / 10.0,
                 opacity: f32::from(self.opacity_u16) / f32::from(u16::MAX),
@@ -374,19 +380,18 @@ impl DrawingConfig {
                     / f32::from(u16::MAX),
                 opacity_min_ratio: f32::from(self.brush_settings.opacity_minimum_u16)
                     / f32::from(u16::MAX),
-                ..nyatidraw_brush::pencil_preset(kind)
+                ..preset
             };
         }
         let coloring =
             self.tool == DrawingTool::Brush && self.brush_settings.mode == BrushMode::Coloring;
         let (id, flow, spacing_ratio) = match self.tool {
             DrawingTool::Brush if coloring => (BrushPresetId(5), 1.0, 0.12),
-            DrawingTool::Pencil => (BrushPresetId(2), 0.82, 0.08),
             DrawingTool::Pen => (BrushPresetId(3), 1.0, 0.08),
             DrawingTool::Eraser => (BrushPresetId(4), 1.0, 0.08),
             _ => (BrushPresetId(1), 0.38, 0.12),
         };
-        BrushPreset {
+        let preset = BrushPreset {
             id,
             size_px: f32::from(self.size_tenths) / 10.0,
             opacity: f32::from(self.opacity_u16) / f32::from(u16::MAX),
@@ -403,6 +408,20 @@ impl DrawingConfig {
                 f32::from(self.brush_settings.hardness_u16) / f32::from(u16::MAX)
             },
             ..LIVE_BRUSH
+        }
+        .with_wide_round_spacing();
+        if self.tool == DrawingTool::Brush && self.brush_settings.mode.is_wet() {
+            return ArtistTip::Wet.configure(preset);
+        }
+        if self.brush_settings.legacy_tip {
+            return preset;
+        }
+        match self.tool {
+            DrawingTool::Pen => ArtistTip::InkPen.configure(preset),
+            DrawingTool::Brush if coloring => ArtistTip::HardRound.configure(preset),
+            DrawingTool::Brush => ArtistTip::SoftRound.configure(preset),
+            DrawingTool::Eraser => ArtistTip::Eraser.configure(preset),
+            _ => preset,
         }
     }
 
@@ -1071,6 +1090,7 @@ struct ActiveCanvas {
     latest_preview_generation: BTreeMap<TileKey, u64>,
     deferred_uploads: Vec<DeferredTileUpload>,
     gpu_live_generation: Option<(u64, LiveStrokeToken, bool, bool)>,
+    wet: wet::Display,
     async_publication_base_revision: Option<Revision>,
     close_raw_probe_staged: bool,
     save_probe_step: u8,
@@ -1285,6 +1305,7 @@ impl ActiveCanvas {
             latest_preview_generation: BTreeMap::new(),
             deferred_uploads: Vec::new(),
             gpu_live_generation: None,
+            wet: wet::Display::default(),
             async_publication_base_revision: None,
             close_raw_probe_staged: false,
             save_probe_step: if std::env::var_os(SAVE_PROBE_ENV).is_some()
@@ -1830,11 +1851,7 @@ impl ActiveCanvas {
         // coordinates from their admission moment. Consume their End and put
         // its closed stroke in the writer FIFO before accepting same-frame UI
         // commands, especially Save.
-        self.stroke.selected_layer_locked = self
-            .scene
-            .tree()
-            .raster(self.active_layer)
-            .is_none_or(|layer| layer.locked);
+        self.stroke.selected_layer_locked = self.stroke_layer_locked();
         self.synchronize_mask_target();
         self.stroke.selected_layer_alpha_locked = self
             .scene
@@ -2662,13 +2679,38 @@ impl ActiveCanvas {
                             self.drawing.remember_current();
                             self.drawing.pencil_template = template;
                             self.drawing.select_tool(DrawingTool::Pencil);
+                            self.drawing.brush_settings.legacy_tip = false;
                             self.stroke.live_ink.set_navigation_tool(false);
                         }
-                        ToolCommand::SelectBrushMode(mode) => {
-                            if self.drawing.tool != DrawingTool::Brush {
-                                return Err(CommandRejectReason::UnsupportedCommand);
-                            }
+                        ToolCommand::SelectBrushMode(mode)
+                            if self.drawing.tool == DrawingTool::Brush =>
+                        {
                             self.drawing.brush_settings.mode = mode;
+                            if !mode.is_wet() {
+                                self.drawing.brush_settings.legacy_tip = false;
+                            }
+                        }
+                        ToolCommand::SelectInkPen if self.drawing.tool == DrawingTool::Pen => {
+                            let settings = &mut self.drawing.brush_settings;
+                            if settings.legacy_tip {
+                                settings.legacy_tip = false;
+                                settings.opacity_pressure = true;
+                                if settings.hardness_u16 == u16::MAX {
+                                    settings.hardness_u16 =
+                                        BrushSettings::for_tool(DrawingTool::Pen).hardness_u16;
+                                }
+                            }
+                        }
+                        ToolCommand::SelectEraserTip { soft }
+                            if self.drawing.tool == DrawingTool::Eraser =>
+                        {
+                            let settings = &mut self.drawing.brush_settings;
+                            settings.legacy_tip = false;
+                            if !soft {
+                                settings.hardness_u16 = u16::MAX;
+                            } else if settings.hardness_u16 == u16::MAX {
+                                settings.hardness_u16 = BrushSettings::SOFT_ERASER_HARDNESS_U16;
+                            }
                         }
                         ToolCommand::CycleBrushFamily => {
                             let tool = match self.drawing.tool {
@@ -2711,15 +2753,8 @@ impl ActiveCanvas {
                             if tool == self.drawing.tool
                                 && DrawingConfig::painting_slot(tool).is_some() =>
                         {
-                            for _ in 0..steps.unsigned_abs() {
-                                let size = self.drawing.size_tenths;
-                                self.drawing.size_tenths = if steps > 0 {
-                                    size.saturating_add((size / 10).max(1))
-                                        .min(tool.max_size_tenths())
-                                } else {
-                                    size.saturating_sub((size / 11).max(1)).max(1)
-                                };
-                            }
+                            self.drawing.size_tenths =
+                                tool.adjust_size_steps(self.drawing.size_tenths, steps);
                         }
                         ToolCommand::SetOpacityU16(opacity) if opacity > 0 => {
                             self.drawing.opacity_u16 = opacity;
@@ -2789,6 +2824,9 @@ impl ActiveCanvas {
                             self.drawing.edit_settings.gradient_mode = mode;
                         }
                         ToolCommand::CancelGesture
+                        | ToolCommand::SelectBrushMode(_)
+                        | ToolCommand::SelectInkPen
+                        | ToolCommand::SelectEraserTip { .. }
                         | ToolCommand::SetSizeTenths(_)
                         | ToolCommand::AdjustSizeSteps { .. }
                         | ToolCommand::SetOpacityU16(_)
@@ -3680,6 +3718,7 @@ impl ActiveCanvas {
         self.stroke.materializer.drain_completed(&mut completed);
         trace.add_completed(completed.len());
         for completion in &completed {
+            self.wet.completed = completion.ordinal;
             if let Some(snapshot) = &completion.coverage
                 && let Err(error) =
                     self.adopt_mask_completion(snapshot, completion.stroke_generation)
@@ -3734,6 +3773,13 @@ impl ActiveCanvas {
             });
             !completion.tiles.is_empty()
         });
+        if self.wet.preview.is_some()
+            && let Err(error) = self.apply_wet_preview(Vec::new())
+        {
+            self.stroke.live_ink.publish_workspace_error(error);
+            self.stroke.fail_closed("wet-preview-failed");
+            return;
+        }
         if let Some(history) = latest_history {
             self.projection.stage_history(history);
             self.publish_current_projection();
@@ -3795,7 +3841,19 @@ impl ActiveCanvas {
                     mask,
                     mask_color,
                     mask_selection,
+                    wet,
                 } => {
+                    if let Some((mode, after_ordinal)) = wet {
+                        self.wet.preview = Some(wet::Preview::new(
+                            generation,
+                            after_ordinal,
+                            layer,
+                            alpha_locked,
+                            mask_selection,
+                            mode,
+                        ));
+                        continue;
+                    }
                     if let Some(mask) = mask {
                         self.begin_mask_preview(
                             generation,
@@ -3825,6 +3883,19 @@ impl ActiveCanvas {
                     }
                 }
                 GpuStrokeOp::Dabs { generation, dabs } => {
+                    if self
+                        .wet
+                        .preview
+                        .as_ref()
+                        .is_some_and(|p| p.generation == generation)
+                    {
+                        if let Err(error) = self.apply_wet_preview(dabs) {
+                            self.stroke.live_ink.publish_workspace_error(error);
+                            self.stroke.fail_closed("wet-preview-failed");
+                            break;
+                        }
+                        continue;
+                    }
                     if self
                         .mask_state
                         .preview
@@ -3887,7 +3958,9 @@ impl ActiveCanvas {
                     generation,
                     disposition,
                 } => {
-                    if self.finish_mask_preview(generation, disposition) {
+                    if self.finish_wet_preview(generation, disposition)
+                        || self.finish_mask_preview(generation, disposition)
+                    {
                         continue;
                     }
                     let Some((active_generation, token, eraser, alpha_locked)) =
@@ -4740,6 +4813,17 @@ impl StrokePipeline {
                             continue 'input;
                         }
                         let eraser = drawing.tool == DrawingTool::Eraser || sample.eraser;
+                        let wet_mode = wet::mode(&drawing).filter(|_| !eraser);
+                        if wet_mode.is_some()
+                            && (self.selected_mask.is_some()
+                                || admitted.begin_layer.is_some_and(|id| id != active_layer))
+                        {
+                            self.live_ink.publish_activation_notice(
+                                "문지르기와 흐리기는 현재 레이어의 이미지 대상을 선택한 뒤 사용하세요.".into(),
+                            );
+                            self.awaiting_clean_begin = true;
+                            continue 'input;
+                        }
                         if self.selected_layer_alpha_locked && eraser {
                             self.completed_edit = Some(Err(
                                 "투명도 잠금 중에는 지울 수 없습니다. 잠금을 해제하세요.".into(),
@@ -4758,12 +4842,17 @@ impl StrokePipeline {
                             &mut self.scratch_dabs,
                         );
                         let mut mask_work = nyatidraw_paint_cpu::MaskStrokeBudget::default();
-                        if self.selected_mask.is_some()
-                            && mask_work.admit(&self.scratch_dabs).is_err()
+                        let mut wet_work = wet_mode
+                            .map(|mode| (mode, nyatidraw_paint_cpu::wet::WetBudget::default()));
+                        if (self.selected_mask.is_some()
+                            && mask_work.admit(&self.scratch_dabs).is_err())
+                            || wet_work.as_mut().is_some_and(|(_, work)| {
+                                work.admit(active_layer, &self.scratch_dabs).is_err()
+                            })
                         {
                             let _ = self.evaluator.end(token, &mut self.scratch_dabs);
                             self.scratch_dabs.clear();
-                            self.cancel_mask_work_limit(sample.sequence, None);
+                            self.cancel_raster_work_limit(sample.sequence, None);
                             continue 'input;
                         }
                         let generation = self.next_generation;
@@ -4779,6 +4868,7 @@ impl StrokePipeline {
                             mask: self.selected_mask,
                             mask_color: color,
                             mask_selection: self.selection.clone(),
+                            wet: wet_mode.map(|mode| (mode, self.closed_strokes)),
                         });
                         append_gpu_dabs(&mut self.gpu_ops, generation, &mut self.scratch_dabs);
                         self.active = Some(LiveStroke {
@@ -4789,10 +4879,12 @@ impl StrokePipeline {
                                         && view.zoom * view.scale < 1.0
                                         && drawing.smoothing_for_stroke(sample.eraser) == 0
                                         && self.selected_mask.is_none()
+                                        && wet_mode.is_none()
                                 })
                                 .and_then(CanvasViewportSnapshot::window_viewport_transform),
                             mask_work,
                             mask: self.selected_mask,
+                            wet_work,
                             token,
                             path: begin_path.take().expect("Begin owns a fresh path"),
                             generation,
@@ -4816,6 +4908,7 @@ impl StrokePipeline {
                         // Preserve the exact sRGB source chosen for this accepted
                         // stroke, rather than round-tripping quantized tile bytes.
                         let used_color = (!eraser
+                            && wet_mode.is_none()
                             && matches!(
                                 drawing.tool,
                                 DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush
@@ -4851,10 +4944,13 @@ impl StrokePipeline {
                                 );
                                 continue 'input;
                             }
-                            if active.mask.is_some()
-                                && active.mask_work.admit(&self.scratch_dabs).is_err()
+                            if (active.mask.is_some()
+                                && active.mask_work.admit(&self.scratch_dabs).is_err())
+                                || active.wet_work.as_mut().is_some_and(|(_, work)| {
+                                    work.admit(active.layer, &self.scratch_dabs).is_err()
+                                })
                             {
-                                self.cancel_mask_work_limit(sample.sequence, None);
+                                self.cancel_raster_work_limit(sample.sequence, None);
                                 continue 'input;
                             }
                             append_gpu_dabs(
@@ -4895,10 +4991,17 @@ impl StrokePipeline {
                                 continue 'input;
                             }
                             let record = self.evaluator.end(active.token, &mut self.scratch_dabs);
-                            if active.mask.is_some()
-                                && active.mask_work.admit(&self.scratch_dabs).is_err()
+                            if matches!(active.wet_work, Some((BrushMode::Smudge, _))) {
+                                self.scratch_dabs
+                                    .push(nyatidraw_brush::dab_for(&active.brush.preset, sample));
+                            }
+                            if (active.mask.is_some()
+                                && active.mask_work.admit(&self.scratch_dabs).is_err())
+                                || active.wet_work.as_mut().is_some_and(|(_, work)| {
+                                    work.admit(active.layer, &self.scratch_dabs).is_err()
+                                })
                             {
-                                self.cancel_mask_work_limit(
+                                self.cancel_raster_work_limit(
                                     sample.sequence,
                                     Some((active.generation, active.gpu_op_start)),
                                 );
@@ -4937,6 +5040,7 @@ impl StrokePipeline {
                                         .mouse_grid_view
                                         .filter(|_| admitted.legacy_mouse_end),
                                     mask: active.mask,
+                                    wet: active.wet_work.map(|(mode, _)| mode),
                                     ordinal: self.closed_strokes,
                                     stroke_generation: active.generation,
                                     layer: active.layer,
@@ -4999,7 +5103,7 @@ impl StrokePipeline {
         );
     }
 
-    fn cancel_mask_work_limit(&mut self, sequence: u64, ended: Option<(u64, usize)>) {
+    fn cancel_raster_work_limit(&mut self, sequence: u64, ended: Option<(u64, usize)>) {
         if let Some((generation, gpu_op_start)) = ended {
             self.gpu_ops.truncate(gpu_op_start);
             self.scratch_dabs.clear();
@@ -5010,8 +5114,8 @@ impl StrokePipeline {
         }
         self.cancel_native_brush_discontinuity(
             sequence,
-            "mask-replay-work-budget",
-            "마스크 획의 안전한 작업 한도를 넘어 현재 선을 취소했습니다. 더 짧게 나누어 그려주세요.",
+            "raster-replay-work-budget",
+            "획의 안전한 작업 한도를 넘어 현재 선을 취소했습니다. 더 짧게 나누어 그려주세요.",
         );
     }
 
@@ -5222,8 +5326,19 @@ impl StrokePipeline {
             return;
         }
         let recorded = self.evaluator.end(active.token, &mut self.scratch_dabs);
-        if active.mask.is_some() && active.mask_work.admit(&self.scratch_dabs).is_err() {
-            self.cancel_mask_work_limit(
+        if matches!(active.wet_work, Some((BrushMode::Smudge, _))) {
+            self.scratch_dabs.push(nyatidraw_brush::dab_for(
+                &active.brush.preset,
+                *active.samples.last().expect("sealed stroke"),
+            ));
+        }
+        if (active.mask.is_some() && active.mask_work.admit(&self.scratch_dabs).is_err())
+            || active
+                .wet_work
+                .as_mut()
+                .is_some_and(|(_, work)| work.admit(active.layer, &self.scratch_dabs).is_err())
+        {
+            self.cancel_raster_work_limit(
                 end.sequence,
                 Some((active.generation, active.gpu_op_start)),
             );
@@ -5231,11 +5346,11 @@ impl StrokePipeline {
         }
         self.scratch_dabs.clear();
         self.closed_strokes = self.closed_strokes.saturating_add(1);
-        let sample_count = recorded.sample_count;
         let request = ClosedStrokeRequest {
             // Without a physical Up the input source is not yet sealed.
             mouse_grid_view: None,
             mask: active.mask,
+            wet: active.wet_work.map(|(mode, _)| mode),
             ordinal: self.closed_strokes,
             stroke_generation: active.generation,
             layer: active.layer,
@@ -5248,6 +5363,11 @@ impl StrokePipeline {
             end_timestamp_ns: end.timestamp_ns,
             enqueued_at: Instant::now(),
         };
+        self.enqueue_shutdown_stroke(request, sequence - 1);
+    }
+
+    fn enqueue_shutdown_stroke(&mut self, request: ClosedStrokeRequest, last_sequence: u64) {
+        let sample_count = request.recorded.sample_count;
         if self.materializer.enqueue_for_shutdown(request).is_err() {
             self.live_ink.publish_workspace_error(
                 "The project writer stopped before the active stroke could be saved on close"
@@ -5256,9 +5376,7 @@ impl StrokePipeline {
             eprintln!("live-ink event=active-stroke-close-rejected reason=worker-disconnected");
         } else {
             println!(
-                "live-ink event=active-stroke-close-sealed source=shutdown-policy synthetic_end=true samples={} last_received_sequence={} physical-pen-proof=false",
-                sample_count,
-                sequence - 1,
+                "live-ink event=active-stroke-close-sealed source=shutdown-policy synthetic_end=true samples={sample_count} last_received_sequence={last_sequence} physical-pen-proof=false"
             );
         }
     }
@@ -5316,11 +5434,7 @@ impl Drop for ActiveCanvas {
         // Begin samples must use those accepted controls even if Close wins
         // the race with the next frame (for example Fill selected after Brush).
         self.stroke.selected_layer = self.active_layer;
-        self.stroke.selected_layer_locked = self
-            .scene
-            .tree()
-            .raster(self.active_layer)
-            .is_none_or(|layer| layer.locked);
+        self.stroke.selected_layer_locked = self.stroke_layer_locked();
         self.synchronize_mask_target();
         self.stroke.selected_layer_alpha_locked = self
             .scene
@@ -5405,6 +5519,7 @@ impl Drop for ActiveCanvas {
 
 struct LiveStroke {
     mouse_grid_view: Option<ViewportTransform>,
+    wet_work: Option<(BrushMode, nyatidraw_paint_cpu::wet::WetBudget)>,
     mask_work: nyatidraw_paint_cpu::MaskStrokeBudget,
     mask: Option<nyatidraw_document::LayerMask>,
     alpha_locked: bool,
@@ -5423,6 +5538,7 @@ struct LiveStroke {
 
 enum GpuStrokeOp {
     Replace {
+        wet: Option<(BrushMode, u64)>,
         mask: Option<nyatidraw_document::LayerMask>,
         mask_color: StrokeColor,
         mask_selection: Option<Arc<nyatidraw_paint_cpu::SelectionMask>>,
@@ -5480,6 +5596,7 @@ impl LiveStroke {
 
 struct ClosedStrokeRequest {
     mouse_grid_view: Option<ViewportTransform>,
+    wet: Option<BrushMode>,
     mask: Option<nyatidraw_document::LayerMask>,
     alpha_locked: bool,
     selection: Option<Arc<nyatidraw_paint_cpu::SelectionMask>>,
@@ -7045,15 +7162,19 @@ fn materialization_loop(
             }
         };
         let started_at = Instant::now();
-        if request.mask.is_some() {
-            let result = masks::commit_stroke(
-                &request,
-                &preview_tree,
-                &edit_tree,
-                &mut session,
-                &mut next_id,
-                db,
-            );
+        if request.mask.is_some() || request.wet.is_some() {
+            let result = if let Some(mode) = request.wet {
+                wet::commit_stroke(mode, &request, &edit_tree, &mut session, &mut next_id, db)
+            } else {
+                masks::commit_stroke(
+                    &request,
+                    &preview_tree,
+                    &edit_tree,
+                    &mut session,
+                    &mut next_id,
+                    db,
+                )
+            };
             let keep_running = match result {
                 Ok(completion) => {
                     last_export = None;
@@ -7071,7 +7192,7 @@ fn materialization_loop(
                 }
                 Err(error) => {
                     live_ink.publish_workspace_error(format!(
-                        "Mask stroke could not be saved: {error}"
+                        "브러시 획을 저장하지 못했습니다: {error}"
                     ));
                     false
                 }
@@ -7852,6 +7973,90 @@ mod tests {
             eraser: false,
             viewport_revision: 0,
         }
+    }
+
+    #[test]
+    fn wet_pixel_history_survives_queued_paint_and_process_restart() {
+        const REOPEN: &str = "NYATIDRAW_TEST_WET_REOPEN";
+        if let Some(path) = std::env::var_os(REOPEN).map(PathBuf::from) {
+            let db = ProjectDb::open(&path).unwrap();
+            let mut session =
+                HeadlessStrokeSession::from_reopened(db.load_reopened().unwrap().unwrap());
+            let blurred = session.tiles().root();
+            let right = TileKey::from_pixel(LIVE_LAYER, 128, 128, 16);
+            let undo = session.prepare_undo_cursor().unwrap();
+            let dragged = db.load_cursor_tiles(undo.target()).unwrap();
+            assert_ne!(dragged.root(), blurred);
+            let pixels = dragged
+                .get(right)
+                .expect("pigment crossed the seam")
+                .pixels();
+            assert!(pixels.chunks_exact(4).any(|p| p[0] > 0));
+            assert!(pixels.chunks_exact(4).all(|p| p[1] == 0));
+            db.persist_history_cursor(undo.target()).unwrap();
+            session.accept_history_cursor_move(undo, dragged).unwrap();
+            let pen = db
+                .load_cursor_tiles(session.prepare_undo_cursor().unwrap().target())
+                .unwrap();
+            assert!(pen.get(right).is_none());
+            let redo = session.prepare_redo_cursor().unwrap();
+            let restored = db.load_cursor_tiles(redo.target()).unwrap();
+            assert_eq!(restored.root(), blurred);
+            return;
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "nyatidraw-wet-{}-{}.ntdr",
+            std::process::id(),
+            system_timestamp_ns()
+        ));
+        let ink = LiveInkBridge::with_capacity(16, LIVE_LAYER);
+        let bootstrap = MaterializationWorker::start(
+            ink.clone(),
+            &ProjectLocation::UntitledRecovery(path.clone()),
+        )
+        .unwrap();
+        let mut pipeline = StrokePipeline::new(ink.clone(), bootstrap.worker);
+        let mut drawing = pipeline.drawing;
+        let mut sequence = 0;
+        for (mode, from, to) in [
+            (None, 123.5, 123.5),
+            (Some(BrushMode::Smudge), 123.5, 134.5),
+            (Some(BrushMode::Blur), 134.5, 134.5),
+        ] {
+            if let Some(mode) = mode {
+                drawing.select_tool(DrawingTool::Brush);
+                drawing.brush_settings.mode = mode;
+                drawing.color = [0, 255, 0, 255];
+                drawing.size_tenths = 120;
+            } else {
+                drawing.select_tool(DrawingTool::Pen);
+                drawing.color = [255, 0, 0, 255];
+                drawing.size_tenths = 80;
+            }
+            drawing.opacity_u16 = u16::MAX;
+            drawing.brush_settings.smoothing = 0;
+            drawing.brush_settings.hardness_u16 = u16::MAX;
+            for (phase, x) in [(PointerPhase::Begin, from), (PointerPhase::End, to)] {
+                sequence += 1;
+                let mut contact = sample(sequence, phase, x, 16.5);
+                contact.pressure = 1.0;
+                ink.push(contact).unwrap();
+            }
+            assert!(pipeline.drain(LIVE_LAYER, drawing).artwork_closed);
+        }
+        drop(pipeline);
+        assert!(!ink.workspace_failed());
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_canvas::tests::wet_pixel_history_survives_queued_paint_and_process_restart",
+            ])
+            .env(REOPEN, &path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -9747,6 +9952,7 @@ mod tests {
             ClosedStrokeRequest {
                 mouse_grid_view: None,
                 mask: None,
+                wet: None,
                 selection: None,
                 alpha_locked: false,
                 ordinal,

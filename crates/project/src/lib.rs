@@ -331,6 +331,8 @@ pub const FRACTIONAL_SELECTION_SCHEMA_FLAG: u64 = 0x8_0000;
 pub const CONTACT_BRUSH_SCHEMA_FLAG: u64 = 0x10_0000;
 /// Stable per-layer animation identities require readers that preserve exposures.
 pub const ANIMATION_TRACKS_SCHEMA_FLAG: u64 = 0x20_0000;
+/// Engine v8 pencil and v9 wide round tips require their own pressure/spacing replay.
+pub const ARTIST_BRUSH_SCHEMA_FLAG: u64 = 0x80_0000;
 
 #[must_use]
 pub const fn brush_replay_schema_flags(engine: u32) -> u64 {
@@ -354,7 +356,15 @@ pub const fn brush_replay_schema_flags(engine: u32) -> u64 {
     } else {
         0
     };
-    configurable | pencil | onset | contact
+    let artist_brush = if matches!(
+        engine,
+        nyatidraw_brush::PENCIL_ENGINE_VERSION | nyatidraw_brush::WIDE_ROUND_ENGINE_VERSION
+    ) {
+        ARTIST_BRUSH_SCHEMA_FLAG
+    } else {
+        0
+    };
+    configurable | pencil | onset | contact | artist_brush
 }
 pub const SCHEMA_CAPABILITY_FLAGS: u64 = COMPRESSED_TILE_SCHEMA_FLAG
     | CONFIGURABLE_BRUSH_SCHEMA_FLAG
@@ -368,4 +378,5 @@ pub const SCHEMA_CAPABILITY_FLAGS: u64 = COMPRESSED_TILE_SCHEMA_FLAG
     | MASK_SCHEMA_FLAG
     | FRACTIONAL_SELECTION_SCHEMA_FLAG
     | CONTACT_BRUSH_SCHEMA_FLAG
-    | ANIMATION_TRACKS_SCHEMA_FLAG;
+    | ANIMATION_TRACKS_SCHEMA_FLAG
+    | ARTIST_BRUSH_SCHEMA_FLAG;

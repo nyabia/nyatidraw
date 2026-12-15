@@ -43,7 +43,7 @@ function validateConfig(input = {}) {
   const color = input.color ?? "#000000";
   const opacity = input.opacity ?? 1;
   if (!TOOLS.has(tool)) throw new RangeError("Unknown initial tool.");
-  const maxSize = tool.startsWith("pencil") ? 200 : 400;
+  const maxSize = tool.startsWith("pencil") ? 200 : 2000;
   if (typeof size !== "number" || !Number.isFinite(size) || size < 0.1 || size > maxSize) throw new RangeError(`Brush size must be 0.1–${maxSize}.`);
   if (typeof color !== "string" || !/^#[0-9a-fA-F]{6}$/.test(color)) throw new RangeError("Color must be #RRGGBB.");
   if (typeof opacity !== "number" || !Number.isFinite(opacity) || opacity < 0.01 || opacity > 1) throw new RangeError("Opacity must be 0.01–1.");

@@ -12,7 +12,10 @@ use gpui_kit::{
     web::{CanvasFontFallback, WebBackendPreference, WebPlatform},
 };
 use nyatidraw_api::{CanvasSpec, EditorCommand, FrameId, Revision, UiProjection};
-use nyatidraw_editor_gpui::{CanvasDialog, CanvasDialogAction, EditorHost, EditorView, FileAction};
+use nyatidraw_editor_gpui::{
+    CanvasDialog, CanvasDialogAction, EditorHost, EditorView, FileAction, PenScroll,
+    PenScrollResult,
+};
 use nyatidraw_editor_ui::{
     preview::{FrameThumbnailSnapshot, LayerThumbnailSnapshot},
     workspace_appearance::WorkspaceAppearance,
@@ -32,6 +35,7 @@ extern "C" {
     fn canvas_dock_drag(active: bool);
     fn clip_for_menu(x: f32, y: f32, width: f32, height: f32);
     fn publish_protected_touch_bounds(width: f32, height: f32, edges: &[f32]);
+    fn install_pen_scroll(handler: &JsValue);
     fn panel_visible(key: &str) -> bool;
     fn add_canvas_preset(index: usize, name: &str, label: &str, more: bool);
     fn close_canvas_dialog();
@@ -75,16 +79,20 @@ thread_local! {
     static REFRESH_PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
+type PenScrollRoute = dyn Fn(u8, u32, f32, f32) -> u8;
+
 struct WebSession {
     host: Rc<WebHost>,
     view: Entity<EditorView>,
     window: gpui_kit::AnyWindowHandle,
     _host_toolbar: Closure<dyn Fn(String)>,
+    _pen_scroll: Closure<PenScrollRoute>,
 }
 
 struct WebHost {
     editor: Rc<BrowserEditor>,
     navigator: RefCell<Option<(Arc<str>, ImageSource)>>,
+    pen_scroll: PenScroll,
 }
 
 impl EditorHost for WebHost {
@@ -103,8 +111,12 @@ impl EditorHost for WebHost {
     fn brush_preview(&self, snapshot: &UiProjection) -> Result<Arc<str>, String> {
         nyatidraw_editor_ui::brush_preview::render(
             self.editor.preview_preset(snapshot),
-            snapshot.drawing_tool,
+            snapshot,
+            self.editor.pressure_preset(),
         )
+    }
+    fn pen_scroll(&self) -> &PenScroll {
+        &self.pen_scroll
     }
     fn input_mode(&self) -> CanvasInputMode {
         self.editor.canvas_input_mode()
@@ -555,6 +567,7 @@ pub fn run() -> Result<(), JsValue> {
         let host = Rc::new(WebHost {
             editor: editor.clone(),
             navigator: RefCell::new(None),
+            pen_scroll: PenScroll::default(),
         });
         match gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| EditorView::new(host.clone(), window, cx))
@@ -564,12 +577,40 @@ pub fn run() -> Result<(), JsValue> {
                     host_toolbar_action(&command);
                 });
                 install_host_toolbar(host_toolbar.as_ref().unchecked_ref());
+                let scroll = host.pen_scroll.clone();
+                let scroll_view = view.downgrade();
+                let pen_scroll = Closure::<PenScrollRoute>::new(move |phase, id, x, y| {
+                    let at = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+                    let result = match phase {
+                        0 => return u8::from(scroll.begin(id, at)),
+                        1 => scroll.update(id, at),
+                        2 => scroll.end(id, at),
+                        _ => return u8::from(scroll.cancel(id)),
+                    };
+                    match result {
+                        PenScrollResult::Pass => 0,
+                        PenScrollResult::Consumed => 1,
+                        PenScrollResult::Scrolled => {
+                            APPLICATION.with_borrow(|app| {
+                                if let Some(app) = app {
+                                    app.update(|cx| {
+                                        let _ = scroll_view.update(cx, |_, cx| cx.notify());
+                                    });
+                                }
+                            });
+                            1
+                        }
+                        PenScrollResult::Tap => 2,
+                    }
+                });
+                install_pen_scroll(pen_scroll.as_ref());
                 EDITOR.with_borrow_mut(|state| {
                     *state = Some(WebSession {
                         host,
                         view,
                         window: window_handle,
                         _host_toolbar: host_toolbar,
+                        _pen_scroll: pen_scroll,
                     });
                 });
                 schedule_refresh();
