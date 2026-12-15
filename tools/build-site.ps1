@@ -96,7 +96,24 @@ if (-not $Offline) {
         if (-not $asset) {
             $asset = $release.assets | Where-Object name -EQ 'NyatiDraw-Alpha-win-Setup.exe' | Select-Object -First 1
         }
-        if ($asset) { @{ version=$release.tag_name; url=$asset.browser_download_url } | ConvertTo-Json | Set-Content $releaseFile -Encoding utf8NoBOM }
+        if ($asset) {
+            $version = $release.tag_name
+            $releasesUrl = 'https://github.com/nyabia/nyatidraw/releases'
+            $url = "$releasesUrl/download/$version/$($asset.name)"
+            if ($asset.browser_download_url -cne $url) { throw 'Unexpected installer URL.' }
+
+            # Keep the version and installer in the same cached document.
+            $indexFile = Join-Path $destination 'index.html'
+            $html = Get-Content -LiteralPath $indexFile -Raw
+            $fallback = "$releasesUrl/latest"
+            $notice = 'Windows x64 · 최신 버전과 변경 내역은 Releases에서 확인하세요.'
+            if (-not $html.Contains($fallback) -or -not $html.Contains($notice)) {
+                throw 'The download link or release notice is missing from the homepage.'
+            }
+            $html = $html.Replace($fallback, $url).Replace($notice, "$version · Windows x64 · 변경 내역과 주의 사항은 Releases에서 확인하세요.")
+            Set-Content -LiteralPath $indexFile -Value $html -Encoding utf8NoBOM -NoNewline
+            @{ version=$version; url=$url } | ConvertTo-Json | Set-Content $releaseFile -Encoding utf8NoBOM
+        }
     }
 }
 Write-Output "Static website ready: $destination"
