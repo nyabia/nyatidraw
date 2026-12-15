@@ -86,6 +86,7 @@ gpui_kit::assets::icon_assets!(
         ChevronDown,
         ChevronRight,
         Copy,
+        Droplets,
         Ellipsis,
         Eraser,
         Eye,

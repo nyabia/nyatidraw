@@ -31,11 +31,9 @@ impl PanelHeights {
 #[must_use]
 pub const fn minimum_width(panel: PanelKind) -> u16 {
     match panel {
-        PanelKind::Tools => 60,
-        PanelKind::BrushSizes => 72,
-        PanelKind::Brush | PanelKind::ToolProperties => 224,
         PanelKind::Canvas => 240,
-        PanelKind::Layers => 280,
-        _ => 160,
+        PanelKind::Viewport => 92,
+        PanelKind::Tools => 48,
+        _ => 60,
     }
 }

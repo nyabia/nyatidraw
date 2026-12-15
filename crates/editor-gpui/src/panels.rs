@@ -280,6 +280,7 @@ pub(crate) struct PanelState {
     selection_radius: Option<u8>,
     pub(super) input_error: Option<String>,
     pub(super) dock_height: Option<Pixels>,
+    pub(super) expanded_dock: Option<PanelKind>,
     thumbnails: BTreeMap<Thumbnail, (Arc<str>, Arc<RenderImage>)>,
     frames_collapsed: bool,
     timeline_play_requested: bool,
@@ -292,6 +293,7 @@ pub(crate) struct PanelState {
     last_frame: Option<FrameId>,
     requested: Option<(u64, u64, Vec<FrameId>)>,
     brush_sample: Option<(BrushSampleKey, Result<Arc<str>, String>)>,
+    preset_samples: Vec<(BrushSampleKey, Option<Arc<RenderImage>>)>,
 }
 
 type BrushSampleKey = (BrushPresetValues, [u8; 4], nyatidraw_input::PressurePreset);
@@ -321,6 +323,11 @@ impl PanelState {
         for (_, pixels) in std::mem::take(&mut self.thumbnails).into_values() {
             cx.drop_image(pixels, Some(window));
         }
+        for (_, pixels) in std::mem::take(&mut self.preset_samples) {
+            if let Some(pixels) = pixels {
+                cx.drop_image(pixels, Some(window));
+            }
+        }
         let mut reference = std::mem::take(&mut self.reference);
         reference.cancel_contact();
         *self = Self {
@@ -337,6 +344,10 @@ struct PanelUi<'a, 'cx> {
     cx: &'a mut Context<'cx, EditorView>,
     revision: Revision,
     preview_fields: bool,
+    panel_width: f32,
+    panel_height: f32,
+    horizontal_rail: bool,
+    narrow_rail: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -760,22 +771,24 @@ pub(crate) fn panel(
 
 pub(super) fn docked_panel(
     kind: PanelKind,
-    horizontal_rail: bool,
+    layout: crate::dock::PanelLayout,
     view: &mut EditorView,
     window: &mut Window,
     cx: &mut Context<EditorView>,
 ) -> AnyElement {
-    panel_with_layout(kind, Some(horizontal_rail), view, window, cx)
+    panel_with_layout(kind, Some(layout), view, window, cx)
 }
 
 fn panel_with_layout(
     kind: PanelKind,
-    docked_horizontal_rail: Option<bool>,
+    docked: Option<crate::dock::PanelLayout>,
     view: &mut EditorView,
     window: &mut Window,
     cx: &mut Context<EditorView>,
 ) -> AnyElement {
-    let horizontal_rail = docked_horizontal_rail == Some(true);
+    let horizontal_rail = docked.is_some_and(|layout| layout.horizontal);
+    let narrow_rail = docked.is_some_and(|layout| layout.narrow);
+    let viewport = window.viewport_size();
     let p = view.projection.clone();
     let preview_fields = kind == PanelKind::ToolProperties
         && (p.edit.transform.is_some() || p.edit.color_adjustment.is_some());
@@ -791,11 +804,15 @@ fn panel_with_layout(
         cx,
         revision: p.revision,
         preview_fields,
+        panel_width: docked.map_or(f32::from(viewport.width) - 16., |layout| layout.width),
+        panel_height: docked.map_or(f32::from(viewport.height) - 16., |layout| layout.height),
+        horizontal_rail,
+        narrow_rail,
     };
     let content = match kind {
-        PanelKind::Tools => artwork::tools(&ui, &p, horizontal_rail),
+        PanelKind::Tools => artwork::tools(&ui, &p),
         PanelKind::Brush => artwork::presets(&mut ui, &p),
-        PanelKind::BrushSizes => artwork::sizes(&ui, &p, horizontal_rail),
+        PanelKind::BrushSizes => artwork::sizes(&ui, &p),
         PanelKind::ToolProperties => artwork::properties(&mut ui, &p),
         PanelKind::Color => colors(&mut ui, &p, false),
         PanelKind::QuickColors => colors(&mut ui, &p, true),
@@ -819,25 +836,19 @@ fn panel_with_layout(
         PanelKind::ToolProperties => format!("panel-ToolProperties-{:?}", p.drawing_tool),
         _ => format!("panel-{kind:?}"),
     };
-    if docked_horizontal_rail.is_some() {
+    if let Some(layout) = docked {
         let content = div()
             .id(panel_id)
             .flex()
             .flex_shrink_0()
             .when(!horizontal_rail, |d| d.w_full().flex_col())
             .when(
-                horizontal_rail || matches!(kind, PanelKind::Layers | PanelKind::Navigator),
+                horizontal_rail
+                    || (!narrow_rail && matches!(kind, PanelKind::Layers | PanelKind::Navigator)),
                 |d| d.h_full(),
             )
             .when(horizontal_rail, |d| d.items_center())
-            .when(
-                matches!(kind, PanelKind::Tools | PanelKind::BrushSizes),
-                |d| d.p(px(2.)),
-            )
-            .when(
-                !matches!(kind, PanelKind::Tools | PanelKind::BrushSizes),
-                |d| d.p_2(),
-            )
+            .p(px(layout.padding))
             .text_sm()
             .child(content);
         return ui.view.protect_panel_touch(kind, content);
@@ -864,6 +875,7 @@ pub(crate) fn animation(
     cx: &mut Context<EditorView>,
 ) -> AnyElement {
     let p = view.projection.clone();
+    let viewport = window.viewport_size();
     timeline::animation(
         &mut PanelUi {
             view,
@@ -871,10 +883,40 @@ pub(crate) fn animation(
             cx,
             revision: p.revision,
             preview_fields: false,
+            panel_width: f32::from(viewport.width),
+            panel_height: f32::from(viewport.height),
+            horizontal_rail: false,
+            narrow_rail: false,
         },
         &p,
     )
     .into_any_element()
+}
+
+const PANEL_RAIL_CONTROL: f32 = 32.;
+const NAVIGATOR_LABEL_WIDTH: f32 = 160.;
+
+fn is_panel_rail(ui: &PanelUi) -> bool {
+    ui.horizontal_rail || ui.narrow_rail
+}
+
+fn panel_rail(ui: &PanelUi) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(3.))
+        .flex_shrink_0()
+        .when(!ui.horizontal_rail, |d| d.w_full().flex_col())
+}
+
+fn panel_icon_button(button: Button, label: &'static str, glyph: IconName) -> Button {
+    button
+        .w(px(PANEL_RAIL_CONTROL))
+        .h(px(PANEL_RAIL_CONTROL))
+        .p_0()
+        .accessibility_label(label)
+        .tooltip(label)
+        .child(icon(glyph).size_4())
 }
 
 fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
@@ -887,21 +929,32 @@ fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
     });
     palette.observe(&p.recent_colors);
     let slots = palette.slots;
-    let mut recent = row()
-        .flex_nowrap()
-        .gap(px(3.))
-        .h(px(22.))
-        .flex_shrink_0()
-        .when(quick, |d| d.w(px(237.)).max_w_full())
-        .when(!quick, |d| d.w_full());
+    let rail = !quick && is_panel_rail(ui);
+    let swatch_height = if ui.view.compact_workspace { 28. } else { 22. };
+    let mut recent = if rail {
+        panel_rail(ui)
+    } else {
+        row()
+            .gap(px(3.))
+            .flex_shrink_0()
+            .when(quick, |d| {
+                d.flex_nowrap().h(px(22.)).w(px(237.)).max_w_full()
+            })
+            .when(!quick, |d| d.w_full())
+    };
     for (index, slot_color) in slots.into_iter().enumerate() {
+        if rail && slot_color.is_none() {
+            continue;
+        }
         let slot = div()
             .id(("palette-slot", index))
             .group("palette-slot")
             .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+            .when(quick, |d| d.flex_1().min_w_0().h_full())
+            .when(rail, |d| d.size(px(PANEL_RAIL_CONTROL)).flex_shrink_0())
+            .when(!quick && !rail, |d| {
+                d.w(px(swatch_height)).h(px(swatch_height)).flex_shrink_0()
+            })
             .rounded_sm()
             .border_1()
             .border_color(rgb(0x444444))
@@ -932,6 +985,20 @@ fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
                 view.send(EditorCommand::Tool(ToolCommand::SetColor(color)), cx)
             }));
         let pinned = entry.pinned;
+        if rail {
+            recent = recent.child(slot.child(swatch).when(pinned, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .rounded_sm()
+                        .bg(rgb(0x343434))
+                        .child(icon(IconName::Pin).size(px(10.))),
+                )
+            }));
+            continue;
+        }
         let pin_label = if pinned {
             "색상 고정 해제"
         } else {
@@ -1014,12 +1081,46 @@ fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
                 v.send_at(based_on, cmd.clone(), cx);
             }));
         row().flex_nowrap().child(swap).child(recent)
+    } else if rail {
+        let color = p.brush_color;
+        let label = format!(
+            "전경색 #{:08X} · 전경/배경 색상 교환 (X)",
+            u32::from_be_bytes(color)
+        );
+        let swap = ui
+            .command_button(
+                "color-rail-foreground",
+                EditorCommand::Tool(ToolCommand::SwapColors),
+                true,
+            )
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .w(px(PANEL_RAIL_CONTROL))
+            .h(px(PANEL_RAIL_CONTROL))
+            .p_0()
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .child(checkerboard())
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded_sm()
+                            .border_2()
+                            .border_color(rgb(theme::FOREGROUND))
+                            .bg(rgba(u32::from_be_bytes(color))),
+                    ),
+            );
+        panel_rail(ui).child(swap).child(recent)
     } else {
         column()
-            .size_full()
-            .min_h_0()
+            .w_full()
             .gap(px(6.))
-            .when(can_pick, |el| {
+            .when(can_pick && ui.panel_width >= 72., |el| {
                 el.child(ui.view.color_wheel(p.brush_color, ui.cx))
             })
             .child(recent)
@@ -1027,52 +1128,67 @@ fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
 }
 
 fn history(ui: &PanelUi, p: &UiProjection) -> Div {
+    let rail = is_panel_rail(ui);
+    let mut controls = if rail { panel_rail(ui) } else { row() };
+    for (id, label, command, glyph) in [
+        (
+            "history-undo",
+            "실행 취소",
+            HistoryCommand::Undo,
+            IconName::Undo2,
+        ),
+        (
+            "history-redo",
+            "다시 실행",
+            HistoryCommand::Redo,
+            IconName::Redo2,
+        ),
+    ] {
+        let button = ui.command_button(id, EditorCommand::History(command), !busy(p));
+        controls = controls.child(if rail {
+            panel_icon_button(button, label, glyph)
+        } else {
+            button
+                .label(label)
+                .when(ui.view.compact_workspace, |b| b.min_h(px(36.)))
+        });
+    }
+    if rail {
+        return controls;
+    }
     let h = &p.history;
-    let mut panel = column().child(
-        row()
-            .child(ui.button(
-                "실행 취소",
-                EditorCommand::History(HistoryCommand::Undo),
-                false,
-                !busy(p),
-            ))
-            .child(ui.button(
-                "다시 실행",
-                EditorCommand::History(HistoryCommand::Redo),
-                false,
-                !busy(p),
-            )),
-    );
+    let mut panel = column().child(controls);
+    let touch_target = |b: Button| b.when(ui.view.compact_workspace, |b| b.min_h(px(36.)));
     let name = |op| match op {
         HistoryOperationLabel::Initial => "보관 시작점",
         HistoryOperationLabel::Stroke => "스트로크",
         HistoryOperationLabel::Structural => "구조 변경",
     };
     for branch in &h.redo_branches {
-        panel = panel.child(ui.button(
+        panel = panel.child(touch_target(ui.button(
             format!("{} · 분기 {}", name(branch.operation), branch.node.0),
             EditorCommand::History(HistoryCommand::RedoTo(branch.node)),
             false,
             !busy(p),
-        ));
+        )));
     }
     if h.redo_page_after.is_some() {
-        panel = panel.child(ui.button(
+        panel = panel.child(touch_target(ui.button(
             "처음 분기",
             EditorCommand::History(HistoryCommand::ShowRedoBranches { after: None }),
             false,
             true,
-        ));
+        )));
     }
     if h.has_more_redo_branches {
-        panel = panel.child(ui.button(
+        panel = panel.child(touch_target(ui.button(
             "다음 분기",
             EditorCommand::History(HistoryCommand::ShowRedoBranches {
                 after: h.redo_branches.last().map(|b| b.node),
             }),
             false,
             true,
-        ));
+        )));
     }
     for (index, entry) in h.entries.iter().enumerate() {
         let mut line = row().child(name(entry.operation));
@@ -1124,12 +1240,97 @@ fn center_at(point: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<ViewportCom
     })
 }
 
+fn navigator_controls(ui: &PanelUi, p: &UiProjection) -> Div {
+    let rail = is_panel_rail(ui);
+    let controls = if rail { panel_rail(ui) } else { row() };
+    let touch_target = |b: Button| {
+        b.when(ui.view.compact_workspace, |b| {
+            b.min_h(px(36.)).min_w(px(36.))
+        })
+    };
+    let viewport_button =
+        |id, command| ui.command_button(id, EditorCommand::Viewport(command), true);
+    let icon = |id, label, command, glyph| {
+        touch_target(panel_icon_button(
+            viewport_button(id, command),
+            label,
+            glyph,
+        ))
+    };
+    let actual = touch_target(
+        viewport_button("navigator-actual-pixels", ViewportCommand::ActualPixels)
+            .label("1:1")
+            .accessibility_label("실제 픽셀 (1:1)")
+            .tooltip("실제 픽셀 (1:1)")
+            .when(rail, |b| {
+                b.w(px(PANEL_RAIL_CONTROL)).h(px(PANEL_RAIL_CONTROL)).p_0()
+            }),
+    );
+    let fit = icon(
+        "navigator-fit",
+        "맞춤",
+        ViewportCommand::FitDocument,
+        IconName::Maximize,
+    );
+    let zoom_out = icon(
+        "navigator-zoom-out",
+        "축소",
+        ViewportCommand::ZoomSteps(-1),
+        IconName::Minus,
+    );
+    let zoom_in = icon(
+        "navigator-zoom-in",
+        "확대",
+        ViewportCommand::ZoomSteps(1),
+        IconName::Plus,
+    );
+    let zoom = if rail {
+        panel_rail(ui)
+    } else {
+        row().flex_nowrap()
+    }
+    .gap(px(2.))
+    .child(zoom_out)
+    .when(!rail || ui.horizontal_rail, |d| {
+        d.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(format!("{}%", p.viewport.zoom_ppm / 10_000)),
+        )
+    })
+    .child(zoom_in);
+    let mirror = icon(
+        "navigator-mirror",
+        "좌우 반전",
+        ViewportCommand::ToggleMirrorHorizontal,
+        IconName::FlipHorizontal2,
+    )
+    .selected(p.viewport.mirrored_horizontal)
+    .toggled(p.viewport.mirrored_horizontal);
+    controls
+        .flex_shrink_0()
+        .child(actual)
+        .child(fit)
+        .child(zoom)
+        .child(mirror)
+}
+
 fn navigator(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let reference_tabs = reference::tabs(ui);
+    if is_panel_rail(ui) {
+        let controls = if ui.view.panels.reference.show {
+            reference::panel(ui, p)
+        } else {
+            navigator_controls(ui, p)
+        };
+        return panel_rail(ui).child(reference_tabs).child(controls);
+    }
     if ui.view.panels.reference.show {
         return column()
             .size_full()
             .min_h_0()
+            .gap_1()
             .child(reference_tabs)
             .child(reference::panel(ui, p));
     }
@@ -1261,29 +1462,11 @@ fn navigator(ui: &mut PanelUi, p: &UiProjection) -> Div {
             .flex_1()
             .min_h_0()
         });
-    let mut controls = row().flex_shrink_0().gap_0();
-    for (label, command) in [
-        ("1:1", ViewportCommand::ActualPixels),
-        ("맞춤", ViewportCommand::FitDocument),
-        ("−", ViewportCommand::ZoomSteps(-1)),
-        ("+", ViewportCommand::ZoomSteps(1)),
-        ("좌우 반전", ViewportCommand::ToggleMirrorHorizontal),
-    ] {
-        if label == "+" {
-            controls = controls.child(format!("{}%", p.viewport.zoom_ppm / 10_000));
-        }
-        controls = controls.child(ui.view.command_button(
-            label,
-            EditorCommand::Viewport(command),
-            true,
-            ui.cx,
-        ));
-    }
     column()
         .size_full()
         .min_h_0()
         .gap_1()
-        .child(reference_tabs.flex_shrink_0())
+        .child(reference_tabs)
         .children(preview)
-        .child(controls)
+        .child(navigator_controls(ui, p))
 }

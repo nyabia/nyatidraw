@@ -9,7 +9,8 @@ use crate::{
     MAX_RESIDENT_TILE_KEYS, TILE_BYTE_LEN, TileKey, TileSnapshot, WebDocument, WebError, WebTool,
 };
 
-const MAGIC: &[u8; 8] = b"NYWEB004";
+const MAGIC: &[u8; 8] = b"NYWEB005";
+const WET_MAGIC: &[u8; 8] = b"NYWEB004";
 const COLORING_MAGIC: &[u8; 8] = b"NYWEB003";
 const COLOR_EFFECT_MAGIC: &[u8; 8] = b"NYWEB002";
 const LEGACY_MAGIC: &[u8; 8] = b"NYWEB001";
@@ -21,12 +22,13 @@ impl WebDocument {
     #[must_use]
     pub fn has_portable_header(bytes: &[u8]) -> bool {
         bytes.starts_with(MAGIC)
+            || bytes.starts_with(WET_MAGIC)
             || bytes.starts_with(COLORING_MAGIC)
             || bytes.starts_with(COLOR_EFFECT_MAGIC)
             || bytes.starts_with(LEGACY_MAGIC)
     }
 
-    /// Encodes completed artwork and all five tool settings/colors, never RAM undo.
+    /// Encodes completed artwork and tool settings/colors, never RAM undo.
     /// # Errors
     /// Rejects a live stroke or exceeding the bounded portable size. Not a `.ntdr` file.
     pub fn encode_portable(&self) -> Result<Vec<u8>, WebError> {
@@ -49,7 +51,7 @@ impl WebDocument {
         bytes.push(self.tool as u8);
         bytes.extend_from_slice(&self.foreground);
         bytes.extend_from_slice(&self.background);
-        for settings in self.settings {
+        for &settings in &self.settings[..WebTool::Smudge as usize] {
             encode_settings(&mut bytes, settings);
         }
         bytes.extend_from_slice(&self.active_layer().0.to_le_bytes());
@@ -87,10 +89,12 @@ impl WebDocument {
             reserve_payload(&mut bytes, payload.len())?;
             bytes.extend_from_slice(payload);
         }
-        for settings in self.settings {
-            bytes.extend_from_slice(&settings.size_minimum_u16.to_le_bytes());
-            bytes.extend_from_slice(&settings.opacity_minimum_u16.to_le_bytes());
+        for &settings in &self.settings[..WebTool::Smudge as usize] {
+            encode_pressure_minima(&mut bytes, settings);
         }
+        let smudge = self.settings[WebTool::Smudge as usize];
+        encode_settings(&mut bytes, smudge);
+        encode_pressure_minima(&mut bytes, smudge);
         if bytes.len() + CHECKSUM_BYTES > MAX_PORTABLE_BYTES {
             return Err(WebError::LimitExceeded);
         }
@@ -113,14 +117,8 @@ impl WebDocument {
         if !Self::has_portable_header(bytes) {
             return Err(WebError::UnsupportedVersion);
         }
-        let artist_settings = bytes.starts_with(MAGIC);
-        let max_flags = if artist_settings {
-            15
-        } else if bytes.starts_with(COLORING_MAGIC) {
-            3
-        } else {
-            1
-        };
+        let separate_smudge = bytes.starts_with(MAGIC);
+        let max_flags = portable_settings_flags(bytes);
         let has_color_effect = !bytes.starts_with(LEGACY_MAGIC);
         let (payload, checksum) = bytes.split_at(bytes.len() - CHECKSUM_BYTES);
         if blake3::hash(payload).as_bytes() != checksum {
@@ -135,13 +133,17 @@ impl WebDocument {
             height_px: reader.u32()?,
             pixels_per_inch: reader.u32()?,
         })?;
-        document.tool = *WebTool::ALL
+        let tool_count = WebTool::Smudge as usize + usize::from(separate_smudge);
+        document.tool = *WebTool::ALL[..tool_count]
             .get(usize::from(reader.byte()?))
             .ok_or(WebError::InvalidPortable)?;
         document.foreground = reader.array()?;
         document.background = reader.array()?;
-        for (tool, settings) in WebTool::ALL.into_iter().zip(&mut document.settings) {
-            *settings = decode_settings(&mut reader, tool, max_flags)?;
+        for (tool, settings) in WebTool::ALL
+            .into_iter()
+            .zip(&mut document.settings[..WebTool::Smudge as usize])
+        {
+            *settings = decode_settings(&mut reader, tool, max_flags, !separate_smudge)?;
             if matches!(tool, WebTool::Pencil2H | WebTool::Pencil2B)
                 && settings.hardness.to_bits() != 1.0_f32.to_bits()
             {
@@ -180,16 +182,36 @@ impl WebDocument {
         document.artwork.active = active;
         document.next_layer_id = next;
         document.artwork.tiles = decode_tiles(&mut reader, &ids)?;
-        if artist_settings {
-            for settings in &mut document.settings {
-                settings.size_minimum_u16 = u16::from_le_bytes(reader.array()?);
-                settings.opacity_minimum_u16 = u16::from_le_bytes(reader.array()?);
+        if separate_smudge || bytes.starts_with(WET_MAGIC) {
+            for settings in &mut document.settings[..WebTool::Smudge as usize] {
+                decode_pressure_minima(&mut reader, settings)?;
             }
+        }
+        if separate_smudge {
+            let mut smudge = decode_settings(&mut reader, WebTool::Smudge, max_flags, false)?;
+            decode_pressure_minima(&mut reader, &mut smudge)?;
+            document.settings[WebTool::Smudge as usize] = smudge;
         }
         if reader.offset != reader.bytes.len() {
             return Err(WebError::InvalidPortable);
         }
+        if !separate_smudge {
+            let mut preferences = document.preferences();
+            preferences.split_legacy_wet_brush();
+            document.tool = preferences.tool;
+            document.settings = preferences.brushes;
+        }
         Ok(document)
+    }
+}
+
+fn portable_settings_flags(bytes: &[u8]) -> u8 {
+    if bytes.starts_with(MAGIC) || bytes.starts_with(WET_MAGIC) {
+        0b1111
+    } else if bytes.starts_with(COLORING_MAGIC) {
+        0b0011
+    } else {
+        0b0001
     }
 }
 
@@ -210,6 +232,7 @@ fn decode_settings(
     reader: &mut Reader<'_>,
     tool: WebTool,
     max_flags: u8,
+    legacy_brush_slot: bool,
 ) -> Result<BrushSettings, WebError> {
     let size_px = f32::from_bits(reader.u32()?);
     let opacity = f32::from_bits(reader.u32()?);
@@ -218,8 +241,14 @@ fn decode_settings(
     if flags > max_flags {
         return Err(WebError::InvalidPortable);
     }
+    let mode = BrushMode::from_tag((flags >> 1) & 3).ok_or(WebError::InvalidPortable)?;
+    let tool = if legacy_brush_slot && tool == WebTool::SoftBrush && mode.is_wet() {
+        WebTool::Smudge
+    } else {
+        tool
+    };
     BrushSettings {
-        mode: BrushMode::from_tag((flags >> 1) & 3).ok_or(WebError::InvalidPortable)?,
+        mode,
         legacy_tip: max_flags < 15 || flags & 8 != 0,
         size_px,
         opacity,
@@ -231,6 +260,20 @@ fn decode_settings(
     }
     .validate(tool)
     .map_err(|_| WebError::InvalidPortable)
+}
+
+fn encode_pressure_minima(bytes: &mut Vec<u8>, settings: BrushSettings) {
+    bytes.extend_from_slice(&settings.size_minimum_u16.to_le_bytes());
+    bytes.extend_from_slice(&settings.opacity_minimum_u16.to_le_bytes());
+}
+
+fn decode_pressure_minima(
+    reader: &mut Reader<'_>,
+    settings: &mut BrushSettings,
+) -> Result<(), WebError> {
+    settings.size_minimum_u16 = u16::from_le_bytes(reader.array()?);
+    settings.opacity_minimum_u16 = u16::from_le_bytes(reader.array()?);
+    Ok(())
 }
 
 fn encode_layer(bytes: &mut Vec<u8>, layer: &LayerNode) -> Result<(), WebError> {

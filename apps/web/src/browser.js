@@ -110,6 +110,7 @@ export function beginIntegration() {
       try {
         const key = validateRecoveryKey(data);
         const config = validateIntegrationConfig(data.config);
+        integration.initializedConfig = true;
         integration.hostToolbar = data.config.hostToolbar === true;
         integration.webp = data.config.exportFormat === "webp";
         integration.animation = data.config.animation === true;
@@ -477,16 +478,25 @@ export function setBrushCursorDiameter(diameter) {
   brushCursorDiameter = diameter;
   updateBrushCursor?.();
 }
+function preferenceKey(key) {
+  if (canStartStandalone()) return `nyatidraw-web-ui-v1-${key}`;
+  if (key === "dock" && integration?.initializedConfig) {
+    return `nyatidraw-web-ui-v1-dock:${integration.origin}`;
+  }
+  return null;
+}
 export function loadPreference(key) {
-  if (hosted || framed) return null;
-  const value = localStorage.getItem(`nyatidraw-web-ui-v1-${key}`);
+  const slot = preferenceKey(key);
+  if (!slot) return null;
+  const value = localStorage.getItem(slot);
   if (value !== null && value.length > 1024) throw new Error("저장된 화면 설정이 너무 큽니다.");
   return value;
 }
 export function storePreference(key, value) {
-  if (hosted || framed) return;
+  const slot = preferenceKey(key);
+  if (!slot) return;
   if (value.length > 1024) throw new Error("화면 설정 크기 한도를 넘었습니다.");
-  localStorage.setItem(`nyatidraw-web-ui-v1-${key}`, value);
+  localStorage.setItem(slot, value);
 }
 export function setModalOpen(open) {
   if (open && !modalOpen) previousFocus = document.activeElement;

@@ -160,29 +160,44 @@ pub(super) fn editing_buttons(ui: &PanelUi, p: &UiProjection, layer: &LayerProje
 
 pub(super) fn style_actions(ui: &mut PanelUi, p: &UiProjection, layer: &LayerProjection) -> Div {
     let enabled = !busy(p);
-    let toggles = row()
-        .gap_x(px(4.))
-        .gap_y_0()
-        .children(style_toggles(layer).map(|(label, command, checked)| {
-            let command = EditorCommand::Layer(command);
-            let available = enabled && ui.view.host.supports_command(&command);
-            ui.command_button(label, command, enabled)
-                .accessibility_label(label)
-                .toggled(checked)
-                .w(px(79.))
-                .h(px(if ui.view.compact_workspace { 36. } else { 24. }))
-                .px(px(2.))
-                .when(!available, |b| b.opacity(0.48))
-                .child(
-                    row()
-                        .w_full()
-                        .flex_nowrap()
-                        .gap(px(5.))
-                        .child(check_mark(checked))
-                        .child(label),
-                )
-        }));
-    let mut display = column().gap_1().child(toggles);
+    let count = style_toggles(layer).count();
+    let max_columns = (((ui.panel_width + 4.) / 76.) as usize).clamp(1, count);
+    let columns = count.div_ceil(count.div_ceil(max_columns));
+    let mut toggles = style_toggles(layer).peekable();
+    let mut grid = column().gap_1().id("layer-style-toggles");
+    while toggles.peek().is_some() {
+        grid = grid.child(
+            row()
+                .flex_nowrap()
+                .children(
+                    toggles
+                        .by_ref()
+                        .take(columns)
+                        .map(|(label, command, checked)| {
+                            let command = EditorCommand::Layer(command);
+                            let available = enabled && ui.view.host.supports_command(&command);
+                            action_face(ui.command_button(label, command, enabled))
+                                .flex_1()
+                                .min_w_0()
+                                .rounded(px(5.))
+                                .border_color(rgb(0x747474))
+                                .label(label)
+                                .tooltip(label)
+                                .accessibility_label(label)
+                                .selected(checked)
+                                .toggled(checked)
+                                .when(checked, |b| {
+                                    b.bg(rgb(theme::ACTIVE_PANEL))
+                                        .border_color(rgb(theme::ACTIVE_TAB_LINE))
+                                        .text_color(rgb(theme::FOREGROUND))
+                                })
+                                .when(ui.view.compact_workspace, |b| b.min_h(px(36.)))
+                                .when(!available, |b| b.opacity(0.52))
+                        }),
+                ),
+        );
+    }
+    let mut display = column().gap_1().child(grid);
     if let (LayerTreeNodeId::Raster(id), Some(effect)) = (layer.id, layer.color_effect)
         && effect.enabled
     {

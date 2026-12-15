@@ -4,6 +4,9 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 mod appearance;
 mod menu;
 
+const LAYER_INLINE_WIDTH: f32 = 224.;
+const LAYER_RAIL_TILE: f32 = 36.;
+
 #[derive(Default)]
 pub(super) struct LayerInteraction {
     rows: BTreeMap<LayerTreeNodeId, LayerRow>,
@@ -149,6 +152,14 @@ fn edit_target(
 ) -> Stateful<Div> {
     let mask = matches!(target, RasterEditTarget::Mask { .. });
     let active = p.raster_target == Some(target);
+    let rail = is_panel_rail(ui);
+    let (width, height) = if rail {
+        (LAYER_RAIL_TILE, LAYER_RAIL_TILE)
+    } else if ui.panel_width < LAYER_INLINE_WIDTH {
+        (if mask { 34. } else { 42. }, 42.)
+    } else {
+        (if mask { 36. } else { 50. }, 50.)
+    };
     let backdrop = div().relative().size_full();
     let backdrop = if mask {
         backdrop.bg(black())
@@ -156,8 +167,8 @@ fn edit_target(
         backdrop.child(checkerboard())
     };
     let button = target_button_with_focus(ui, p, layer, target, row_focus)
-        .w(px(if mask { 36. } else { 50. }))
-        .h(px(50.))
+        .w(px(width))
+        .h(px(height))
         .p_0()
         .child(
             div()
@@ -167,7 +178,7 @@ fn edit_target(
                 .child(backdrop.when_some(image, |b, img| {
                     b.child(img.absolute().inset_0().size_full())
                 }))
-                .when(mask, |d| {
+                .when(mask && !rail, |d| {
                     d.child(
                         div()
                             .absolute()
@@ -210,6 +221,49 @@ fn edit_target(
         },
         button,
     )
+}
+
+fn raster_edit_targets(
+    ui: &mut PanelUi,
+    p: &UiProjection,
+    layer: &LayerProjection,
+    layer_id: LayerId,
+    thumbnails: &nyatidraw_editor_ui::preview::LayerThumbnailSnapshot,
+    focus: &FocusHandle,
+) -> [Option<Stateful<Div>>; 2] {
+    let frame = thumbnails.frames.get(&layer_id);
+    let image_key = Thumbnail::Layer(layer_id);
+    let image = frame
+        .and_then(|f| ui.thumbnail(image_key, &f.data_uri))
+        .or_else(|| ui.cached_thumbnail(image_key));
+    let image = edit_target(
+        ui,
+        p,
+        layer,
+        RasterEditTarget::Image(layer_id),
+        image,
+        focus.clone(),
+    );
+    let mask = layer.mask.map(|mask| {
+        let mask_key = Thumbnail::Mask(mask.id);
+        let image = frame
+            .and_then(|f| f.mask.as_ref())
+            .filter(|f| f.mask == mask.id)
+            .and_then(|f| ui.thumbnail(mask_key, &f.data_uri))
+            .or_else(|| ui.cached_thumbnail(mask_key));
+        edit_target(
+            ui,
+            p,
+            layer,
+            RasterEditTarget::Mask {
+                layer: layer_id,
+                mask: mask.id,
+            },
+            image,
+            focus.clone(),
+        )
+    });
+    [Some(image), mask]
 }
 
 fn disabled_mask_mark() -> impl IntoElement {
@@ -308,29 +362,6 @@ fn action_face(button: Button) -> Button {
         .border_color(rgb(theme::DIALOG_BUTTON_BORDER))
 }
 
-fn check_mark(checked: bool) -> Div {
-    div()
-        .size(px(14.))
-        .flex_shrink_0()
-        .rounded(px(3.))
-        .border_1()
-        .border_color(rgb(if checked {
-            theme::ACTIVE_TAB_LINE
-        } else {
-            theme::DIALOG_BUTTON_BORDER
-        }))
-        .bg(rgb(if checked {
-            theme::ACTIVE_PANEL
-        } else {
-            theme::DIALOG_SURFACE
-        }))
-        .text_center()
-        .text_color(rgb(theme::FOREGROUND))
-        .text_size(px(12.))
-        .line_height(px(12.))
-        .when(checked, |d| d.child("✓"))
-}
-
 pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let enabled = !busy(p);
     if ui.view.panels.last_active_layer != p.active_layer {
@@ -351,35 +382,105 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
         matches!(key, Thumbnail::Frame(_) | Thumbnail::Brush) || live_targets.contains(&key)
     });
     let selected = selected_layer(ui.view, p);
+    let rail = is_panel_rail(ui);
+    let inline = ui.panel_width >= LAYER_INLINE_WIDTH;
     let compact = ui.view.compact_workspace;
-    let mut panel = column().size_full().min_h_0().gap_1().child(
-        row().children(
-            [
-                ("레이어 추가", LayerCommand::AddRaster),
-                ("그룹 추가", LayerCommand::AddGroup),
-                ("흰 배경", LayerCommand::AddWhiteBackground),
-            ]
-            .map(|(label, cmd)| {
-                action_face(ui.button(label, EditorCommand::Layer(cmd), false, enabled))
-                    .flex_grow(1.)
-                    .when(compact, |button| button.min_h(px(36.)))
-            }),
-        ),
-    );
+    let mut controls = column().gap_1();
+    if !rail {
+        controls = controls.child(
+            row().children(
+                [
+                    ("레이어 추가", LayerCommand::AddRaster),
+                    ("그룹 추가", LayerCommand::AddGroup),
+                    ("흰 배경", LayerCommand::AddWhiteBackground),
+                ]
+                .map(|(label, cmd)| {
+                    action_face(ui.button(label, EditorCommand::Layer(cmd), false, enabled))
+                        .flex_grow(1.)
+                        .when(compact, |button| button.min_h(px(36.)))
+                }),
+            ),
+        );
+        if let Some(layer) = p.layers.iter().find(|l| Some(l.id) == selected) {
+            controls = controls.child(style_controls(ui, p, layer));
+        }
+    }
     let mut hidden_below = None;
     let based_on = p.revision;
-    if let Some(layer) = p.layers.iter().find(|l| Some(l.id) == selected) {
-        panel = panel.child(style_controls(ui, p, layer));
-    }
     let rows = &mut ui.view.panels.layer_interaction.rows;
     rows.values_mut().for_each(|row| row.rendered = false);
-    let mut list = column().gap_1();
+    let mut list = if rail {
+        panel_rail(ui).child(panel_icon_button(
+            ui.command_button(
+                "add-layer-rail",
+                EditorCommand::Layer(LayerCommand::AddRaster),
+                enabled,
+            ),
+            "레이어 추가",
+            IconName::Plus,
+        ))
+    } else {
+        column().gap_1()
+    }
+    .id("layer-tiles");
     for layer in &p.layers {
         if hidden_below.is_some_and(|depth| layer.depth > depth) {
             continue;
         }
         hidden_below = None;
         let id = layer.id;
+        if let LayerTreeNodeId::Group(group) = id
+            && ui.view.panels.collapsed_groups.contains(&group)
+        {
+            hidden_below = Some(layer.depth);
+        }
+        if rail {
+            match id {
+                LayerTreeNodeId::Group(group) => {
+                    let collapsed = hidden_below.is_some();
+                    let label = format!(
+                        "{} · {}",
+                        layer.name,
+                        if collapsed {
+                            "그룹 펼치기"
+                        } else {
+                            "그룹 접기"
+                        },
+                    );
+                    let tile = compact_ghost_button(format!("layer-rail-{id:?}"))
+                        .w(px(LAYER_RAIL_TILE))
+                        .h(px(LAYER_RAIL_TILE))
+                        .p_0()
+                        .selected(selected == Some(id))
+                        .accessibility_label(label.clone())
+                        .tooltip(label)
+                        .child(icon(IconName::Folder).size(px(16.)))
+                        .child(icon(if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        }))
+                        .on_click(ui.cx.listener(move |v, _, window, cx| {
+                            window.focus(&v.focus, cx);
+                            if !v.panels.collapsed_groups.remove(&group) {
+                                v.panels.collapsed_groups.insert(group);
+                            }
+                            cx.notify();
+                        }));
+                    list = list.child(tile);
+                }
+                LayerTreeNodeId::Raster(layer_id) => {
+                    let focus = ui.view.focus.clone();
+                    let targets = raster_edit_targets(ui, p, layer, layer_id, &thumbnails, &focus);
+                    list = list.child(
+                        panel_rail(ui)
+                            .id(format!("layer-rail-{id:?}"))
+                            .children(targets.into_iter().flatten()),
+                    );
+                }
+            }
+            continue;
+        }
         let focus = ui
             .view
             .panels
@@ -450,16 +551,13 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
             .w_full()
             .track_focus(&focus.focus)
             .min_w_0()
-            .flex_nowrap()
+            .when(inline, |d| d.flex_nowrap().min_h(px(58.)))
             .gap(px(2.))
             .pr(px(2.))
             .py(px(3.))
-            .pl(px(2. + f32::from(layer.depth.saturating_sub(1)) * 9.))
-            .min_h(px(if matches!(id, LayerTreeNodeId::Group(_)) {
-                58.
-            } else {
-                66.
-            }))
+            .pl(px(2.
+                + (f32::from(layer.depth.saturating_sub(1)) * 9.)
+                    .min(((ui.panel_width - 160.) * 0.5).clamp(0., 36.))))
             .border_1()
             .border_color(rgb(0x555555))
             .when(active_raster, |d| {
@@ -526,10 +624,7 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
         line = line.child(row_control("visibility-control", eye));
         match id {
             LayerTreeNodeId::Group(group) => {
-                let collapsed = ui.view.panels.collapsed_groups.contains(&group);
-                if collapsed {
-                    hidden_below = Some(layer.depth);
-                }
+                let collapsed = hidden_below.is_some();
                 let expander = compact_ghost_button("collapse-group")
                     .p_0()
                     .w(px(16.))
@@ -560,62 +655,33 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     .child(icon(IconName::Folder).size(px(16.)));
             }
             LayerTreeNodeId::Raster(layer_id) => {
-                let frame = thumbnails.frame(layer_id);
-                let image_key = Thumbnail::Layer(layer_id);
-                let image = frame
-                    .as_ref()
-                    .and_then(|f| ui.thumbnail(image_key, &f.data_uri))
-                    .or_else(|| ui.cached_thumbnail(image_key));
-                line = line.child(edit_target(
-                    ui,
-                    p,
-                    layer,
-                    RasterEditTarget::Image(layer_id),
-                    image,
-                    focus.focus.clone(),
-                ));
-                if let Some(mask) = layer.mask {
-                    let mask_key = Thumbnail::Mask(mask.id);
-                    let image = frame
-                        .as_ref()
-                        .and_then(|f| f.mask.as_ref())
-                        .filter(|f| f.mask == mask.id)
-                        .and_then(|f| ui.thumbnail(mask_key, &f.data_uri))
-                        .or_else(|| ui.cached_thumbnail(mask_key));
-                    line = line.child(edit_target(
-                        ui,
-                        p,
-                        layer,
-                        RasterEditTarget::Mask {
-                            layer: layer_id,
-                            mask: mask.id,
-                        },
-                        image,
-                        focus.focus.clone(),
-                    ));
-                }
+                let targets =
+                    raster_edit_targets(ui, p, layer, layer_id, &thumbnails, &focus.focus);
+                line = line.children(targets.into_iter().flatten());
             }
         }
-        let detail = appearance::layer_status(p, layer, selected_group);
-        line = line.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .items_start()
-                .child(name)
-                .child(
-                    div()
-                        .w_full()
-                        .text_xs()
-                        .whitespace_normal()
-                        .line_height(px(13.))
-                        .text_color(rgb(0xe0e0e0))
-                        .child(detail),
-                ),
-        );
+        let details = div()
+            .when(inline, |d| d.flex_1())
+            .when(!inline, |d| d.w_full())
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .items_start()
+            .child(name)
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .whitespace_normal()
+                    .line_height(px(13.))
+                    .text_color(rgb(0xe0e0e0))
+                    .child(appearance::layer_status(p, layer, selected_group)),
+            );
+        let mut details = Some(details);
+        if inline {
+            line = line.children(details.take());
+        }
         let show = ui.view.layer_menu_target() == Some(id);
         let menu = compact_ghost_button("layer-options")
             .p_0()
@@ -724,13 +790,27 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     }
                 }));
         }
-        list = list.child(line);
+        list = list.child(line.children(details));
     }
     ui.view
         .panels
         .layer_interaction
         .rows
         .retain(|_, row| row.rendered);
+    if rail {
+        return panel_rail(ui).child(list);
+    }
+    let mut panel = column().size_full().min_h_0().gap_1();
+    let min_pinned_height = if ui.panel_width < 240. { 420. } else { 340. };
+    if ui.panel_height >= min_pinned_height {
+        panel = panel.child(controls.flex_shrink_0());
+    } else {
+        list = column()
+            .gap_1()
+            .child(controls)
+            .child(list)
+            .id("layer-stack");
+    }
     let scroll = ui.view.pen_scroll_target("layer-list");
     panel.child(
         scroll.vertical(

@@ -10,8 +10,8 @@ use nyatidraw_input::{
 use nyatidraw_paint_cpu::{CpuCanvas, PremultipliedRgba8};
 
 use crate::{
-    Artwork, BrushPreset, CanvasUpdate, MAX_COORDINATE, StrokePoint, TILE_BYTE_LEN, TILE_EDGE,
-    TileKey, WebDocument, WebError, WebTool, difference, srgb8_to_linear_premultiplied,
+    Artwork, BrushPreset, BrushSettings, CanvasUpdate, MAX_COORDINATE, StrokePoint, TILE_BYTE_LEN,
+    TILE_EDGE, TileKey, WebDocument, WebError, WebTool, difference, srgb8_to_linear_premultiplied,
     within_resident_tile_budget,
 };
 
@@ -101,9 +101,30 @@ impl GridReplay {
 impl WebDocument {
     #[must_use]
     pub fn brush_preset(&self) -> BrushPreset {
+        Self::preset_for(self.tool, self.brush_settings())
+    }
+
+    #[must_use]
+    pub fn preview_brush_preset(values: nyatidraw_api::BrushPresetValues) -> BrushPreset {
+        use nyatidraw_api::{DrawingTool, PencilTemplate};
+        let tool = match (values.tool, values.pencil_template) {
+            (DrawingTool::Pencil, PencilTemplate::Mechanical2H) => WebTool::Pencil2H,
+            (DrawingTool::Pencil, PencilTemplate::Graphite2B) => WebTool::Pencil2B,
+            (DrawingTool::Brush, _) if values.settings.mode.is_wet() => WebTool::Smudge,
+            (DrawingTool::Brush, _) => WebTool::SoftBrush,
+            (DrawingTool::Eraser, _) => WebTool::Eraser,
+            _ => WebTool::Pen,
+        };
+        Self::preset_for(
+            tool,
+            BrushSettings::from_protocol(values.size_tenths, values.opacity_u16, values.settings)
+                .normalized_for(tool),
+        )
+    }
+
+    fn preset_for(tool: WebTool, settings: BrushSettings) -> BrushPreset {
         use nyatidraw_brush::ArtistTip;
-        let settings = self.brush_settings();
-        let mut preset = self.tool.preset();
+        let mut preset = tool.preset();
         if settings.mode == crate::BrushMode::Coloring {
             preset.id = nyatidraw_brush::BrushPresetId(21);
             preset.flow = 1.0;
@@ -121,19 +142,19 @@ impl WebDocument {
             opacity_min_ratio: f32::from(settings.opacity_minimum_u16) / f32::from(u16::MAX),
             ..preset
         };
-        if !matches!(self.tool, WebTool::Pencil2H | WebTool::Pencil2B) {
+        if !matches!(tool, WebTool::Pencil2H | WebTool::Pencil2B) {
             preset = preset.with_wide_round_spacing();
         }
         if settings.mode.is_wet() {
             return ArtistTip::Wet.configure(preset);
         }
         if settings.legacy_tip {
-            if matches!(self.tool, WebTool::Pencil2H | WebTool::Pencil2B) {
+            if matches!(tool, WebTool::Pencil2H | WebTool::Pencil2B) {
                 preset.engine_version = nyatidraw_brush::CONTINUOUS_PENCIL_ENGINE_VERSION;
             }
             return preset;
         }
-        match self.tool {
+        match tool {
             WebTool::Pencil2H | WebTool::Pencil2B => preset,
             WebTool::Pen => ArtistTip::InkPen.configure(preset),
             WebTool::Eraser => ArtistTip::Eraser.configure(preset),
@@ -141,6 +162,7 @@ impl WebDocument {
                 ArtistTip::HardRound.configure(preset)
             }
             WebTool::SoftBrush => ArtistTip::SoftRound.configure(preset),
+            WebTool::Smudge => ArtistTip::Wet.configure(preset),
         }
     }
 
@@ -520,6 +542,9 @@ impl WebDocument {
     #[allow(clippy::cast_possible_truncation)]
     fn paint_dabs(&mut self, dabs: &[BrushDab]) -> Result<CanvasUpdate, WebError> {
         let stroke = self.stroke.as_ref().ok_or(WebError::NoStroke)?;
+        if dabs.is_empty() {
+            return Ok(CanvasUpdate::default());
+        }
         if stroke.wet.is_some() {
             return self.paint_wet_dabs(dabs);
         }
@@ -1111,7 +1136,7 @@ mod tests {
         let mut pixels = vec![0; 16 * 8 * 4];
         pixels[(4 * 16 + 6) * 4..(4 * 16 + 7) * 4].copy_from_slice(&[255, 0, 0, 255]);
         let mut doc = WebDocument::import_rgba8(16, 8, &pixels).unwrap();
-        doc.select_tool(WebTool::SoftBrush).unwrap();
+        doc.select_tool(WebTool::Smudge).unwrap();
         doc.set_brush_settings(crate::BrushSettings {
             mode: crate::BrushMode::Smudge,
             size_px: 96.0,
@@ -1153,6 +1178,14 @@ mod tests {
         for mode in [crate::BrushMode::Smudge, crate::BrushMode::Blur] {
             let mut doc = WebDocument::import_rgba8(160, 16, &rgba).unwrap();
             doc.select_tool(WebTool::SoftBrush).unwrap();
+            let dry_settings = crate::BrushSettings {
+                mode: crate::BrushMode::Soft,
+                size_px: 3.0,
+                smoothing: 42,
+                ..doc.brush_settings()
+            };
+            doc.set_brush_settings(dry_settings).unwrap();
+            doc.select_tool(WebTool::Smudge).unwrap();
             doc.set_brush_settings(crate::BrushSettings {
                 mode,
                 size_px: 12.0,
@@ -1191,8 +1224,13 @@ mod tests {
                     assert_eq!(doc.snapshot(), &before);
                     doc.redo().unwrap();
                     assert_eq!(doc.snapshot(), &closed);
-                    let reopened =
+                    let mut reopened =
                         WebDocument::decode_portable(&doc.encode_portable().unwrap()).unwrap();
+                    assert_eq!(reopened.brush_settings(), doc.brush_settings());
+                    reopened.select_tool(WebTool::SoftBrush).unwrap();
+                    assert_eq!(reopened.brush_settings(), dry_settings);
+                    reopened.select_tool(WebTool::Smudge).unwrap();
+                    assert_eq!(reopened.brush_settings(), doc.brush_settings());
                     assert_eq!(reopened.snapshot(), &closed);
                     assert_eq!(
                         reopened.export_rgba8().unwrap(),

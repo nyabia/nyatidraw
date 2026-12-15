@@ -734,8 +734,9 @@ impl GpuCompositeScene {
         self.sparse_preview_tiles.clear();
         self.sparse_coordinates = self
             .sparse_closed_tiles
-            .keys()
-            .map(|key| key.coordinate())
+            .iter()
+            .filter(|(key, bytes)| has_off_page_ink(key.coordinate(), self.document_size, bytes))
+            .map(|(key, _)| key.coordinate())
             .collect();
         Ok(())
     }
@@ -1341,18 +1342,7 @@ impl GpuCompositeScene {
                 if tile_requires_sparse(key.coordinate(), self.document_size) {
                     self.restore_sparse_live_tile(*key)
                         .map_err(|()| LiveStrokeError::SparseAtlasExhausted)?;
-                    if !self.sparse_closed_tiles.contains_key(key)
-                        && !self
-                            .sparse_closed_tiles
-                            .keys()
-                            .any(|candidate| candidate.coordinate() == key.coordinate())
-                        && !self
-                            .sparse_preview_tiles
-                            .iter()
-                            .any(|candidate| candidate.coordinate() == key.coordinate())
-                    {
-                        self.sparse_coordinates.remove(&key.coordinate());
-                    }
+                    self.prune_sparse_coordinate(key.coordinate());
                 }
                 self.invalidate_raster_tile(key.layer, key.coordinate())
                     .map_err(|error| match error {
@@ -1551,29 +1541,18 @@ impl GpuCompositeScene {
             || origin_y + i64::from(TILE_EDGE) > doc_height;
         if has_workspace_pixels {
             self.sparse_preview_tiles.remove(&key);
+            // Keep the complete tile as a blend source if another layer crosses the edge.
             if pixels.iter().all(|byte| *byte == 0) {
                 self.sparse_closed_tiles.remove(&key);
-                if !self
-                    .sparse_closed_tiles
-                    .keys()
-                    .any(|candidate| candidate.coordinate() == key.coordinate())
-                    && !self
-                        .sparse_preview_tiles
-                        .iter()
-                        .any(|candidate| candidate.coordinate() == key.coordinate())
-                    && !self.live_stroke.as_ref().is_some_and(|stroke| {
-                        stroke
-                            .dirty_tiles
-                            .iter()
-                            .any(|candidate| candidate.coordinate() == key.coordinate())
-                    })
-                {
-                    self.sparse_coordinates.remove(&key.coordinate());
-                }
+                self.prune_sparse_coordinate(key.coordinate());
             } else {
                 self.sparse_closed_tiles
                     .insert(key, pixels.to_vec().into_boxed_slice());
-                self.sparse_coordinates.insert(key.coordinate());
+                if has_off_page_ink(key.coordinate(), self.document_size, pixels) {
+                    self.sparse_coordinates.insert(key.coordinate());
+                } else {
+                    self.prune_sparse_coordinate(key.coordinate());
+                }
             }
             if let Some(surface) = self.sparse_atlas.surface(SparseSurfaceKey::Raster(key)) {
                 self.queue.write_texture(
@@ -1916,6 +1895,28 @@ impl GpuCompositeScene {
             .insert(parent, index, node.clone())
             .map_err(CompositeRenderError::LayerTree)?;
         Ok(())
+    }
+
+    fn prune_sparse_coordinate(&mut self, coordinate: TileCoordinate) {
+        if !self.sparse_coordinates.contains(&coordinate)
+            || self
+                .sparse_preview_tiles
+                .iter()
+                .any(|key| key.coordinate() == coordinate)
+            || self.live_stroke.as_ref().is_some_and(|stroke| {
+                stroke
+                    .dirty_tiles
+                    .iter()
+                    .any(|key| key.coordinate() == coordinate)
+            })
+            || self.sparse_closed_tiles.iter().any(|(key, pixels)| {
+                key.coordinate() == coordinate
+                    && has_off_page_ink(coordinate, self.document_size, pixels)
+            })
+        {
+            return;
+        }
+        self.sparse_coordinates.remove(&coordinate);
     }
 
     fn protected_sparse_surfaces(&self) -> BTreeSet<SparseSurfaceKey> {
@@ -3638,6 +3639,28 @@ fn signed_dirty_for_keys(keys: impl Iterator<Item = TileKey>) -> Option<crate::S
     })
 }
 
+fn has_off_page_ink(coordinate: TileCoordinate, document_size: [u32; 2], pixels: &[u8]) -> bool {
+    let edge = TILE_EDGE as usize;
+    let inside = |axis: i32, limit: u32| {
+        usize::try_from(axis).map_or(0, |index| {
+            (limit as usize)
+                .saturating_sub(index.saturating_mul(edge))
+                .min(edge)
+        })
+    };
+    let width = inside(coordinate.x, document_size[0]);
+    let height = inside(coordinate.y, document_size[1]);
+    let stride = edge * RGBA8_BYTES_PER_PIXEL as usize;
+    let (rows, bottom) = pixels.split_at(height * stride);
+    bottom.iter().any(|&byte| byte != 0)
+        || (width < edge
+            && rows.chunks_exact(stride).any(|row| {
+                row[width * RGBA8_BYTES_PER_PIXEL as usize..]
+                    .iter()
+                    .any(|&byte| byte != 0)
+            }))
+}
+
 fn tile_requires_sparse(coordinate: TileCoordinate, document_size: [u32; 2]) -> bool {
     let origin_x = i64::from(coordinate.x) * i64::from(TILE_EDGE);
     let origin_y = i64::from(coordinate.y) * i64::from(TILE_EDGE);
@@ -3718,6 +3741,33 @@ fn mask_owner(group: &GroupNode, id: nyatidraw_api::MaskId) -> Option<LayerId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_white_background_at_a_partial_page_edge_does_not_require_a_workspace_pass() {
+        let size = [1920, 1080];
+        let edge = TILE_EDGE as usize;
+        let coordinate = TileCoordinate {
+            mip: 0,
+            x: 0,
+            y: i32::try_from(size[1] / TILE_EDGE).unwrap(),
+        };
+        let mut pixels = vec![0; TILE_BYTE_LEN];
+        let end = (1080 % edge) * edge * 4;
+        pixels[..end].fill(255);
+        assert!(!has_off_page_ink(coordinate, size, &pixels));
+        pixels[end + 3] = 1;
+        assert!(has_off_page_ink(coordinate, size, &pixels));
+        pixels.fill(0);
+        pixels[7] = 255;
+        let origin = TileCoordinate { mip: 0, x: 0, y: 0 };
+        assert!(has_off_page_ink(origin, [1, 2], &pixels));
+        assert!(!has_off_page_ink(origin, [2, 2], &pixels));
+        assert!(has_off_page_ink(
+            TileCoordinate { x: -1, ..origin },
+            size,
+            &pixels
+        ));
+    }
 
     #[test]
     fn workspace_batches_never_drop_live_backups_or_partially_admit_composites() {

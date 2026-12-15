@@ -4,6 +4,13 @@ const MIN_SPLIT_PER_MILLE: u16 = 1;
 const MAX_SPLIT_PER_MILLE: u16 = 999;
 const MAX_DOCK_DEPTH: usize = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SizeDock {
+    Stacked,
+    BesideTools,
+    BesideCanvas,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PanelKind {
     Canvas,
@@ -156,68 +163,88 @@ impl DockTree {
 
     #[must_use]
     pub fn safe_default() -> Self {
-        let brush_column = DockNode::Split {
-            axis: DockAxis::Vertical,
-            first_per_mille: 240,
-            first: Box::new(DockNode::Panel(PanelKind::Brush)),
-            second: Box::new(DockNode::Panel(PanelKind::ToolProperties)),
-        };
-        Self::default_with_brush_column(brush_column, true)
+        Self::workspace(SizeDock::BesideCanvas)
     }
 
-    /// Replace the exact pre-rail default, not layouts with custom splits, tabs, or toolbars.
+    /// Upgrade only a factory layout, never a user's resized or rearranged workspace.
     #[must_use]
-    pub fn migrate_legacy_default(self) -> Self {
-        let combined_column = Self::brush_stack(DockNode::Panel(PanelKind::Brush));
-        if self == Self::default_with_brush_column(combined_column, false) {
+    pub fn migrate_legacy_default(self, pre_rail: bool) -> Self {
+        let old = if pre_rail {
+            SizeDock::Stacked
+        } else {
+            SizeDock::BesideTools
+        };
+        if self == Self::workspace(old) {
             Self::safe_default()
         } else {
             self
         }
     }
 
-    fn default_with_brush_column(brush_column: DockNode, size_rail: bool) -> Self {
-        let workspace = DockNode::Split {
-            axis: DockAxis::Horizontal,
-            first_per_mille: 80,
-            first: Box::new(brush_column),
-            second: Box::new(DockNode::Split {
-                axis: DockAxis::Horizontal,
-                first_per_mille: 820,
-                first: Box::new(DockNode::Panel(PanelKind::Canvas)),
-                second: Box::new(DockNode::Split {
-                    axis: DockAxis::Vertical,
-                    first_per_mille: 250,
-                    first: Box::new(DockNode::Panel(PanelKind::Navigator)),
-                    second: Box::new(DockNode::Split {
-                        axis: DockAxis::Vertical,
-                        first_per_mille: 330,
-                        first: Box::new(DockNode::Panel(PanelKind::Color)),
-                        second: Box::new(DockNode::Tabs {
-                            active: 0,
-                            panels: vec![PanelKind::Layers, PanelKind::History],
-                        }),
-                    }),
-                }),
-            }),
+    fn workspace(sizes: SizeDock) -> Self {
+        use DockAxis::{Horizontal, Vertical};
+        use DockNode::Panel;
+        let split = |axis, first_per_mille, first, second| DockNode::Split {
+            axis,
+            first_per_mille,
+            first: Box::new(first),
+            second: Box::new(second),
         };
-        let workspace = if size_rail {
-            DockNode::Split {
-                axis: DockAxis::Horizontal,
-                first_per_mille: 26,
-                first: Box::new(DockNode::Panel(PanelKind::BrushSizes)),
-                second: Box::new(workspace),
-            }
-        } else {
-            workspace
+        let sidebar = split(
+            Vertical,
+            250,
+            Panel(PanelKind::Navigator),
+            split(
+                Vertical,
+                330,
+                Panel(PanelKind::Color),
+                DockNode::Tabs {
+                    active: 0,
+                    panels: vec![PanelKind::Layers, PanelKind::History],
+                },
+            ),
+        );
+        let canvas = split(
+            Horizontal,
+            if sizes == SizeDock::BesideCanvas {
+                755
+            } else {
+                820
+            },
+            Panel(PanelKind::Canvas),
+            sidebar,
+        );
+        let properties = || {
+            split(
+                Vertical,
+                240,
+                Panel(PanelKind::Brush),
+                Panel(PanelKind::ToolProperties),
+            )
+        };
+        let rail = Panel(PanelKind::BrushSizes);
+        let work = match sizes {
+            SizeDock::Stacked => split(
+                Horizontal,
+                80,
+                Self::brush_stack(Panel(PanelKind::Brush)),
+                canvas,
+            ),
+            SizeDock::BesideTools => split(
+                Horizontal,
+                26,
+                rail,
+                split(Horizontal, 80, properties(), canvas),
+            ),
+            SizeDock::BesideCanvas => split(
+                Horizontal,
+                175,
+                properties(),
+                split(Horizontal, 26, rail, canvas),
+            ),
         };
         Self {
-            root: DockNode::Split {
-                axis: DockAxis::Horizontal,
-                first_per_mille: 30,
-                first: Box::new(DockNode::Panel(PanelKind::Tools)),
-                second: Box::new(workspace),
-            },
+            root: split(Horizontal, 30, Panel(PanelKind::Tools), work),
             top: PanelKind::TOOLBARS.to_vec(),
         }
     }
@@ -526,6 +553,16 @@ fn place_beside(target: DockNode, panel: PanelKind, position: DockPosition) -> D
         DockPosition::Bottom => (DockAxis::Vertical, false),
         DockPosition::Tab => unreachable!("handled above"),
     };
+    let share = if matches!(panel, PanelKind::BrushSizes | PanelKind::Tools)
+        && matches!(target, DockNode::Panel(PanelKind::Canvas))
+    {
+        match axis {
+            DockAxis::Horizontal => 26,
+            DockAxis::Vertical => 55,
+        }
+    } else {
+        500
+    };
     let moving = Box::new(DockNode::Panel(panel));
     let target = Box::new(target);
     let (first, second) = if moving_first {
@@ -535,7 +572,7 @@ fn place_beside(target: DockNode, panel: PanelKind, position: DockPosition) -> D
     };
     DockNode::Split {
         axis,
-        first_per_mille: 500,
+        first_per_mille: if moving_first { share } else { 1000 - share },
         first,
         second,
     }

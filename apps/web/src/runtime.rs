@@ -525,6 +525,20 @@ impl Editor {
         }
     }
 
+    pub(crate) fn try_select_tool(
+        &self,
+        selected: DrawingTool,
+        configure_brush: impl FnOnce(&mut WebDocument) -> Result<(), WebError>,
+    ) -> Result<(), String> {
+        self.try_runtime_edit(false, |runtime| {
+            configure_brush(&mut runtime.document).map_err(|error| error.to_string())?;
+            runtime.selected_tool = selected;
+            runtime.document.set_project_tool(selected);
+            browser::set_canvas_tool(canvas_input_mode(selected));
+            Ok(None)
+        })
+    }
+
     pub fn try_preferences(
         &self,
         operation: impl FnOnce(&mut WebDocument) -> Result<(), WebError>,
@@ -608,6 +622,7 @@ impl Editor {
         let cell = self.runtime.peek().clone();
         let mut save = false;
         let mut refresh = false;
+        let mut redraw = true;
         let result = (|| {
             let mut borrow = cell.borrow_mut();
             let Some(runtime) = borrow.as_mut() else {
@@ -1003,6 +1018,10 @@ impl Editor {
                     return Err(error.to_string());
                 }
             };
+            if phase == "move" && !update.changed {
+                redraw = false;
+                return Ok(());
+            }
             if phase == "begin" {
                 let size = (runtime.document.brush_settings().size_px * 10.0).round() as u16;
                 runtime.recent_sizes.retain(|previous| *previous != size);
@@ -1043,7 +1062,9 @@ impl Editor {
         if refresh {
             self.refresh();
         }
-        self.redraw();
+        if redraw {
+            self.redraw();
+        }
         if save {
             self.persist();
         }
@@ -1199,7 +1220,7 @@ impl Editor {
             if !runtime.save_pending {
                 runtime.save_due_by = now + RECOVERY_MAX_WAIT_MS;
             }
-            runtime.save_not_before = if hosted || runtime.download_pending {
+            runtime.save_not_before = if runtime.download_pending {
                 now
             } else {
                 (now + RECOVERY_QUIET_MS).min(runtime.save_due_by)

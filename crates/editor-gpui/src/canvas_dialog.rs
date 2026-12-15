@@ -14,7 +14,9 @@ use nyatidraw_editor_ui::canvas_size::{
 const MULTIPLIERS: [u32; 3] = [2, 3, 5];
 const RESIZE_HELP: &str =
     "왼쪽 위 기준으로 출력 영역만 바뀝니다. 그림은 회전하거나 지워지지 않습니다.";
-const NEW_HELP: &str = "투명한 레이어 하나로 시작합니다. 지금 그림을 보관하려면 먼저 저장하세요.";
+const NEW_HELP: &str = "새 창에 투명 레이어 하나로 시작합니다. 지금 그림은 그대로 열어 둡니다.";
+const REPLACE_HELP: &str =
+    "지금 그림을 새 그림으로 바꿉니다. 보관하려면 먼저 작업 파일을 내려받으세요.";
 
 /// A presentation of the shared draft for a host with real browser text inputs.
 pub struct CanvasDialog<'a> {
@@ -25,7 +27,6 @@ pub struct CanvasDialog<'a> {
     pub help: &'static str,
     pub error: Option<&'a str>,
     pub invalid_dimensions: bool,
-    pub more: bool,
     pub busy: bool,
     pub can_apply: bool,
     pub can_crop: bool,
@@ -46,7 +47,6 @@ pub enum CanvasDialogAction {
     Width(String),
     Height(String),
     Preset(usize),
-    More,
     Swap,
     Scale(u32),
     Undo,
@@ -94,7 +94,6 @@ pub(super) struct PageDraft {
     native: Option<NativeInputs>,
     appearance: Option<appearance::ResizeAppearance>,
     export: Option<ExportDraft>,
-    more: bool,
     pending: Option<PendingResize>,
     error: Option<String>,
     last_axis: Option<usize>,
@@ -162,13 +161,16 @@ impl PageDraft {
                 .current
                 .source
                 .and_then(|(preset, multiplier)| (multiplier == 1).then_some(preset.name)),
-            help: if creating { NEW_HELP } else { RESIZE_HELP },
+            help: match self.mode {
+                PageMode::New(_) if self.native.is_some() => NEW_HELP,
+                PageMode::New(_) => REPLACE_HELP,
+                _ => RESIZE_HELP,
+            },
             error: self
                 .error
                 .as_deref()
                 .or_else(|| size.as_ref().err().copied()),
             invalid_dimensions: size.is_err(),
-            more: self.more,
             busy,
             can_apply: !busy && size.is_ok(),
             can_crop: !creating
@@ -359,7 +361,6 @@ impl EditorView {
             native,
             appearance,
             export,
-            more: false,
             pending: None,
             error: None,
             last_axis: None,
@@ -513,7 +514,6 @@ impl EditorView {
                     page.model.choose_preset(preset);
                 }
             }
-            CanvasDialogAction::More => page.more = !page.more,
             CanvasDialogAction::Swap => page.model.swap_axes(),
             CanvasDialogAction::Scale(factor)
                 if MULTIPLIERS.contains(&factor) && page.can_scale(factor) =>
@@ -623,10 +623,10 @@ impl EditorView {
 mod resize_view;
 
 impl EditorView {
-    pub(super) fn native_resize_dialog_open(&self) -> bool {
+    pub(super) fn native_size_dialog_open(&self) -> bool {
         self.page
             .as_ref()
-            .is_some_and(|page| matches!(page.mode, PageMode::Resize) && page.native.is_some())
+            .is_some_and(|page| page.export.is_none() && page.native.is_some())
     }
 
     pub(super) fn page_dialog(
@@ -640,106 +640,7 @@ impl EditorView {
             return Some(self.export_dialog(page, native, export, cx));
         }
         let controls = page.controls(&self.projection);
-        if matches!(page.mode, PageMode::Resize) {
-            return Some(self.resize_dialog(page, native, controls, window, cx));
-        }
-        let mut presets = div().flex().flex_wrap().gap_1();
-        for (index, (preset, more)) in CanvasDialog::presets().enumerate() {
-            if !more || controls.more {
-                presets = presets.child(
-                    control(preset.name, !controls.busy)
-                        .selected(controls.selected_preset == Some(preset.name))
-                        .tooltip(format!(
-                            "{} · {} ({} × {})",
-                            preset.name, preset.ratio, preset.size[0], preset.size[1]
-                        ))
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            v.canvas_dialog_action(CanvasDialogAction::Preset(index), w, cx)
-                        })),
-                );
-            }
-        }
-        let more = if controls.more {
-            "접기"
-        } else {
-            "더 보기"
-        };
-        presets = presets.child(control(more, !controls.busy).on_click(cx.listener(
-            |v, _, w, cx| {
-                v.canvas_dialog_action(CanvasDialogAction::More, w, cx);
-            },
-        )));
-        let mut scale = div().flex().flex_wrap().gap_1().child(
-            control("되돌리기", controls.can_undo).on_click(
-                cx.listener(|v, _, w, cx| v.canvas_dialog_action(CanvasDialogAction::Undo, w, cx)),
-            ),
-        );
-        for ((label, factor), enabled) in ["×2", "×3", "×5"]
-            .into_iter()
-            .zip(MULTIPLIERS)
-            .zip(controls.can_scale)
-        {
-            scale = scale.child(control(label, enabled).on_click(cx.listener(
-                move |v, _, w, cx| {
-                    v.canvas_dialog_action(CanvasDialogAction::Scale(factor), w, cx);
-                },
-            )));
-        }
-        let field = |axis: usize, label: &'static str| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(label)
-                .child(self.pen_native(page_input(&native.dimensions[axis], label, controls.busy)))
-        };
-        let fields = div()
-            .flex()
-            .gap_2()
-            .items_end()
-            .child(field(0, "가로 (px)"))
-            .child(
-                control("가로·세로 교환", !controls.busy).on_click(cx.listener(|v, _, w, cx| {
-                    v.canvas_dialog_action(CanvasDialogAction::Swap, w, cx);
-                })),
-            )
-            .child(field(1, "세로 (px)"));
-        let scroll = self.pen_scroll_target("canvas-dimensions-dialog");
-        let dialog = dialog::surface("canvas-dimensions-dialog", "새 그림")
-            .gap_2()
-            .p_4()
-            .w(px(440.))
-            .max_w_full()
-            .max_h_full()
-            .overflow_y_scroll()
-            .track_scroll(scroll.handle())
-            .child("새 그림")
-            .child(presets)
-            .child(scale)
-            .child(controls.source)
-            .child(fields)
-            .child(controls.help)
-            .children(controls.error.map(str::to_owned))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .justify_end()
-                    .child(
-                        control("취소", true)
-                            .on_click(cx.listener(|v, _, w, cx| v.close_page(w, cx))),
-                    )
-                    .child(
-                        control("새 그림 만들기", controls.can_apply)
-                            .on_click(cx.listener(|v, _, w, cx| v.commit_page(false, w, cx))),
-                    ),
-            );
-        Some(
-            dialog::overlay()
-                .child(scroll.vertical(dialog))
-                .into_any_element(),
-        )
+        Some(self.size_dialog(page, native, controls, window, cx))
     }
 
     fn export_dialog(

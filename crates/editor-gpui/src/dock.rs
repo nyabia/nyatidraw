@@ -13,20 +13,53 @@ fn icon_rail(panel: PanelKind) -> bool {
     matches!(panel, PanelKind::Tools | PanelKind::BrushSizes)
 }
 
-fn supports_horizontal_rail(panel: PanelKind) -> bool {
-    icon_rail(panel) || matches!(panel, PanelKind::CanvasActions | PanelKind::Viewport)
+#[derive(Clone, Copy)]
+pub(super) struct PanelLayout {
+    pub width: f32,
+    pub height: f32,
+    pub horizontal: bool,
+    pub narrow: bool,
+    pub padding: f32,
+}
+
+impl PanelLayout {
+    fn new(kind: PanelKind, extent: Size<f32>, tabbed: bool) -> Self {
+        let height = extent.height - if tabbed { TAB_STRIP_HEIGHT } else { 0. };
+        let horizontal = kind != PanelKind::Canvas
+            && height <= HORIZONTAL_RAIL_THRESHOLD
+            && extent.width > height;
+        let breakpoint = match kind {
+            PanelKind::Layers | PanelKind::ToolProperties => 168.,
+            PanelKind::Navigator | PanelKind::History => 125.,
+            PanelKind::Brush | PanelKind::Color => 102.,
+            _ => 0.,
+        };
+        let narrow = !horizontal && extent.width < breakpoint;
+        let rail = narrow || horizontal || icon_rail(kind);
+        let padding = if rail { 2. } else { 8. };
+        let grip = if tabbed {
+            0.
+        } else if rail {
+            GRIP_EXTENT
+        } else {
+            22.
+        };
+        let inset = 2. + 2. * padding;
+        Self {
+            width: (extent.width - inset - if horizontal { grip } else { 0. }).max(0.),
+            height: (height - inset - if horizontal { 0. } else { grip }).max(0.),
+            horizontal,
+            narrow,
+            padding,
+        }
+    }
 }
 
 fn minimum_panel_height(panel: PanelKind) -> f32 {
-    if supports_horizontal_rail(panel) {
-        44.
-    } else {
-        match panel {
-            PanelKind::Layers => 168.,
-            PanelKind::Navigator => 120.,
-            PanelKind::Canvas | PanelKind::Color => 96.,
-            _ => 64.,
-        }
+    match panel {
+        PanelKind::Canvas => 96.,
+        PanelKind::Brush => 52.,
+        _ => 48.,
     }
 }
 
@@ -46,11 +79,8 @@ fn minimum_extent(
                 .fold((0, 0_f32), |(count, max), extent| {
                     (count + 1, max.max(extent))
                 });
-            if visible > 1 {
-                match measure_axis {
-                    DockAxis::Vertical => extent + TAB_STRIP_HEIGHT,
-                    DockAxis::Horizontal => extent.max(110.),
-                }
+            if visible > 1 && measure_axis == DockAxis::Vertical {
+                extent + TAB_STRIP_HEIGHT
             } else {
                 extent
             }
@@ -290,8 +320,22 @@ impl EditorView {
             }) {
                 return 0.;
             }
+            let editing = kind == PanelKind::ToolProperties
+                && (self.projection.edit.transform.is_some()
+                    || self.projection.edit.color_adjustment.is_some());
+            if compact && (editing || self.panels.expanded_dock == Some(kind)) {
+                return match measure_axis {
+                    DockAxis::Horizontal => 300.,
+                    DockAxis::Vertical => 352.,
+                };
+            }
             match measure_axis {
                 DockAxis::Vertical => minimum_panel_height(kind),
+                DockAxis::Horizontal if !compact => match kind {
+                    PanelKind::Brush | PanelKind::ToolProperties => 180.,
+                    PanelKind::Navigator | PanelKind::Layers | PanelKind::Color => 214.,
+                    _ => f32::from(minimum_width(kind)),
+                },
                 DockAxis::Horizontal
                     if compact && self.compact_dock && kind == PanelKind::Canvas =>
                 {
@@ -505,7 +549,7 @@ impl EditorView {
                     )
                     .into_any_element()
             }
-            DockNode::Panel(p) => self.dock_panel(*p, extent.height, None, window, cx),
+            DockNode::Panel(p) => self.dock_panel(*p, extent, None, window, cx),
             DockNode::Tabs { active, panels } => {
                 let properties = PanelKind::ToolProperties;
                 let correction_tab = self.projection.edit.color_adjustment.is_some()
@@ -520,7 +564,7 @@ impl EditorView {
                 };
                 let mut visible = panels.iter().copied().filter(|p| self.visible(*p));
                 let (Some(first_tab), Some(_)) = (visible.next(), visible.next()) else {
-                    return self.dock_panel(selected, extent.height, None, window, cx);
+                    return self.dock_panel(selected, extent, None, window, cx);
                 };
                 let scroll = self.pen_scroll_target(("dock-tab-scroll", first_tab as usize));
                 let mut tabs = div()
@@ -605,7 +649,7 @@ impl EditorView {
                     &scroll,
                     crate::PenScrollAxis::Horizontal,
                 );
-                self.dock_panel(selected, extent.height, Some(tabs), window, cx)
+                self.dock_panel(selected, extent, Some(tabs), window, cx)
             }
         }
     }
@@ -665,7 +709,7 @@ impl EditorView {
     fn dock_panel(
         &mut self,
         kind: PanelKind,
-        height: f32,
+        extent: Size<f32>,
         header: Option<AnyElement>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -673,17 +717,30 @@ impl EditorView {
         if !self.visible(kind) {
             return div().into_any_element();
         }
-        let content_height = height
-            - if header.is_some() {
-                TAB_STRIP_HEIGHT
+        let layout = PanelLayout::new(kind, extent, header.is_some());
+        let horizontal_rail = layout.horizontal;
+        let strip = layout.narrow || horizontal_rail;
+        let expanded = self.panels.expanded_dock == Some(kind);
+        let toggle = (expanded || (strip && !icon_rail(kind) && !kind.is_toolbar())).then(|| {
+            let label = if expanded {
+                "원래 크기로"
             } else {
-                0.
+                "패널 펼치기"
             };
-        let horizontal_rail =
-            supports_horizontal_rail(kind) && content_height <= HORIZONTAL_RAIL_THRESHOLD;
-        let grip_on_side = horizontal_rail && header.is_none();
+            let button = controls::compact_ghost_button(("expand-panel", kind as usize))
+                .flex_shrink_0()
+                .accessibility_label(format!("{} {label}", title(kind)))
+                .tooltip(label)
+                .label(if expanded { label } else { "↗" })
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.panels.expanded_dock = (!expanded).then_some(kind);
+                    window.focus(&view.focus, cx);
+                    cx.notify();
+                }));
+            self.protect_panel_touch(kind, button)
+        });
         let grip = (header.is_none() && kind != PanelKind::Canvas).then(|| {
-            let handle = if icon_rail(kind) || horizontal_rail {
+            let handle = if icon_rail(kind) || strip {
                 rail_handle(kind, horizontal_rail, cx)
             } else {
                 handle(kind, title(kind), cx).w_full().flex_shrink_0()
@@ -699,7 +756,7 @@ impl EditorView {
                 .child(self.toolbar(kind, horizontal_rail, window, cx))
                 .into_any_element()
         } else {
-            panels::docked_panel(kind, horizontal_rail, self, window, cx)
+            panels::docked_panel(kind, layout, self, window, cx)
         };
         let body = div()
             .id(("panel-scroll", kind as usize))
@@ -707,14 +764,15 @@ impl EditorView {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .when(kind == PanelKind::Color, |d| {
+            .when(kind == PanelKind::Color && !strip, |d| {
                 d.child(self.wheel.measure_panel())
             })
             .child(panel);
-        let body = if matches!(
-            kind,
-            PanelKind::Canvas | PanelKind::Layers | PanelKind::Navigator
-        ) {
+        let body = if !strip
+            && matches!(
+                kind,
+                PanelKind::Canvas | PanelKind::Layers | PanelKind::Navigator
+            ) {
             body.into_any_element()
         } else {
             let key = if horizontal_rail {
@@ -803,8 +861,9 @@ impl EditorView {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .when(!grip_on_side, |d| d.flex_col())
+                    .when(!horizontal_rail, |d| d.flex_col())
                     .children(grip)
+                    .children(toggle)
                     .child(body),
             )
             .children(hint.map(drop_marker))
@@ -879,6 +938,7 @@ impl EditorView {
         if id != drag.id {
             return;
         }
+        self.panels.expanded_dock = None;
         self.save_split_ratio(id, ratio, Some(&drag.projection.dock), cx);
     }
 

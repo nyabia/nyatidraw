@@ -135,17 +135,35 @@ pub fn decode(bytes: &[u8]) -> Result<DockTree, DockLayoutError> {
         }
         root = expand(root);
     }
-    let tree = DockTree::with_top(root, top)?;
-    Ok(if pre_rail {
-        tree.migrate_legacy_default()
-    } else {
-        tree
-    })
+    Ok(DockTree::with_top(root, top)?.migrate_legacy_default(pre_rail))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_rail_moves_beside_canvas_only_for_the_unchanged_default() {
+        let previous = b"NYDOCK04\x03\x07\x08\x09\
+            \x02\x00\x1e\x00\x00\x01\x02\x00\x1a\x00\x00\x0b\
+            \x02\x00\x50\x00\x02\x01\xf0\x00\x00\x04\x00\x0a\
+            \x02\x00\x34\x03\x00\x00\x02\x01\xfa\x00\x00\x02\
+            \x02\x01\x4a\x01\x00\x05\x01\x00\x02\x03\x06";
+        let migrated = decode(previous).unwrap();
+        assert_eq!(migrated, DockTree::safe_default());
+        let DockNode::Split { second, .. } = migrated.root() else {
+            panic!()
+        };
+        let DockNode::Split { second, .. } = second.as_ref() else {
+            panic!()
+        };
+        assert!(matches!(second.as_ref(), DockNode::Split { first, .. }
+            if first.as_ref() == &DockNode::Panel(PanelKind::BrushSizes)));
+
+        let mut custom = *previous;
+        custom[20] = 44;
+        assert_eq!(encode(&decode(&custom).unwrap()), custom);
+    }
 
     #[test]
     fn migration_does_not_overwrite_saved_workspace_customizations() {

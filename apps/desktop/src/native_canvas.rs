@@ -225,7 +225,7 @@ struct DrawingConfig {
     size_tenths: u16,
     opacity_u16: u16,
     brush_settings: BrushSettings,
-    remembered: [RememberedBrush; 5],
+    remembered: [RememberedBrush; 6],
     last_painting_slot: usize,
     color: [u8; 4],
     background_color: [u8; 4],
@@ -239,6 +239,11 @@ struct RememberedBrush {
 }
 
 impl RememberedBrush {
+    const SMUDGE: Self = Self {
+        settings: BrushSettings::for_smudge(),
+        ..Self::for_tool(DrawingTool::Brush)
+    };
+
     const fn for_tool(tool: DrawingTool) -> Self {
         Self {
             size_tenths: match tool {
@@ -286,6 +291,7 @@ impl DrawingConfig {
                     ),
                     ..RememberedBrush::for_tool(DrawingTool::Pencil)
                 },
+                RememberedBrush::SMUDGE,
             ],
             last_painting_slot: Self::painting_slot(projection.drawing_tool).unwrap_or(2),
             color: projection.brush_color,
@@ -295,6 +301,8 @@ impl DrawingConfig {
             && projection.pencil_template == nyatidraw_api::PencilTemplate::Graphite2B
         {
             drawing.last_painting_slot = 4;
+        } else if drawing.is_smudge() {
+            drawing.last_painting_slot = 5;
         }
         drawing.remember_current();
         drawing
@@ -333,7 +341,11 @@ impl DrawingConfig {
         if values.tool == DrawingTool::Pencil {
             self.pencil_template = values.pencil_template;
         }
-        self.select_tool(values.tool);
+        if values.settings.mode.is_wet() {
+            self.select_smudge();
+        } else {
+            self.select_tool(values.tool);
+        }
         self.size_tenths = values.size_tenths;
         self.opacity_u16 = values.opacity_u16;
         self.brush_settings = values.settings;
@@ -349,12 +361,26 @@ impl DrawingConfig {
             {
                 slot = 4;
             }
-            let brush = self.remembered[slot];
-            self.last_painting_slot = slot;
-            self.size_tenths = brush.size_tenths;
-            self.opacity_u16 = brush.opacity_u16;
-            self.brush_settings = brush.settings;
+            self.restore_brush(slot);
         }
+    }
+
+    fn select_smudge(&mut self) {
+        self.remember_current();
+        self.tool = DrawingTool::Brush;
+        self.restore_brush(5);
+    }
+
+    fn is_smudge(&self) -> bool {
+        self.tool == DrawingTool::Brush && self.brush_settings.mode.is_wet()
+    }
+
+    fn restore_brush(&mut self, slot: usize) {
+        let brush = self.remembered[slot];
+        self.last_painting_slot = slot;
+        self.size_tenths = brush.size_tenths;
+        self.opacity_u16 = brush.opacity_u16;
+        self.brush_settings = brush.settings;
     }
 
     fn preset(self) -> BrushPreset {
@@ -2244,7 +2270,7 @@ impl ActiveCanvas {
                         .enqueue_color_adjustment(nyatidraw_api::ColorAdjustmentCommand::Cancel);
                 }
                 EditorCommand::Tool(tool_command)
-                    if transform_runtime::selected_tool(self.drawing.tool, *tool_command)
+                    if transform_runtime::selected_tool(&self.drawing, None, *tool_command)
                         .is_some()
                         || matches!(tool_command, ToolCommand::ApplyBrushPreset(_)) =>
                 {
@@ -2267,15 +2293,12 @@ impl ActiveCanvas {
             }
             if let EditorCommand::Tool(tool_command) = command
                 && let Some(tool) = transform_runtime::selected_tool(
-                    self.stroke.pending_tool.unwrap_or(self.drawing.tool),
+                    &self.drawing,
+                    self.stroke.pending_tool,
                     tool_command,
                 )
             {
-                let template = match tool_command {
-                    ToolCommand::SelectPencilTemplate(template) => Some(template),
-                    _ => None,
-                };
-                self.switch_transform_tool(tool, template);
+                self.switch_transform_tool(tool);
                 return Ok(false);
             }
             if !matches!(
@@ -2669,21 +2692,24 @@ impl ActiveCanvas {
                                 let _ = sender.try_send(WorkerRequest::FlushToolState);
                             }
                         }
-                        ToolCommand::Select(tool) => {
-                            self.drawing.select_tool(tool);
+                        ToolCommand::Select(_)
+                        | ToolCommand::SelectSmudge
+                        | ToolCommand::SelectPencilTemplate(_)
+                        | ToolCommand::CycleBrushFamily
+                        | ToolCommand::CycleSmudgeFamily
+                        | ToolCommand::CycleSelectionFamily
+                        | ToolCommand::CycleFillFamily => {
+                            let tool =
+                                transform_runtime::selected_tool(&self.drawing, None, command)
+                                    .expect("tool selection command");
+                            tool.apply(&mut self.drawing);
                             self.stroke
                                 .live_ink
-                                .set_navigation_tool(tool == DrawingTool::Move);
-                        }
-                        ToolCommand::SelectPencilTemplate(template) => {
-                            self.drawing.remember_current();
-                            self.drawing.pencil_template = template;
-                            self.drawing.select_tool(DrawingTool::Pencil);
-                            self.drawing.brush_settings.legacy_tip = false;
-                            self.stroke.live_ink.set_navigation_tool(false);
+                                .set_navigation_tool(self.drawing.tool == DrawingTool::Move);
                         }
                         ToolCommand::SelectBrushMode(mode)
-                            if self.drawing.tool == DrawingTool::Brush =>
+                            if self.drawing.tool == DrawingTool::Brush
+                                && self.drawing.is_smudge() == mode.is_wet() =>
                         {
                             self.drawing.brush_settings.mode = mode;
                             if !mode.is_wet() {
@@ -2711,38 +2737,6 @@ impl ActiveCanvas {
                             } else if settings.hardness_u16 == u16::MAX {
                                 settings.hardness_u16 = BrushSettings::SOFT_ERASER_HARDNESS_U16;
                             }
-                        }
-                        ToolCommand::CycleBrushFamily => {
-                            let tool = match self.drawing.tool {
-                                DrawingTool::Pencil => DrawingTool::Pen,
-                                DrawingTool::Pen => DrawingTool::Brush,
-                                _ => DrawingTool::Pencil,
-                            };
-                            self.drawing.select_tool(tool);
-                            self.stroke.live_ink.set_navigation_tool(false);
-                        }
-                        ToolCommand::CycleSelectionFamily => {
-                            let tool = match self.drawing.tool {
-                                DrawingTool::MoveArtwork => DrawingTool::Move,
-                                DrawingTool::Move => DrawingTool::MoveSelection,
-                                DrawingTool::MoveSelection => DrawingTool::Wand,
-                                DrawingTool::Wand => DrawingTool::Lasso,
-                                DrawingTool::Lasso => DrawingTool::RectangleSelection,
-                                _ => DrawingTool::MoveArtwork,
-                            };
-                            self.drawing.select_tool(tool);
-                            self.stroke
-                                .live_ink
-                                .set_navigation_tool(self.drawing.tool == DrawingTool::Move);
-                        }
-                        ToolCommand::CycleFillFamily => {
-                            let tool = if self.drawing.tool == DrawingTool::Fill {
-                                DrawingTool::Gradient
-                            } else {
-                                DrawingTool::Fill
-                            };
-                            self.drawing.select_tool(tool);
-                            self.stroke.live_ink.set_navigation_tool(false);
                         }
                         ToolCommand::SetSizeTenths(size)
                             if (1..=self.drawing.tool.max_size_tenths()).contains(&size) =>
@@ -4431,8 +4425,7 @@ struct StrokePipeline {
     /// Native-only pending Begin and one latest target; no sample enters UI.
     transform_starting: bool,
     transform_paste: bool,
-    pending_tool: Option<DrawingTool>,
-    pending_pencil_template: Option<nyatidraw_api::PencilTemplate>,
+    pending_tool: Option<transform_runtime::ToolSelection>,
     revalidating_transform: bool,
     transform_projection: Option<nyatidraw_api::TransformProjection>,
     transform_gesture: Option<(
@@ -4515,7 +4508,6 @@ impl StrokePipeline {
             transform_starting: false,
             transform_paste: false,
             pending_tool: None,
-            pending_pencil_template: None,
             revalidating_transform: false,
             transform_projection: None,
             transform_gesture: None,

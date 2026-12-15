@@ -7,9 +7,11 @@ const LEGACY_MAGIC: &[u8; 8] = b"NYTOOL01";
 const FILL_MAGIC: &[u8; 8] = b"NYTOOL02";
 const GRADIENT_MAGIC: &[u8; 8] = b"NYTOOL03";
 const COLORING_MAGIC: &[u8; 8] = b"NYTOOL04";
-const MAGIC: &[u8; 8] = b"NYTOOL05";
+const WET_MAGIC: &[u8; 8] = b"NYTOOL05";
+const MAGIC: &[u8; 8] = b"NYTOOL06";
 const LEGACY_EDITOR_TOOL_STATE_BYTES: usize = 85;
-pub const EDITOR_TOOL_STATE_BYTES: usize = 88;
+const GRADIENT_EDITOR_TOOL_STATE_BYTES: usize = 88;
+pub const EDITOR_TOOL_STATE_BYTES: usize = 100;
 const TOOLS: [DrawingTool; 13] = [
     DrawingTool::Move,
     DrawingTool::MoveSelection,
@@ -41,8 +43,8 @@ pub struct ProjectToolState {
     pub color: [u8; 4],
     pub background_color: [u8; 4],
     pub edit_settings: EditSettings,
-    /// Stable brush slot order: 2H pencil, pen, brush, eraser, 2B pencil.
-    pub remembered: [ProjectBrushState; 5],
+    /// Stable brush slot order: 2H pencil, pen, dry brush, eraser, 2B pencil, smudge.
+    pub remembered: [ProjectBrushState; 6],
 }
 
 #[must_use]
@@ -86,19 +88,8 @@ pub fn encode_editor_tool_state(state: &ProjectToolState) -> Vec<u8> {
         state.edit_settings.fill.expand_px,
         u8::from(state.edit_settings.fill.antialias),
     ]);
-    for brush in state.remembered {
-        bytes.extend_from_slice(&brush.size_tenths.to_le_bytes());
-        bytes.extend_from_slice(&brush.opacity_u16.to_le_bytes());
-        bytes.push(
-            u8::from(brush.settings.size_pressure)
-                | (u8::from(brush.settings.opacity_pressure) << 1)
-                | (brush.settings.mode.tag() << 2)
-                | (u8::from(brush.settings.legacy_tip) << 4),
-        );
-        bytes.extend_from_slice(&brush.settings.size_minimum_u16.to_le_bytes());
-        bytes.extend_from_slice(&brush.settings.opacity_minimum_u16.to_le_bytes());
-        bytes.extend_from_slice(&brush.settings.hardness_u16.to_le_bytes());
-        bytes.push(brush.settings.smoothing);
+    for &brush in &state.remembered[..5] {
+        encode_brush(&mut bytes, brush);
     }
     bytes.extend_from_slice(&[
         match state.edit_settings.fill_source {
@@ -112,8 +103,24 @@ pub fn encode_editor_tool_state(state: &ProjectToolState) -> Vec<u8> {
         GradientMode::ForegroundToTransparent => 0,
         GradientMode::ForegroundToBackground => 1,
     });
+    encode_brush(&mut bytes, state.remembered[5]);
     debug_assert_eq!(bytes.len(), EDITOR_TOOL_STATE_BYTES);
     bytes
+}
+
+fn encode_brush(bytes: &mut Vec<u8>, brush: ProjectBrushState) {
+    bytes.extend_from_slice(&brush.size_tenths.to_le_bytes());
+    bytes.extend_from_slice(&brush.opacity_u16.to_le_bytes());
+    bytes.push(
+        u8::from(brush.settings.size_pressure)
+            | (u8::from(brush.settings.opacity_pressure) << 1)
+            | (brush.settings.mode.tag() << 2)
+            | (u8::from(brush.settings.legacy_tip) << 4),
+    );
+    bytes.extend_from_slice(&brush.settings.size_minimum_u16.to_le_bytes());
+    bytes.extend_from_slice(&brush.settings.opacity_minimum_u16.to_le_bytes());
+    bytes.extend_from_slice(&brush.settings.hardness_u16.to_le_bytes());
+    bytes.push(brush.settings.smoothing);
 }
 
 /// Unknown or malformed optional settings return `None`; retain their original bytes.
@@ -122,11 +129,13 @@ pub fn decode_editor_tool_state(bytes: &[u8]) -> Option<ProjectToolState> {
     let legacy = bytes.len() == LEGACY_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(LEGACY_MAGIC);
     let fill_version = bytes.len() == 87 && bytes.starts_with(FILL_MAGIC);
     let gradient_version =
-        bytes.len() == EDITOR_TOOL_STATE_BYTES && bytes.starts_with(GRADIENT_MAGIC);
-    let upgraded = bytes.len() == EDITOR_TOOL_STATE_BYTES && bytes.starts_with(MAGIC);
+        bytes.len() == GRADIENT_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(GRADIENT_MAGIC);
+    let separate_smudge = bytes.len() == EDITOR_TOOL_STATE_BYTES && bytes.starts_with(MAGIC);
+    let wet_version =
+        bytes.len() == GRADIENT_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(WET_MAGIC);
     let coloring_version =
-        bytes.len() == EDITOR_TOOL_STATE_BYTES && bytes.starts_with(COLORING_MAGIC);
-    let max_flags = if upgraded {
+        bytes.len() == GRADIENT_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(COLORING_MAGIC);
+    let max_flags = if separate_smudge || wet_version {
         31
     } else if coloring_version {
         7
@@ -141,10 +150,13 @@ pub fn decode_editor_tool_state(bytes: &[u8]) -> Option<ProjectToolState> {
         1 => PencilTemplate::Graphite2B,
         _ => return None,
     };
-    let last_painting_slot = bytes[10];
+    let mut last_painting_slot = bytes[10];
     let color: [u8; 4] = bytes[11..15].try_into().ok()?;
     let background_color: [u8; 4] = bytes[15..19].try_into().ok()?;
-    if color[3] == 0 || background_color[3] == 0 || last_painting_slot >= 5 {
+    if color[3] == 0
+        || background_color[3] == 0
+        || last_painting_slot >= 5 + u8::from(separate_smudge)
+    {
         return None;
     }
     let expected_slot = match tool {
@@ -154,7 +166,7 @@ pub fn decode_editor_tool_state(bytes: &[u8]) -> Option<ProjectToolState> {
             0
         }),
         DrawingTool::Pen => Some(1),
-        DrawingTool::Brush => Some(2),
+        DrawingTool::Brush if last_painting_slot != 5 => Some(2),
         DrawingTool::Eraser => Some(3),
         _ => None,
     };
@@ -162,7 +174,18 @@ pub fn decode_editor_tool_state(bytes: &[u8]) -> Option<ProjectToolState> {
         return None;
     }
     let edit_settings = decode_edit_settings(bytes, legacy)?;
-    let remembered = decode_brushes(bytes, max_flags)?;
+    let mut remembered = decode_brushes(bytes, max_flags, separate_smudge)?;
+    if !separate_smudge && remembered[2].settings.mode.is_wet() {
+        remembered[5] = remembered[2];
+        remembered[2] = ProjectBrushState {
+            size_tenths: 50,
+            opacity_u16: u16::MAX,
+            settings: BrushSettings::default(),
+        };
+        if last_painting_slot == 2 {
+            last_painting_slot = 5;
+        }
+    }
     Some(ProjectToolState {
         tool,
         pencil_template,
@@ -223,27 +246,40 @@ fn decode_edit_settings(bytes: &[u8], legacy: bool) -> Option<EditSettings> {
     })
 }
 
-fn decode_brushes(bytes: &[u8], max_flags: u8) -> Option<[ProjectBrushState; 5]> {
-    let mut remembered = [ProjectBrushState {
-        size_tenths: 50,
-        opacity_u16: u16::MAX,
-        settings: BrushSettings::for_tool(DrawingTool::Pencil),
-    }; 5];
+const DEFAULT_SMUDGE: ProjectBrushState = ProjectBrushState {
+    size_tenths: 50,
+    opacity_u16: u16::MAX,
+    settings: BrushSettings::for_smudge(),
+};
+
+fn decode_brushes(
+    bytes: &[u8],
+    max_flags: u8,
+    separate_smudge: bool,
+) -> Option<[ProjectBrushState; 6]> {
+    let mut remembered = [DEFAULT_SMUDGE; 6];
     let tools = [
         DrawingTool::Pencil,
         DrawingTool::Pen,
         DrawingTool::Brush,
         DrawingTool::Eraser,
         DrawingTool::Pencil,
+        DrawingTool::Brush,
     ];
-    for ((slot, encoded), tool) in remembered
+    let brush_bytes = bytes[25..LEGACY_EDITOR_TOOL_STATE_BYTES].chunks_exact(12);
+    let smudge_bytes = separate_smudge.then(|| &bytes[GRADIENT_EDITOR_TOOL_STATE_BYTES..]);
+    for (index, ((slot, encoded), tool)) in remembered
         .iter_mut()
-        .zip(bytes[25..LEGACY_EDITOR_TOOL_STATE_BYTES].chunks_exact(12))
+        .zip(brush_bytes.chain(smudge_bytes))
         .zip(tools)
+        .enumerate()
     {
         let flags = encoded[4];
         let mode = BrushMode::from_tag((flags >> 2) & 3)?;
-        if flags > max_flags || !mode.is_valid_for(tool) {
+        if flags > max_flags
+            || !mode.is_valid_for(tool)
+            || (separate_smudge && mode.is_wet() != (index == 5))
+        {
             return None;
         }
         let number = |index| u16::from_le_bytes([encoded[index], encoded[index + 1]]);
@@ -302,19 +338,24 @@ mod tests {
                     antialias: true,
                 },
             },
-            remembered: std::array::from_fn(|index| ProjectBrushState {
-                size_tenths: 10 + u16::try_from(index).unwrap(),
-                opacity_u16: 40_000 + u16::try_from(index).unwrap(),
-                settings: BrushSettings {
-                    mode: BrushMode::Soft,
-                    legacy_tip: true,
-                    size_pressure: true,
-                    opacity_pressure: true,
-                    size_minimum_u16: 15_000,
-                    opacity_minimum_u16: 7_000,
-                    hardness_u16: 32_000,
-                    smoothing: 37,
-                },
+            remembered: std::array::from_fn(|index| {
+                if index == 5 {
+                    return DEFAULT_SMUDGE;
+                }
+                ProjectBrushState {
+                    size_tenths: 10 + u16::try_from(index).unwrap(),
+                    opacity_u16: 40_000 + u16::try_from(index).unwrap(),
+                    settings: BrushSettings {
+                        mode: BrushMode::Soft,
+                        legacy_tip: true,
+                        size_pressure: true,
+                        opacity_pressure: true,
+                        size_minimum_u16: 15_000,
+                        opacity_minimum_u16: 7_000,
+                        hardness_u16: 32_000,
+                        smoothing: 37,
+                    },
+                }
             }),
         };
         (fixture, expected)
@@ -343,6 +384,7 @@ mod tests {
         assert_eq!(decode_editor_tool_state(&fill_version), Some(independent));
         independent.edit_settings.gradient_mode = GradientMode::ForegroundToBackground;
         let mut gradient_version = encode_editor_tool_state(&independent);
+        gradient_version.truncate(GRADIENT_EDITOR_TOOL_STATE_BYTES);
         gradient_version[..8].copy_from_slice(GRADIENT_MAGIC);
         downgrade(&mut gradient_version);
         assert_eq!(
@@ -352,24 +394,49 @@ mod tests {
 
         independent.remembered[2].settings.mode = BrushMode::Coloring;
         let mut coloring_version = encode_editor_tool_state(&independent);
+        coloring_version.truncate(GRADIENT_EDITOR_TOOL_STATE_BYTES);
         coloring_version[..8].copy_from_slice(COLORING_MAGIC);
         downgrade(&mut coloring_version);
         assert_eq!(
             decode_editor_tool_state(&coloring_version),
             Some(independent)
         );
+    }
 
-        for mode in [BrushMode::Smudge, BrushMode::Blur] {
-            independent.remembered[2].settings.mode = mode;
-            independent.remembered[2].settings.legacy_tip = false;
-            independent.remembered[2].size_tenths = 20_000;
-            assert_eq!(
-                decode_editor_tool_state(&encode_editor_tool_state(&independent)),
-                Some(independent),
-            );
-            let mut invalid = independent;
-            invalid.remembered[3].settings.mode = mode;
-            assert!(decode_editor_tool_state(&encode_editor_tool_state(&invalid)).is_none());
+    #[test]
+    fn old_wet_brush_moves_to_smudge_without_poisoning_dry_brush() {
+        let (_, defaults) = legacy_fixture();
+        for (tool, last_painting_slot) in [
+            (DrawingTool::Brush, 2),
+            (DrawingTool::Wand, 2),
+            (DrawingTool::Pen, 1),
+        ] {
+            for mode in [BrushMode::Smudge, BrushMode::Blur] {
+                let mut old = ProjectToolState {
+                    tool,
+                    last_painting_slot,
+                    ..defaults
+                };
+                old.remembered[2].settings.mode = mode;
+                old.remembered[2].size_tenths = 20_000;
+                let mut bytes = encode_editor_tool_state(&old);
+                bytes.truncate(GRADIENT_EDITOR_TOOL_STATE_BYTES);
+                bytes[..8].copy_from_slice(WET_MAGIC);
+                let migrated = decode_editor_tool_state(&bytes).unwrap();
+                assert_eq!(migrated.tool, tool);
+                let slot = if last_painting_slot == 2 {
+                    5
+                } else {
+                    last_painting_slot
+                };
+                assert_eq!(migrated.last_painting_slot, slot);
+                assert_eq!(migrated.remembered[5], old.remembered[2]);
+                assert_eq!(migrated.remembered[2].settings, BrushSettings::default());
+                assert_eq!(
+                    decode_editor_tool_state(&encode_editor_tool_state(&migrated)),
+                    Some(migrated),
+                );
+            }
         }
     }
 
@@ -415,7 +482,7 @@ mod tests {
         assert!(decode_editor_tool_state(&invalid_fill_source).is_none());
         for tool in TOOLS {
             for template in [PencilTemplate::Mechanical2H, PencilTemplate::Graphite2B] {
-                for slot in 0..5 {
+                for slot in 0..6 {
                     let state = ProjectToolState {
                         tool,
                         pencil_template: template,
@@ -429,7 +496,7 @@ mod tests {
                             0
                         }),
                         DrawingTool::Pen => Some(1),
-                        DrawingTool::Brush => Some(2),
+                        DrawingTool::Brush if slot != 5 => Some(2),
                         DrawingTool::Eraser => Some(3),
                         _ => None,
                     };

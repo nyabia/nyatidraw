@@ -510,7 +510,6 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
             1.0,
         )
         .unwrap();
-    assert_eq!(canvas.stroke.pending_tool, Some(DrawingTool::Pen));
     settle(&mut canvas);
     assert_eq!(canvas.drawing.tool, DrawingTool::Pen);
     assert_eq!(

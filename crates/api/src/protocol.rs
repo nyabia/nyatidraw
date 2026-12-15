@@ -453,7 +453,7 @@ impl BrushMode {
 /// Ratios use the full `u16` range; no raw input or renderer state crosses UI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BrushSettings {
-    /// Applies to the Brush tool only. Switching modes keeps the working controls.
+    /// Applies to Brush; wet modes identify the independent Smudge tool in the UI.
     pub mode: BrushMode,
     /// Old tool state and named presets retain their original tip and pressure response.
     pub legacy_tip: bool,
@@ -468,6 +468,14 @@ pub struct BrushSettings {
 
 impl BrushSettings {
     pub const SOFT_ERASER_HARDNESS_U16: u16 = 16_384;
+
+    #[must_use]
+    pub const fn for_smudge() -> Self {
+        Self {
+            mode: BrushMode::Smudge,
+            ..Self::for_tool(DrawingTool::Brush)
+        }
+    }
 
     #[must_use]
     pub const fn for_tool(tool: DrawingTool) -> Self {
@@ -527,6 +535,8 @@ pub enum ToolCommand {
     /// command consumes one stage and never deletes selected artwork.
     CancelGesture,
     Select(DrawingTool),
+    /// Selects the remembered wet brush independently of the dry Brush tool.
+    SelectSmudge,
     SelectPencilTemplate(PencilTemplate),
     SelectBrushMode(BrushMode),
     SelectInkPen,
@@ -534,6 +544,8 @@ pub enum ToolCommand {
         soft: bool,
     },
     CycleBrushFamily,
+    /// Enters Smudge, or switches between Smudge and Blur when already selected.
+    CycleSmudgeFamily,
     CycleSelectionFamily,
     CycleFillFamily,
     SetSizeTenths(u16),

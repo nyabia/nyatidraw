@@ -19,7 +19,8 @@ const ANIMATION_MAGIC: &[u8; 8] = b"NYWORK06";
 const COVERAGE_MAGIC: &[u8; 8] = b"NYWORK07";
 const MASK_MAGIC: &[u8; 8] = b"NYWORK08";
 const COLORING_MAGIC: &[u8; 8] = b"NYWORK09";
-const MAGIC: &[u8; 8] = b"NYWORK10";
+const WET_MAGIC: &[u8; 8] = b"NYWORK10";
+const MAGIC: &[u8; 8] = b"NYWORK11";
 const MAX_METADATA_BYTES: usize = 128 * 1024;
 const MAX_REQUEST_BYTES: usize = MAX_NTDR_BYTES
     + MAX_RESIDENT_TILE_KEYS * (TILE_BYTE_LEN + 25)
@@ -226,7 +227,8 @@ fn read_request(
         bytes if bytes == COVERAGE_MAGIC => 7,
         bytes if bytes == MASK_MAGIC => 8,
         bytes if bytes == COLORING_MAGIC => 9,
-        bytes if bytes == MAGIC => 10,
+        bytes if bytes == WET_MAGIC => 10,
+        bytes if bytes == MAGIC => 11,
         _ => return Err("Unknown recovery protocol".into()),
     };
     let epoch = u64::from_le_bytes(reader.array()?);
@@ -494,7 +496,8 @@ fn read_preferences(
         u8::MAX => None,
         tag => Some(*TOOLS.get(usize::from(tag)).ok_or("Invalid recovery tool")?),
     };
-    let tool = *WebTool::ALL
+    let tool_count = WebTool::Smudge as usize + usize::from(version >= 11);
+    let tool = *WebTool::ALL[..tool_count]
         .get(usize::from(reader.byte()?))
         .ok_or("Invalid recovery brush")?;
     let foreground = reader.array()?;
@@ -544,7 +547,7 @@ fn read_preferences(
         fill,
     };
     let mut brushes = WebTool::ALL.map(BrushSettings::for_tool);
-    for (web_tool, brush) in WebTool::ALL.into_iter().zip(&mut brushes) {
+    for (web_tool, brush) in WebTool::ALL.into_iter().zip(&mut brushes[..tool_count]) {
         let size_px = f32::from_le_bytes(reader.array()?);
         let opacity = f32::from_le_bytes(reader.array()?);
         let hardness = f32::from_le_bytes(reader.array()?);
@@ -571,16 +574,17 @@ fn read_preferences(
             opacity_minimum_u16: u16::from_le_bytes(reader.array()?),
         };
     }
-    Ok((
-        WebPreferences {
-            edit_settings,
-            tool,
-            brushes,
-            foreground,
-            background,
-        },
-        selected,
-    ))
+    let mut preferences = WebPreferences {
+        edit_settings,
+        tool,
+        brushes,
+        foreground,
+        background,
+    };
+    if version < 11 {
+        preferences.split_legacy_wet_brush();
+    }
+    Ok((preferences, selected))
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -669,13 +673,29 @@ mod tests {
         assert_eq!(current.edit_settings, preferences.edit_settings);
 
         for mode in [BrushMode::Smudge, BrushMode::Blur] {
+            preferences.tool = WebTool::SoftBrush;
             preferences.brushes[brush].mode = mode;
             preferences.brushes[brush].size_px = 2_000.0;
             bytes.clear();
             put_preferences(&mut bytes, preferences, Some(DrawingTool::Brush)).unwrap();
+            bytes.truncate(bytes.len() - 19);
             assert!(read_preferences(&mut Reader(&bytes), 9).is_err());
-            let (current, _) = read_preferences(&mut Reader(&bytes), 10).unwrap();
-            assert_eq!(current, preferences);
+            let (migrated, drawing_tool) = read_preferences(&mut Reader(&bytes), 10).unwrap();
+            assert_eq!(drawing_tool, Some(DrawingTool::Brush));
+            assert_eq!(migrated.tool, WebTool::Smudge);
+            assert_eq!(
+                migrated.brushes[WebTool::Smudge as usize],
+                preferences.brushes[brush]
+            );
+            assert_eq!(
+                migrated.brushes[brush],
+                BrushSettings::for_tool(WebTool::SoftBrush)
+            );
+
+            bytes.clear();
+            put_preferences(&mut bytes, migrated, drawing_tool).unwrap();
+            let (current, _) = read_preferences(&mut Reader(&bytes), 11).unwrap();
+            assert_eq!(current, migrated);
         }
     }
 }

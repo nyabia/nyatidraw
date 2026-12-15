@@ -63,15 +63,17 @@ pub enum WebTool {
     /// Stable historical slot for the configurable Brush tool.
     SoftBrush,
     Eraser,
+    Smudge,
 }
 
 impl WebTool {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Pencil2H,
         Self::Pencil2B,
         Self::Pen,
         Self::SoftBrush,
         Self::Eraser,
+        Self::Smudge,
     ];
 
     #[must_use]
@@ -80,7 +82,7 @@ impl WebTool {
         match self {
             Self::Pencil2H | Self::Pencil2B => DrawingTool::Pencil,
             Self::Pen => DrawingTool::Pen,
-            Self::SoftBrush => DrawingTool::Brush,
+            Self::SoftBrush | Self::Smudge => DrawingTool::Brush,
             Self::Eraser => DrawingTool::Eraser,
         }
     }
@@ -93,6 +95,7 @@ impl WebTool {
             Self::Pen => "펜",
             Self::SoftBrush => "브러시",
             Self::Eraser => "지우개",
+            Self::Smudge => "문지르기",
         }
     }
 
@@ -100,6 +103,7 @@ impl WebTool {
         match self {
             Self::Pencil2H => pencil_preset(PencilKind::Mechanical2H),
             Self::Pencil2B => pencil_preset(PencilKind::Graphite2B),
+            Self::Smudge => Self::SoftBrush.preset(),
             _ => BrushPreset {
                 id: BrushPresetId(16 + self as u128),
                 schema_version: ROUND_BRUSH_PRESET_SCHEMA_VERSION,
@@ -135,7 +139,11 @@ pub struct BrushSettings {
 impl BrushSettings {
     #[must_use]
     pub fn for_tool(tool: WebTool) -> Self {
-        let settings = nyatidraw_api::BrushSettings::for_tool(tool.drawing_tool());
+        let settings = if tool == WebTool::Smudge {
+            nyatidraw_api::BrushSettings::for_smudge()
+        } else {
+            nyatidraw_api::BrushSettings::for_tool(tool.drawing_tool())
+        };
         Self::from_protocol(
             match tool {
                 WebTool::Pencil2H => 20,
@@ -167,9 +175,17 @@ impl BrushSettings {
         }
     }
 
+    fn normalized_for(mut self, tool: WebTool) -> Self {
+        if matches!(tool, WebTool::Pencil2H | WebTool::Pencil2B) {
+            self.hardness = 1.0;
+        }
+        self
+    }
+
     fn validate(self, tool: WebTool) -> Result<Self, WebError> {
         let max_px = f32::from(tool.drawing_tool().max_size_tenths()) / 10.0;
         if !self.mode.is_valid_for(tool.drawing_tool())
+            || self.mode.is_wet() != (tool == WebTool::Smudge)
             || !(0.1..=max_px).contains(&self.size_px)
             || !self.opacity.is_finite()
             || !(0.0..=1.0).contains(&self.opacity)
@@ -261,7 +277,7 @@ pub struct WebDocument {
     undo: VecDeque<Artwork>,
     redo: Vec<Artwork>,
     tool: WebTool,
-    settings: [BrushSettings; 5],
+    settings: [BrushSettings; WebTool::ALL.len()],
     foreground: [u8; 4],
     background: [u8; 4],
     evaluator: RoundBrushEvaluator,
@@ -433,13 +449,9 @@ impl WebDocument {
 
     /// # Errors
     /// Rejects invalid settings or changing the captured preset mid-stroke.
-    pub fn set_brush_settings(&mut self, mut settings: BrushSettings) -> Result<(), WebError> {
+    pub fn set_brush_settings(&mut self, settings: BrushSettings) -> Result<(), WebError> {
         self.require_idle()?;
-        settings.validate(self.tool)?;
-        if matches!(self.tool, WebTool::Pencil2H | WebTool::Pencil2B) {
-            settings.hardness = 1.0;
-        }
-        self.settings[self.tool as usize] = settings;
+        self.settings[self.tool as usize] = settings.validate(self.tool)?.normalized_for(self.tool);
         Ok(())
     }
 
@@ -866,36 +878,42 @@ fn tile_difference(
     if !layout_changed && before.root() == after.root() {
         return CanvasUpdate::default();
     }
-    let mut keys: BTreeSet<_> = before
-        .iter()
-        .chain(after.iter())
-        .map(|(key, _)| key)
-        .collect();
-    if !layout_changed {
-        keys.retain(|key| {
-            before.get(*key).map(nyatidraw_tiles::TileObject::hash)
-                != after.get(*key).map(nyatidraw_tiles::TileObject::hash)
-        });
-    }
-    let mut masks: BTreeSet<_> = before
-        .coverage_iter()
-        .chain(after.coverage_iter())
-        .map(|(key, _)| key)
-        .collect();
-    masks.retain(|key| {
-        before
-            .get_coverage(*key)
-            .map(nyatidraw_tiles::CoverageTileObject::hash)
-            != after
-                .get_coverage(*key)
-                .map(nyatidraw_tiles::CoverageTileObject::hash)
-    });
-    let changed = !keys.is_empty() || !masks.is_empty() || layout_changed;
+    let dirty_tiles = changed_sorted_keys(
+        before.iter().map(|(key, tile)| (key, tile.hash())),
+        after.iter().map(|(key, tile)| (key, tile.hash())),
+        layout_changed,
+    );
+    let dirty_masks = changed_sorted_keys(
+        before.coverage_iter().map(|(key, tile)| (key, tile.hash())),
+        after.coverage_iter().map(|(key, tile)| (key, tile.hash())),
+        false,
+    );
+    let changed = !dirty_tiles.is_empty() || !dirty_masks.is_empty() || layout_changed;
     CanvasUpdate {
-        dirty_tiles: keys.into_iter().collect(),
-        dirty_masks: masks.into_iter().collect(),
+        dirty_tiles,
+        dirty_masks,
         changed,
         committed: false,
         structure_changed: layout_changed,
     }
+}
+
+fn changed_sorted_keys<K: Copy + Ord, V: Eq>(
+    before: impl Iterator<Item = (K, V)>,
+    after: impl Iterator<Item = (K, V)>,
+    include_unchanged: bool,
+) -> Vec<K> {
+    let mut after = after.peekable();
+    let mut changed = Vec::new();
+    for (key, value) in before {
+        while let Some((next, _)) = after.next_if(|(next, _)| *next < key) {
+            changed.push(next);
+        }
+        let matching = after.next_if(|(next, _)| *next == key);
+        if include_unchanged || matching.is_none_or(|(_, new_value)| new_value != value) {
+            changed.push(key);
+        }
+    }
+    changed.extend(after.map(|(key, _)| key));
+    changed
 }

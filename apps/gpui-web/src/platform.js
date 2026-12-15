@@ -8,7 +8,7 @@ const sizeTitle = canvasDialog.querySelector("h2");
 const sizeHelp = canvasDialog.querySelector("#canvas-dimensions-help");
 const sizeSource = canvasDialog.querySelector("[data-size-source]");
 const sizeError = canvasDialog.querySelector("[data-error]");
-const sizeMore = canvasDialog.querySelector('[data-size-action="more"]');
+const sizeMore = canvasDialog.querySelector("[data-more-presets]");
 const sizeUndo = canvasDialog.querySelector('[data-size-action="undo"]');
 const sizeScale = [...canvasDialog.querySelectorAll('[data-size-action="scale"]')];
 const sizeCrop = canvasDialog.querySelector('[data-size-action="crop"]');
@@ -324,14 +324,29 @@ export function display_status(text, notice, modal, ready, busy, integrationBar)
   dialog.querySelector('[data-action="close"]').focus();
 }
 
-export function add_canvas_preset(index, name, label, more) {
+export function add_canvas_preset(index, name, ratio, width, height, more) {
+  const dimensions = `${width} × ${height}`;
+  const label = `${name} · ${ratio} (${dimensions})`;
+  if (more) {
+    const option = new Option(label, String(index));
+    option.dataset.presetName = name;
+    sizeMore.add(option);
+    return;
+  }
   const button = document.createElement("button");
   button.type = "button";
   button.dataset.sizeAction = "preset";
   button.dataset.sizeValue = index;
   button.dataset.presetName = name;
-  button.toggleAttribute("data-extra", more);
-  button.textContent = label;
+  button.setAttribute("aria-label", label);
+  button.append(document.createElement("strong"), document.createElement("span"));
+  button.firstChild.textContent = name;
+  button.lastChild.textContent = ratio;
+  if (width !== height) {
+    const detail = document.createElement("small");
+    detail.textContent = dimensions;
+    button.append(detail);
+  }
   sizePresets.append(button);
 }
 
@@ -340,7 +355,7 @@ export function close_canvas_dialog() {
 }
 
 export function update_canvas_dialog(
-  creating, width, height, source, selectedPreset, help, error, invalid, more,
+  creating, width, height, source, selectedPreset, help, error, invalid,
   busy, canApply, canCrop, canUndo, canDouble, canTriple, canQuintuple,
 ) {
   const text = (element, value) => {
@@ -354,12 +369,16 @@ export function update_canvas_dialog(
   });
   text(sizeTitle, creating ? "새 그림" : "캔버스 크기");
   text(sizeApply, creating ? "새 그림 만들기" : "적용");
-  text(sizeMore, more ? "접기" : "더 보기");
   text(sizeHelp, help);
   text(sizeSource, source);
   text(sizeError, error);
   sizeError.hidden = !error;
-  sizeMore.setAttribute("aria-expanded", String(more));
+  if (sizeMore.dataset.selected !== selectedPreset) {
+    sizeMore.dataset.selected = selectedPreset;
+    sizeMore.selectedIndex = Math.max(0, Array.prototype.findIndex.call(
+      sizeMore.options, option => option.dataset.presetName === selectedPreset,
+    ));
+  }
   sizeUndo.disabled = !canUndo;
   const scale = [canDouble, canTriple, canQuintuple];
   sizeScale.forEach((button, index) => { button.disabled = !scale[index]; });
@@ -368,7 +387,6 @@ export function update_canvas_dialog(
   sizeApply.disabled = !canApply;
   for (const fieldset of sizeFieldsets) fieldset.disabled = busy;
   for (const button of sizePresets.children) {
-    button.hidden = button.hasAttribute("data-extra") && !more;
     button.setAttribute("aria-pressed", String(button.dataset.presetName === selectedPreset));
   }
   if (!canvasDialog.open) canvasDialog.showModal();

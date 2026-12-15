@@ -1,9 +1,10 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 
 use nyatidraw_api::{
-    BrushSettings, DockCommand, DockTree, DrawingTool, EditorCommand, EditorEvent, EventEnvelope,
-    HistoryCommand, HistoryEntryProjection, HistoryOperationLabel, LayerCommand, PencilTemplate,
-    Revision, ToolCommand, UiProjection, ViewportCommand, ViewportProjection, WorkspaceProjection,
+    BrushMode, BrushSettings, DockCommand, DockTree, DrawingTool, EditorCommand, EditorEvent,
+    EventEnvelope, HistoryCommand, HistoryEntryProjection, HistoryOperationLabel, LayerCommand,
+    PencilTemplate, Revision, ToolCommand, UiProjection, ViewportCommand, ViewportProjection,
+    WorkspaceProjection,
 };
 use nyatidraw_editor_ui::{
     layout_store::PanelHeights,
@@ -191,13 +192,34 @@ impl WebUiBackend {
     }
 
     pub fn configure_embed_panels(&self) {
+        if !browser::is_hosted() {
+            return;
+        }
+        // The host origin has only been verified after the integration handshake.
+        match browser::load_preference("dock") {
+            Ok(Some(value))
+                if self
+                    .preferences
+                    .borrow_mut()
+                    .restore("dock", &value)
+                    .is_none() =>
+            {
+                self.editor
+                    .warn("화면 배치를 읽지 못해 기본 배치를 사용합니다.");
+            }
+            Err(error) => self.editor.warn(format!(
+                "화면 배치를 읽지 못했습니다: {}",
+                browser::error_text(&error)
+            )),
+            _ => {}
+        }
         if browser::embed_prefers_history() {
             self.preferences
                 .borrow_mut()
                 .dock
                 .activate_panel(nyatidraw_api::PanelKind::History);
-            self.editor.refresh();
         }
+        self.editor.refresh();
     }
 
     fn save_preference(&self, key: &str, value: &str) {
@@ -297,10 +319,31 @@ impl WebUiBackend {
     }
 
     fn select_tool(&self, tool: DrawingTool) -> Result<(), String> {
-        self.select_tool_with_tip(tool, false)
+        self.switch_tool(tool, self.web_painting_tool(tool), |_| {})
     }
 
-    fn select_tool_with_tip(&self, tool: DrawingTool, use_artist_tip: bool) -> Result<(), String> {
+    fn web_painting_tool(&self, tool: DrawingTool) -> Option<WebTool> {
+        match tool {
+            DrawingTool::Pencil => Some(
+                if self.preferences.borrow().pencil == PencilTemplate::Graphite2B {
+                    WebTool::Pencil2B
+                } else {
+                    WebTool::Pencil2H
+                },
+            ),
+            DrawingTool::Pen => Some(WebTool::Pen),
+            DrawingTool::Brush => Some(WebTool::SoftBrush),
+            DrawingTool::Eraser => Some(WebTool::Eraser),
+            _ => None,
+        }
+    }
+
+    fn switch_tool(
+        &self,
+        tool: DrawingTool,
+        web_tool: Option<WebTool>,
+        configure: impl FnOnce(&mut nyatidraw_web_core::BrushSettings),
+    ) -> Result<(), String> {
         if self
             .editor
             .read(|r| r.document.color_adjustment_projection().is_some())
@@ -320,41 +363,27 @@ impl WebUiBackend {
             self.editor
                 .try_edit(WebDocument::finish_transform_for_tool_switch)?;
         }
-        let web_tool = match tool {
-            DrawingTool::Pencil => Some(
-                if self.preferences.borrow().pencil == PencilTemplate::Graphite2B {
-                    WebTool::Pencil2B
-                } else {
-                    WebTool::Pencil2H
-                },
-            ),
-            DrawingTool::Pen => Some(WebTool::Pen),
-            DrawingTool::Brush => Some(WebTool::SoftBrush),
-            DrawingTool::Eraser => Some(WebTool::Eraser),
-            _ => None,
-        };
-        if let Some(tool) = web_tool {
-            self.editor.try_preferences(|document| {
+        self.editor.try_select_tool(tool, |document| {
+            if let Some(tool) = web_tool {
                 document.select_tool(tool)?;
-                if use_artist_tip {
-                    let settings = document.brush_settings();
-                    document.set_brush_settings(nyatidraw_web_core::BrushSettings {
-                        legacy_tip: false,
-                        ..settings
-                    })?;
+                let previous = document.brush_settings();
+                let mut settings = previous;
+                configure(&mut settings);
+                if settings != previous {
+                    document.set_brush_settings(settings)?;
                 }
-                Ok(())
-            })?;
-        }
-        if let Some(runtime) = self.editor.runtime.peek().borrow_mut().as_mut() {
-            runtime.cancel_artwork_move()?;
-            runtime.selected_tool = tool;
-            runtime.document.set_project_tool(tool);
-        }
-        browser::set_canvas_tool(crate::runtime::canvas_input_mode(tool));
-        self.editor.refresh();
-        self.editor.persist();
-        Ok(())
+            }
+            Ok(())
+        })
+    }
+
+    fn active_brush_mode(&self) -> Option<BrushMode> {
+        self.editor
+            .read(|runtime| {
+                (runtime.selected_tool == DrawingTool::Brush)
+                    .then_some(runtime.document.brush_settings().mode)
+            })
+            .flatten()
     }
 
     fn brush(
@@ -403,11 +432,12 @@ impl WebUiBackend {
                     }
                     DrawingTool::Pencil => WebTool::Pencil2H,
                     DrawingTool::Pen => WebTool::Pen,
+                    DrawingTool::Brush if value.settings.mode.is_wet() => WebTool::Smudge,
                     DrawingTool::Brush => WebTool::SoftBrush,
                     DrawingTool::Eraser => WebTool::Eraser,
                     _ => return Err("그리기 도구 프리셋이 아닙니다.".into()),
                 };
-                self.editor.try_preferences(|document| {
+                self.editor.try_select_tool(value.tool, |document| {
                     document.select_tool(tool)?;
                     document.set_brush_settings(nyatidraw_web_core::BrushSettings::from_protocol(
                         value.size_tenths,
@@ -418,13 +448,6 @@ impl WebUiBackend {
                 if value.tool == DrawingTool::Pencil {
                     self.preferences.borrow_mut().pencil = value.pencil_template;
                 }
-                if let Some(runtime) = self.editor.runtime.peek().borrow_mut().as_mut() {
-                    runtime.selected_tool = value.tool;
-                    runtime.document.set_project_tool(value.tool);
-                }
-                browser::set_canvas_tool(crate::runtime::canvas_input_mode(value.tool));
-                self.editor.refresh();
-                self.editor.persist();
                 Ok(())
             }
             ToolCommand::SaveBrushPreset(_)
@@ -456,18 +479,28 @@ impl WebUiBackend {
                 Ok(())
             }
             ToolCommand::Select(tool) => self.select_tool(tool),
+            ToolCommand::SelectSmudge => {
+                self.switch_tool(DrawingTool::Brush, Some(WebTool::Smudge), |_| {})
+            }
             ToolCommand::SelectPencilTemplate(template) => {
                 let previous = self.preferences.borrow().pencil;
                 self.preferences.borrow_mut().pencil = template;
-                if let Err(error) = self.select_tool_with_tip(DrawingTool::Pencil, true) {
+                if let Err(error) = self.switch_tool(
+                    DrawingTool::Pencil,
+                    self.web_painting_tool(DrawingTool::Pencil),
+                    |settings| settings.legacy_tip = false,
+                ) {
                     self.preferences.borrow_mut().pencil = previous;
                     return Err(error);
                 }
                 Ok(())
             }
             ToolCommand::SelectBrushMode(mode) => {
-                if self.editor.read(|runtime| runtime.selected_tool) != Some(DrawingTool::Brush) {
-                    return Err("브러시를 먼저 선택하세요.".into());
+                if self
+                    .active_brush_mode()
+                    .is_none_or(|active| active.is_wet() != mode.is_wet())
+                {
+                    return Err("모드에 맞는 브러시 또는 문지르기 도구를 먼저 선택하세요.".into());
                 }
                 self.brush(|s| {
                     s.mode = mode;
@@ -513,7 +546,22 @@ impl WebUiBackend {
                 self.select_tool(match tool {
                     DrawingTool::Pencil => DrawingTool::Pen,
                     DrawingTool::Pen => DrawingTool::Brush,
+                    DrawingTool::Brush
+                        if self.active_brush_mode().is_some_and(BrushMode::is_wet) =>
+                    {
+                        DrawingTool::Brush
+                    }
                     _ => DrawingTool::Pencil,
+                })
+            }
+            ToolCommand::CycleSmudgeFamily => {
+                let mode = if self.active_brush_mode() == Some(BrushMode::Smudge) {
+                    BrushMode::Blur
+                } else {
+                    BrushMode::Smudge
+                };
+                self.switch_tool(DrawingTool::Brush, Some(WebTool::Smudge), |settings| {
+                    settings.mode = mode;
                 })
             }
             ToolCommand::CycleSelectionFamily => {
@@ -1086,14 +1134,6 @@ impl WebUiBackend {
                 .collect::<Vec<_>>()
                 .join(":"),
         );
-    }
-    pub(crate) fn preview_preset(
-        &self,
-        _projection: &UiProjection,
-    ) -> nyatidraw_web_core::BrushPreset {
-        self.editor
-            .read(|r| r.document.brush_preset())
-            .unwrap_or_else(|| WebDocument::default().brush_preset())
     }
 }
 

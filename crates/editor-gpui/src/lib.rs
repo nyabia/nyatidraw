@@ -221,6 +221,9 @@ impl EditorView {
     }
 
     fn send_at(&mut self, based_on: Revision, command: EditorCommand, cx: &mut Context<Self>) {
+        if matches!(command, EditorCommand::Dock(_)) {
+            self.panels.expanded_dock = None;
+        }
         if matches!(
             command,
             EditorCommand::Edit(
@@ -241,8 +244,10 @@ impl EditorView {
             command,
             EditorCommand::Tool(
                 ToolCommand::Select(_)
+                    | ToolCommand::SelectSmudge
                     | ToolCommand::SelectPencilTemplate(_)
                     | ToolCommand::CycleBrushFamily
+                    | ToolCommand::CycleSmudgeFamily
                     | ToolCommand::CycleSelectionFamily
                     | ToolCommand::CycleFillFamily
                     | ToolCommand::ApplyBrushPreset(_)
@@ -568,7 +573,7 @@ impl EditorView {
             return;
         }
         if self.page.is_some() {
-            if self.native_resize_dialog_open() && key != "escape" {
+            if self.native_size_dialog_open() && key != "escape" {
                 return;
             }
             match key {
@@ -645,7 +650,17 @@ impl EditorView {
             (true, "c") => EditorCommand::Edit(EditCommand::CopySelection),
             (true, "x") => EditorCommand::Edit(EditCommand::CutSelection),
             (true, "v") => EditorCommand::Edit(EditCommand::PasteSelection),
-            (false, "b") => EditorCommand::Tool(ToolCommand::CycleBrushFamily),
+            (false, "b" | "r") if key == "b" || !shift => {
+                if e.is_held {
+                    cx.stop_propagation();
+                    return;
+                }
+                EditorCommand::Tool(if key == "b" {
+                    ToolCommand::CycleBrushFamily
+                } else {
+                    ToolCommand::CycleSmudgeFamily
+                })
+            }
             (false, "g") => EditorCommand::Tool(ToolCommand::CycleSelectionFamily),
             (false, "f") => EditorCommand::Tool(ToolCommand::CycleFillFamily),
             (false, "c") => EditorCommand::Tool(ToolCommand::Select(DrawingTool::Eyedropper)),

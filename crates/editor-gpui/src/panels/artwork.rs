@@ -1,23 +1,116 @@
 use super::*;
 
-const TOOLS: [(DrawingTool, &str); 13] = [
-    (DrawingTool::MoveArtwork, "그림 이동"),
-    (DrawingTool::Move, "화면 이동"),
-    (DrawingTool::MoveSelection, "자유 변형"),
-    (DrawingTool::Wand, "마법봉"),
-    (DrawingTool::Lasso, "올가미"),
-    (DrawingTool::RectangleSelection, "사각형 선택"),
-    (DrawingTool::Pencil, "연필"),
-    (DrawingTool::Pen, "펜"),
-    (DrawingTool::Brush, "브러시"),
-    (DrawingTool::Eraser, "지우개"),
-    (DrawingTool::Fill, "채우기"),
-    (DrawingTool::Gradient, "그라데이션"),
-    (DrawingTool::Eyedropper, "스포이트"),
+const TOOLS: [(ToolCommand, &str, IconName, &str, &str); 14] = [
+    (
+        ToolCommand::Select(DrawingTool::MoveArtwork),
+        "그림 이동",
+        IconName::Move,
+        "G",
+        "그림 이동 (G) · 그림 픽셀 이동",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::Move),
+        "화면 이동",
+        IconName::Hand,
+        "G",
+        "화면 이동 (G) · 보기 이동",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::MoveSelection),
+        "자유 변형",
+        IconName::Scaling,
+        "G",
+        "자유 변형 (G) · 선택 영역 또는 레이어 변형",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::Wand),
+        "마법봉",
+        IconName::Wand,
+        "G",
+        "마법봉 (G) · 색이 연결된 영역 선택",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::Lasso),
+        "올가미",
+        IconName::Lasso,
+        "G",
+        "올가미 (G) · 영역을 둘러싸서 선택",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::RectangleSelection),
+        "사각형 선택",
+        IconName::SquareDashed,
+        "G",
+        "사각형 선택 (G) · 끌어서 영역 선택",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::Pencil),
+        "연필",
+        IconName::Pencil,
+        "B",
+        "연필 (B) · 필압으로 연필선 그리기",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::Pen),
+        "펜",
+        IconName::PenTool,
+        "B",
+        "펜 (B) · 단단한 선 그리기",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::Brush),
+        "브러시",
+        IconName::Paintbrush,
+        "B",
+        "브러시 (B) · 채색 또는 부드러운 음영",
+    ),
+    (
+        ToolCommand::SelectSmudge,
+        "문지르기",
+        IconName::Droplets,
+        "R",
+        "문지르기 (R) · 레이어의 색 밀기 · R로 흐리기 전환",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::Eraser),
+        "지우개",
+        IconName::Eraser,
+        "E",
+        "지우개 (E) · 현재 레이어 지우기",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::Fill),
+        "채우기",
+        IconName::PaintBucket,
+        "F",
+        "채우기 (F) · 연결된 영역 채우기",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::Gradient),
+        "그라데이션",
+        IconName::Blend,
+        "F",
+        "그라데이션 (F) · 끌어서 색 연결",
+    ),
+    (
+        ToolCommand::Select(DrawingTool::Eyedropper),
+        "스포이트",
+        IconName::Pipette,
+        "C",
+        "스포이트 (C) · 그림에서 색 채취",
+    ),
 ];
 
-pub(super) fn tools(ui: &PanelUi, p: &UiProjection, horizontal_rail: bool) -> Div {
+pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {
     let compact = ui.view.compact_workspace;
+    let labels = compact && !ui.horizontal_rail && ui.panel_width >= 92.;
+    let width = if labels {
+        92.
+    } else if ui.horizontal_rail {
+        38.
+    } else {
+        ui.panel_width.clamp(30., 38.)
+    };
     let first = if compact { 6 } else { 0 };
     let enabled = !p.edit.busy
         && !p.animation.playing
@@ -26,117 +119,95 @@ pub(super) fn tools(ui: &PanelUi, p: &UiProjection, horizontal_rail: bool) -> Di
             .as_ref()
             .is_none_or(|draft| draft.can_commit)
         && p.edit.color_adjustment.is_none();
-    column()
+    let wet = p.drawing_tool == DrawingTool::Brush && p.brush_settings.mode.is_wet();
+    div()
+        .flex()
+        .flex_row()
         .items_center()
-        .when(horizontal_rail, |d| d.flex_row().flex_nowrap())
-        .when(compact, |d| d.flex_row().flex_wrap())
+        .when(ui.horizontal_rail, |d| d.flex_nowrap())
+        .when(!ui.horizontal_rail, |d| {
+            d.w_full().min_w_0().flex_wrap().justify_center()
+        })
         .gap(px(3.))
-        .children(
-            TOOLS[first..]
-                .iter()
-                .chain(&TOOLS[..first])
-                .map(|&(tool, label)| {
-                    let (icon, help) = match tool {
-                        DrawingTool::Pencil => {
-                            (IconName::Pencil, "연필 (B) · 필압으로 연필선 그리기")
-                        }
-                        DrawingTool::Pen => (IconName::PenTool, "펜 (B) · 단단한 선 그리기"),
-                        DrawingTool::Brush => {
-                            (IconName::Paintbrush, "브러시 (B) · 채색 또는 부드러운 음영")
-                        }
-                        DrawingTool::Eraser => {
-                            (IconName::Eraser, "지우개 (E) · 현재 레이어 지우기")
-                        }
-                        DrawingTool::Eyedropper => {
-                            (IconName::Pipette, "스포이트 (C) · 그림에서 색 채취")
-                        }
-                        DrawingTool::Fill => {
-                            (IconName::PaintBucket, "채우기 (F) · 연결된 영역 채우기")
-                        }
-                        DrawingTool::Gradient => {
-                            (IconName::Blend, "그라데이션 (F) · 끌어서 색 연결")
-                        }
-                        DrawingTool::RectangleSelection => {
-                            (IconName::SquareDashed, "사각형 선택 (G) · 끌어서 영역 선택")
-                        }
-                        DrawingTool::Lasso => {
-                            (IconName::Lasso, "올가미 (G) · 영역을 둘러싸서 선택")
-                        }
-                        DrawingTool::Wand => (IconName::Wand, "마법봉 (G) · 색이 연결된 영역 선택"),
-                        DrawingTool::MoveSelection => (
-                            IconName::Scaling,
-                            "자유 변형 (G) · 선택 영역 또는 레이어 변형",
-                        ),
-                        DrawingTool::MoveArtwork => {
-                            (IconName::Move, "그림 이동 (G) · 그림 픽셀 이동")
-                        }
-                        DrawingTool::Move => (IconName::Hand, "화면 이동 (G) · 보기 이동"),
-                    };
-                    let command = EditorCommand::Tool(ToolCommand::Select(tool));
-                    let key = match tool {
-                        DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush => "B",
-                        DrawingTool::Eraser => "E",
-                        DrawingTool::Fill | DrawingTool::Gradient => "F",
-                        DrawingTool::Eyedropper => "C",
-                        _ => "G",
-                    };
-                    let button = ui
-                        .command_button(label, command, enabled)
-                        .selected(p.drawing_tool == tool)
-                        .toggled(p.drawing_tool == tool)
-                        .tooltip(help)
-                        .w(px(if compact { 92. } else { 38. }))
-                        .h(px(if compact { 44. } else { 36. }))
-                        .flex_shrink_0()
-                        .px_0()
-                        .py_0()
-                        .accessibility_label(label);
-                    if compact {
-                        return button.label(label);
-                    }
-                    match editor_icon(icon) {
-                        Some(icon) => button.child(
-                            div()
-                                .relative()
-                                .flex()
-                                .justify_center()
-                                .items_center()
-                                .w(px(32.))
-                                .h(px(30.))
-                                .child(icon.size(px(21.)))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .bottom_0()
-                                        .right_0()
-                                        .bg(rgb(0x454545))
-                                        .text_color(rgb(theme::FOREGROUND))
-                                        .text_size(px(10.))
-                                        .line_height(px(12.))
-                                        .px(px(2.))
-                                        .child(key),
-                                ),
-                        ),
-                        _ => button.label(label),
-                    }
-                }),
-        )
+        .children(TOOLS[first..].iter().chain(&TOOLS[..first]).map(
+            |&(command, label, icon, key, help)| {
+                let selected = match command {
+                    ToolCommand::SelectSmudge => wet,
+                    ToolCommand::Select(tool) => p.drawing_tool == tool && !wet,
+                    _ => false,
+                };
+                let button = ui
+                    .command_button(label, EditorCommand::Tool(command), enabled)
+                    .selected(selected)
+                    .toggled(selected)
+                    .tooltip(help)
+                    .w(px(width))
+                    .h(px(if compact { 44. } else { 36. }))
+                    .flex_shrink_0()
+                    .px_0()
+                    .py_0()
+                    .accessibility_label(label);
+                if labels {
+                    return button.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .text_size(px(12.))
+                            .children(editor_icon(icon).map(|icon| icon.size(px(14.))))
+                            .child(label),
+                    );
+                }
+                match editor_icon(icon) {
+                    Some(icon) => button.child(
+                        div()
+                            .relative()
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .w(px(width.min(32.)))
+                            .h(px(30.))
+                            .child(icon.size(px(21.)))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .right_0()
+                                    .bg(rgb(0x454545))
+                                    .text_color(rgb(theme::FOREGROUND))
+                                    .text_size(px(10.))
+                                    .line_height(px(12.))
+                                    .px(px(2.))
+                                    .child(key),
+                            ),
+                    ),
+                    _ => button.label(label),
+                }
+            },
+        ))
 }
 
-pub(super) fn sizes(ui: &PanelUi, p: &UiProjection, horizontal_rail: bool) -> Div {
+pub(super) fn sizes(ui: &PanelUi, p: &UiProjection) -> Div {
     const PRESETS: [u16; 23] = [
         10, 20, 30, 50, 80, 100, 150, 200, 300, 400, 800, 1200, 1400, 1600, 2000, 2500, 3000, 4000,
         5000, 8000, 12000, 16000, 20000,
     ];
 
     let compact = ui.view.compact_workspace;
+    let horizontal = ui.horizontal_rail;
+    let width = if horizontal {
+        50.
+    } else {
+        let room = ui.panel_width.max(50.) + 3.;
+        let columns = (room / 53.).floor().max(1.);
+        (room / columns - 3.).floor().min(76.)
+    };
     let flow = || {
-        column()
-            .items_center()
+        row()
             .gap(px(3.))
             .flex_shrink_0()
-            .when(horizontal_rail, |d| d.flex_row().flex_nowrap())
-            .when(compact, |d| d.w_full().flex_row().flex_wrap())
+            .when(horizontal, |d| d.flex_nowrap())
+            .when(!horizontal, |d| d.w_full().justify_center())
     };
     let size_button = |size: u16, recent: bool| {
         let value = f32::from(size) / 10.;
@@ -161,7 +232,7 @@ pub(super) fn sizes(ui: &PanelUi, p: &UiProjection, horizontal_rail: bool) -> Di
         )
         .selected(selected)
         .toggled(selected)
-        .w(px(50.))
+        .w(px(width))
         .h(px(if compact { 44. } else { 34. }))
         .flex_shrink_0()
         .p_0()
@@ -206,14 +277,18 @@ pub(super) fn sizes(ui: &PanelUi, p: &UiProjection, horizontal_rail: bool) -> Di
         .filter(|&size| size <= limit)
         .take(4)
         .peekable();
-    flow()
-        .gap(px(6.))
+    panel_rail(ui)
+        .gap(px(7.))
         .when(recent.peek().is_some(), |d| {
-            d.child(
-                flow()
-                    .when(!horizontal_rail, |r| r.child(ui.heading("최근")))
-                    .children(recent.map(|size| size_button(size, true))),
-            )
+            d.child(ui.heading("최근").flex_shrink_0())
+                .child(flow().children(recent.map(|size| size_button(size, true))))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .bg(rgb(0xa0a0a0))
+                        .when(horizontal, |r| r.w(px(1.)).h(px(ui.panel_height.min(30.))))
+                        .when(!horizontal, |r| r.h(px(1.)).w_full()),
+                )
         })
         .child(
             flow().children(
@@ -225,83 +300,232 @@ pub(super) fn sizes(ui: &PanelUi, p: &UiProjection, horizontal_rail: bool) -> Di
         )
 }
 
-fn brush_mode_choices(ui: &PanelUi, p: &UiProjection) -> Div {
-    row().children(
-        [
-            (BrushMode::Coloring, "coloring-brush", "단단한 원형"),
-            (BrushMode::Soft, "soft-brush", "부드러운 원형"),
-            (BrushMode::Smudge, "smudge-brush", "문지르기"),
-            (BrushMode::Blur, "blur-brush", "흐리기"),
-        ]
-        .map(|(mode, id, label)| {
-            let selected = p.brush_settings.mode == mode;
-            ui.command_button(
-                id,
-                EditorCommand::Tool(ToolCommand::SelectBrushMode(mode)),
-                !busy(p),
-            )
-            .label(label)
-            .selected(selected)
-            .toggled(selected)
-            .when(ui.view.compact_workspace, |button| button.min_h(px(44.)))
-        }),
-    )
+fn preset_tile_width(ui: &PanelUi) -> f32 {
+    if ui.horizontal_rail {
+        return 96.;
+    }
+    let width = ui.panel_width.max(52.);
+    let columns = ((width + 4.) / 85.).floor().max(1.);
+    ((width - (columns - 1.) * 4.) / columns).max(52.)
 }
 
-fn painting_subtools(ui: &PanelUi, p: &UiProjection) -> Option<Div> {
-    match p.drawing_tool {
-        DrawingTool::Pencil => Some(
-            row().children(
-                [
-                    (PencilTemplate::Mechanical2H, "2H 샤프펜슬"),
-                    (PencilTemplate::Graphite2B, "2B 연필"),
-                ]
-                .map(|(template, name)| {
-                    ui.button(
-                        name,
-                        EditorCommand::Tool(ToolCommand::SelectPencilTemplate(template)),
-                        p.pencil_template == template,
-                        !busy(p),
+fn preset_sample(ui: &mut PanelUi, p: &UiProjection, mut values: BrushPresetValues) -> Option<Img> {
+    values.size_tenths = values.size_tenths.clamp(60, 260);
+    let key = (values, p.brush_color, ui.view.host.pressure_preset());
+    if let Some((_, image)) = ui
+        .view
+        .panels
+        .preset_samples
+        .iter()
+        .find(|(cached, _)| *cached == key)
+    {
+        return image
+            .as_ref()
+            .map(|image| img(image.clone()).object_fit(ObjectFit::Contain));
+    }
+    if ui.view.panels.preset_samples.len() >= 256 {
+        for (_, image) in std::mem::take(&mut ui.view.panels.preset_samples) {
+            if let Some(image) = image {
+                ui.cx.drop_image(image, Some(ui.window));
+            }
+        }
+    }
+    let mut projection = UiProjection::empty();
+    projection.brush_color = p.brush_color;
+    projection.drawing_tool = values.tool;
+    projection.pencil_template = values.pencil_template;
+    projection.brush_size_tenths = values.size_tenths;
+    projection.brush_opacity_u16 = values.opacity_u16;
+    projection.brush_settings = values.settings;
+    let image = ui
+        .view
+        .host
+        .brush_preview(&projection)
+        .ok()
+        .and_then(|uri| {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(uri.strip_prefix("data:image/png;base64,")?)
+                .ok()?;
+            Image::from_bytes(ImageFormat::Png, bytes)
+                .to_image_data(ui.cx.svg_renderer())
+                .ok()
+        });
+    ui.view.panels.preset_samples.push((key, image.clone()));
+    image.map(|image| img(image).object_fit(ObjectFit::Contain))
+}
+
+fn preset_tile(
+    ui: &mut PanelUi,
+    p: &UiProjection,
+    id: impl Into<ElementId>,
+    label: &str,
+    values: BrushPresetValues,
+    command: EditorCommand,
+    selected: bool,
+) -> Button {
+    let width = preset_tile_width(ui);
+    let compact = ui.narrow_rail || ui.horizontal_rail;
+    let image = preset_sample(ui, p, values);
+    ui.command_button(id, command, !busy(p))
+        .selected(selected)
+        .toggled(selected)
+        .accessibility_label(label.to_owned())
+        .tooltip(label.to_owned())
+        .w(px(width))
+        .h(px(if compact { 44. } else { 68. }))
+        .flex_shrink_0()
+        .p_0()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .when_some(image, |d, image| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .h(px(if compact { 36. } else { 38. }))
+                            .bg(rgb(0xf4f4f4))
+                            .child(image.size_full()),
+                    )
+                })
+                .when(!compact, |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(label.to_owned()),
                     )
                 }),
-            ),
-        ),
-        DrawingTool::Brush => Some(brush_mode_choices(ui, p)),
-        DrawingTool::Pen => Some(row().child(ui.button(
-            "잉크 펜",
-            EditorCommand::Tool(ToolCommand::SelectInkPen),
-            !p.brush_settings.legacy_tip,
-            !busy(p),
-        ))),
-        DrawingTool::Eraser => Some(row().children(
-            [(false, "단단한 지우개"), (true, "부드러운 지우개")].map(|(soft, label)| {
-                ui.button(
+        )
+}
+
+fn brush_mode_choices(ui: &mut PanelUi, p: &UiProjection) -> Div {
+    let wet = p.brush_settings.mode.is_wet();
+    let mut tiles = row()
+        .gap(px(4.))
+        .when(ui.horizontal_rail, |d| d.flex_nowrap().flex_shrink_0());
+    for (mode, id, label) in [
+        (BrushMode::Coloring, "coloring-brush", "단단한 원형"),
+        (BrushMode::Soft, "soft-brush", "부드러운 원형"),
+        (BrushMode::Smudge, "smudge-brush", "문지르기"),
+        (BrushMode::Blur, "blur-brush", "흐리기"),
+    ] {
+        if mode.is_wet() != wet {
+            continue;
+        }
+        let mut values = BrushPresetValues::from_projection(p);
+        values.settings.mode = mode;
+        values.size_tenths = 160;
+        if !wet {
+            values.settings.legacy_tip = false;
+        }
+        tiles = tiles.child(preset_tile(
+            ui,
+            p,
+            id,
+            label,
+            values,
+            EditorCommand::Tool(ToolCommand::SelectBrushMode(mode)),
+            p.brush_settings.mode == mode,
+        ));
+    }
+    tiles
+}
+
+fn painting_subtools(ui: &mut PanelUi, p: &UiProjection) -> Option<Div> {
+    let mut tiles = row()
+        .gap(px(4.))
+        .when(ui.horizontal_rail, |d| d.flex_nowrap().flex_shrink_0());
+    match p.drawing_tool {
+        DrawingTool::Pencil => {
+            for (template, name) in [
+                (PencilTemplate::Mechanical2H, "2H 샤프펜슬"),
+                (PencilTemplate::Graphite2B, "2B 연필"),
+            ] {
+                let mut values = BrushPresetValues::from_projection(p);
+                values.pencil_template = template;
+                values.settings.legacy_tip = false;
+                values.size_tenths = 120;
+                tiles = tiles.child(preset_tile(
+                    ui,
+                    p,
+                    name,
+                    name,
+                    values,
+                    EditorCommand::Tool(ToolCommand::SelectPencilTemplate(template)),
+                    p.pencil_template == template,
+                ));
+            }
+        }
+        DrawingTool::Brush => return Some(brush_mode_choices(ui, p)),
+        DrawingTool::Pen => {
+            let mut values = BrushPresetValues::from_projection(p);
+            values.settings.legacy_tip = false;
+            values.size_tenths = 120;
+            tiles = tiles.child(preset_tile(
+                ui,
+                p,
+                "잉크 펜",
+                "잉크 펜",
+                values,
+                EditorCommand::Tool(ToolCommand::SelectInkPen),
+                !p.brush_settings.legacy_tip,
+            ));
+        }
+        DrawingTool::Eraser => {
+            for (soft, label) in [(false, "단단한 지우개"), (true, "부드러운 지우개")]
+            {
+                let mut values = BrushPresetValues::from_projection(p);
+                values.settings.legacy_tip = false;
+                values.settings.hardness_u16 = if soft {
+                    BrushSettings::SOFT_ERASER_HARDNESS_U16
+                } else {
+                    u16::MAX
+                };
+                values.size_tenths = 160;
+                tiles = tiles.child(preset_tile(
+                    ui,
+                    p,
                     label,
+                    label,
+                    values,
                     EditorCommand::Tool(ToolCommand::SelectEraserTip { soft }),
                     soft == (p.brush_settings.hardness_u16 < u16::MAX),
-                    !busy(p),
-                )
-            }),
-        )),
-        _ => None,
+                ));
+            }
+        }
+        _ => return None,
     }
+    Some(tiles)
+}
+
+fn tool_label(tool: DrawingTool) -> &'static str {
+    TOOLS
+        .iter()
+        .find(|(command, ..)| *command == ToolCommand::Select(tool))
+        .map_or("속성", |(_, name, ..)| *name)
 }
 
 pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
-    let mut panel = column();
+    let mut panel = column().when(ui.horizontal_rail, |d| {
+        d.flex_row()
+            .flex_nowrap()
+            .items_start()
+            .gap(px(4.))
+            .flex_shrink_0()
+    });
     if p.drawing_tool == DrawingTool::Fill {
         return panel.child(source_choices(ui, p, true));
     }
     panel = panel.children(painting_subtools(ui, p));
     let current = BrushPresetValues::from_projection(p);
     if !current.valid() {
-        return panel.child(
-            TOOLS
-                .iter()
-                .find(|(t, _)| *t == p.drawing_tool)
-                .map(|(_, name)| *name)
-                .unwrap_or_default(),
-        );
+        return panel.child(tool_label(p.drawing_tool));
     }
     let managing_list = ui.view.panels.preset_management;
     let matching = || {
@@ -313,8 +537,15 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
         .find(|preset| Some(preset.name) == ui.view.panels.selected_brush_preset)
         .or_else(|| matching().next())
         .map(|preset| preset.name);
+    let mut tiles = row()
+        .gap(px(4.))
+        .when(ui.horizontal_rail, |d| d.flex_nowrap().flex_shrink_0());
+    let mut details = column();
     for (index, preset) in p.brush_presets.iter().enumerate() {
-        if preset.values.tool != p.drawing_tool {
+        if preset.values.tool != p.drawing_tool
+            || (p.drawing_tool == DrawingTool::Brush
+                && preset.values.settings.mode.is_wet() != current.settings.mode.is_wet())
+        {
             continue;
         }
         let Ok(index) = u8::try_from(index) else {
@@ -324,14 +555,49 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
         let managing = ui.view.panels.managed_preset == Some(name);
         let command = EditorCommand::Tool(ToolCommand::ApplyBrushPreset(index));
         let revision = p.revision;
-        panel = panel.child(
-            row()
+        let tile_width = preset_tile_width(ui);
+        let image = preset_sample(ui, p, preset.values);
+        let compact = ui.narrow_rail || ui.horizontal_rail;
+        tiles = tiles.child(
+            column()
+                .gap_1()
+                .w(px(tile_width))
                 .id(("brush-preset", usize::from(index)))
                 .child(
                     compact_ghost_button(name.as_str().to_owned())
-                        .label(name.as_str().to_owned())
+                        .accessibility_label(name.as_str().to_owned())
+                        .tooltip(name.as_str().to_owned())
+                        .w_full()
+                        .h(px(if compact { 44. } else { 68. }))
+                        .p_0()
                         .selected(active_name == Some(name))
                         .disabled(busy(p) || !ui.view.host.supports_command(&command))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .when_some(image, |d, image| {
+                                    d.child(
+                                        div()
+                                            .w_full()
+                                            .h(px(if compact { 36. } else { 38. }))
+                                            .bg(rgb(0xf4f4f4))
+                                            .child(image.size_full()),
+                                    )
+                                })
+                                .when(!compact, |d| {
+                                    d.child(
+                                        div()
+                                            .w_full()
+                                            .text_size(px(11.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(name.as_str().to_owned()),
+                                    )
+                                }),
+                        )
                         .on_click(ui.cx.listener(move |v, _, window, cx| {
                             window.focus(&v.focus, cx);
                             v.send_at(revision, command.clone(), cx);
@@ -356,7 +622,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
         );
         if managing && managing_list {
             let enabled = p.brush_presets_writable && !busy(p);
-            panel = panel.child(ui.field(
+            details = details.child(ui.field(
                 "프리셋 이름 변경 · Enter",
                 name.as_str().to_owned(),
                 name.as_str().to_owned(),
@@ -385,7 +651,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     Ok(())
                 },
             ));
-            panel = panel.child(
+            details = details.child(
                 compact_button("rename-preset")
                     .label("이름 변경")
                     .disabled(!enabled)
@@ -401,7 +667,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 } else {
                     ToolCommand::UpdateBrushPreset(index)
                 };
-                panel = panel.child(
+                details = details.child(
                     row()
                         .child(ui.heading(format!(
                             "{} {}",
@@ -456,7 +722,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                         )),
                 );
             } else {
-                panel = panel.child(row().children(
+                details = details.child(row().children(
                     [("현재 설정으로 덮어쓰기", false), ("프리셋 삭제", true)].map(
                         |(label, deleting)| {
                             compact_ghost_button(label)
@@ -472,6 +738,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
             }
         }
     }
+    panel = panel.child(tiles).child(details);
     let enabled = p.brush_presets_writable
         && !busy(p)
         && p.brush_presets.len() < BRUSH_PRESETS_MAX
@@ -483,7 +750,13 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
             )));
     panel = panel.child(
         compact_ghost_button("toggle-preset-management")
-            .label("프리셋 관리")
+            .label(if ui.narrow_rail || ui.horizontal_rail {
+                "관리"
+            } else {
+                "프리셋 관리"
+            })
+            .accessibility_label("프리셋 관리")
+            .tooltip("프리셋 관리")
             .selected(managing_list)
             .on_click(ui.cx.listener(|v, _, _, cx| {
                 v.panels.preset_management = !v.panels.preset_management;
@@ -525,12 +798,43 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
     )
 }
 
+fn property_strip(ui: &PanelUi, p: &UiProjection) -> Div {
+    let tool = p.drawing_tool;
+    if !BrushPresetValues::from_projection(p).valid() {
+        return panel_rail(ui).child(ui.heading(tool_label(tool)));
+    }
+    let size = f32::from(p.brush_size_tenths) / 10.;
+    let opacity = percent(p.brush_opacity_u16);
+    let adjust = |id: &'static str, command, increase: bool, label: &'static str| {
+        ui.command_button(id, EditorCommand::Tool(command), !busy(p))
+            .w(px(32.))
+            .p_0()
+            .flex_shrink_0()
+            .label(if increase { "+" } else { "−" })
+            .accessibility_label(label)
+            .tooltip(label)
+    };
+    let step = |steps| ToolCommand::AdjustSizeSteps { tool, steps };
+    let strength = |delta: i32| ToolCommand::SetOpacityU16(ratio((opacity + delta).max(1)));
+    panel_rail(ui)
+        .child(adjust("size-down", step(-1), false, "크기 줄이기"))
+        .child(ui.heading(format!("{size}")).whitespace_nowrap())
+        .child(adjust("size-up", step(1), true, "크기 늘리기"))
+        .child(div().size(px(6.)).flex_shrink_0())
+        .child(adjust("opacity-down", strength(-5), false, "농도 줄이기"))
+        .child(ui.heading(format!("{opacity}%")).whitespace_nowrap())
+        .child(adjust("opacity-up", strength(5), true, "농도 늘리기"))
+}
+
 pub(super) fn properties(ui: &mut PanelUi, p: &UiProjection) -> Div {
     if let Some(adjustment) = &p.edit.color_adjustment {
         return correction(ui, p, adjustment);
     }
     if let Some(transform) = &p.edit.transform {
         return transform_controls(ui, p, transform);
+    }
+    if is_panel_rail(ui) {
+        return property_strip(ui, p);
     }
     let mut panel = match p.drawing_tool {
         DrawingTool::Move => column().child("끌어서 화면 이동"),
@@ -754,7 +1058,9 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
         panel = panel.child("현재 레이어의 기존 색에만 작용합니다. 전경색은 사용하지 않습니다.");
     }
     if coloring {
-        panel = panel.child("단단한 원형은 경도가 고정되고 필압에 따라 농도가 바뀌지 않습니다.");
+        panel = panel.child(
+            "단단한 원형은 가장자리만 부드럽게 칠합니다. 필압은 농도에 영향을 주지 않습니다.",
+        );
     } else if p.drawing_tool != DrawingTool::Pencil {
         panel = panel.child(ui.number_slider(
             "경도",

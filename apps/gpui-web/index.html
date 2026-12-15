@@ -47,20 +47,31 @@
     dialog h2 { font-size: 18px; margin-top: 0 }
     button { font: inherit; padding: 4px 10px; cursor: pointer }
     #canvas-dimensions-dialog { inline-size: min(440px, calc(100% - 24px)); max-block-size: calc(100dvh - 24px); overflow: auto; overscroll-behavior: contain; border-radius: 8px }
-    #canvas-dimensions-dialog [data-size-controls], #canvas-dimensions-dialog label { display: grid; gap: 8px }
-    #canvas-dimensions-dialog p { margin: 0 }
+    #canvas-dimensions-dialog :is([data-size-controls], label) { display: grid; gap: 8px; min-width: 0 }
+    #canvas-dimensions-dialog p { margin: 0; color: #d0d1d6; font-size: 0.9em; line-height: 1.5; word-break: keep-all }
     #canvas-dimensions-dialog fieldset { border: 0; margin: 0; padding: 0; min-inline-size: 0 }
-    #canvas-dimensions-dialog input { width: 100%; min-height: 44px; font: 16px system-ui, sans-serif; padding: 6px }
-    #canvas-dimensions-dialog button { min-height: 44px }
-    #canvas-dimensions-dialog button[aria-pressed="true"] { background: #4b5674 }
-    #canvas-dimensions-dialog [data-fields] { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 6px; align-items: end }
-    #canvas-dimensions-dialog [data-row] { display: flex; flex-wrap: wrap; gap: 5px }
-    #canvas-dimensions-dialog [data-actions] { justify-content: end }
+    #canvas-dimensions-dialog :is(input, select, button) { min-width: 0; min-height: 38px; padding: 5px; border: 1px solid #75767b; border-radius: 5px; color: inherit; background: #42434a; font: inherit }
+    #canvas-dimensions-dialog :is(input, select) { width: 100%; background: #25262a }
+    #canvas-dimensions-dialog input { font-size: 16px; text-align: end }
+    #canvas-dimensions-dialog :disabled { opacity: 0.55; cursor: default }
+    #canvas-dimensions-dialog button:not(:disabled):hover { border-color: #d8edff }
+    #canvas-dimensions-dialog :is(button[aria-pressed="true"], [data-size-apply]) { background: #34546a; border-color: #8cd5ff }
+    #canvas-dimensions-dialog [data-presets] { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px }
+    #canvas-dimensions-dialog [data-presets] button { display: grid; align-content: center; gap: 3px; min-height: 76px }
+    #canvas-dimensions-dialog [data-presets] small { font-size: clamp(10px, 3vw, 12px); color: #d6d9df }
+    #canvas-dimensions-dialog [data-fields] { display: grid; grid-template-columns: minmax(0, 1fr) 44px minmax(0, 1fr); gap: 8px; align-items: end }
+    #canvas-dimensions-dialog [data-size-action="swap"] { font-size: 20px }
+    #canvas-dimensions-dialog [data-row] { display: flex; gap: 6px }
+    #canvas-dimensions-dialog [data-row] button { flex: 1; word-break: keep-all }
+    #canvas-dimensions-dialog [data-size-action="undo"] { flex: 1.7 }
+    #canvas-dimensions-dialog [data-size-source] { text-align: end; color: #c9cbd1; font-size: 0.9em }
+    #canvas-dimensions-dialog [data-actions] { margin-top: 8px }
     #canvas-dimensions-dialog [data-error] { color: #ffb8b8; overflow-wrap: anywhere }
     @media (max-width: 380px) {
       #canvas-dimensions-dialog { padding: 12px }
-      #canvas-dimensions-dialog [data-fields] { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) }
-      #canvas-dimensions-dialog [data-size-action="swap"] { grid-area: 2 / 1 / auto / span 2 }
+    }
+    @media (pointer: coarse) {
+      #canvas-dimensions-dialog :is(input, select, button) { min-height: 44px }
     }
     #picker { position: fixed; z-index: 2; pointer-events: none; width: 110px; padding: 4px; background: #24252a; text-align: center }
     #picker img { display: block; width: 100%; image-rendering: pixelated }
@@ -95,26 +106,30 @@
   <dialog id="canvas-dimensions-dialog" aria-labelledby="canvas-dimensions-title" aria-describedby="canvas-dimensions-help">
     <h2 id="canvas-dimensions-title" autofocus tabindex="-1"></h2>
     <div data-size-controls>
-      <fieldset data-fields>
-        <label>가로 (px)<input name="width" type="text" inputmode="numeric" enterkeyhint="done" autocomplete="off" spellcheck="false"></label>
-        <button type="button" data-size-action="swap">가로·세로 교환</button>
-        <label>세로 (px)<input name="height" type="text" inputmode="numeric" enterkeyhint="done" autocomplete="off" spellcheck="false"></label>
+      <fieldset data-presets aria-label="자주 쓰는 캔버스 프리셋"></fieldset>
+      <fieldset>
+        <select data-more-presets aria-label="캔버스 프리셋 더보기">
+          <option value="" disabled selected>더보기…</option>
+        </select>
       </fieldset>
-      <fieldset data-row data-presets aria-label="캔버스 프리셋"></fieldset>
       <fieldset data-row aria-label="현재 크기 조절">
-        <button type="button" data-size-action="more" aria-expanded="false">더 보기</button>
         <button type="button" data-size-action="undo">되돌리기</button>
         <button type="button" data-size-action="scale" data-size-value="2">×2</button>
         <button type="button" data-size-action="scale" data-size-value="3">×3</button>
         <button type="button" data-size-action="scale" data-size-value="5">×5</button>
       </fieldset>
       <output data-size-source></output>
+      <fieldset data-fields>
+        <label>가로 (px)<input name="width" type="text" inputmode="numeric" enterkeyhint="done" autocomplete="off" spellcheck="false"></label>
+        <button type="button" data-size-action="swap" aria-label="가로·세로 교환" title="가로·세로 교환">⇄</button>
+        <label>세로 (px)<input name="height" type="text" inputmode="numeric" enterkeyhint="done" autocomplete="off" spellcheck="false"></label>
+      </fieldset>
       <p id="canvas-dimensions-help"></p>
       <p data-error role="status" hidden></p>
       <div data-row data-actions>
-        <button type="button" data-size-action="crop" title="선택 경계에 맞추고 바깥 그림도 함께 이동합니다.">선택 영역으로 자르기</button>
-        <button type="button" data-size-action="cancel">취소</button>
         <button type="button" data-size-action="apply" data-size-apply>적용</button>
+        <button type="button" data-size-action="crop" title="선택 경계에 맞추고 바깥 그림도 함께 이동합니다.">선택에 맞추기</button>
+        <button type="button" data-size-action="cancel">취소</button>
       </div>
     </div>
   </dialog>

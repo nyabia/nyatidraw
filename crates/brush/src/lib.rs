@@ -81,9 +81,8 @@ impl ArtistTip {
         preset.flow = 1.0;
         preset.spacing_ratio = match self {
             Self::InkPen => 0.12,
-            Self::HardRound => 0.22,
+            Self::HardRound | Self::Eraser => 0.18,
             Self::SoftRound | Self::Wet => 0.16,
-            Self::Eraser => 0.18,
         };
         match self {
             Self::InkPen => {
@@ -91,7 +90,7 @@ impl ArtistTip {
                 preset.hardness = preset.hardness.max(1.0 - 2.4 / preset.size_px);
             }
             Self::HardRound => {
-                preset.hardness = 1.0;
+                preset.hardness = 0.86;
                 preset.opacity_pressure = false;
             }
             Self::SoftRound => {

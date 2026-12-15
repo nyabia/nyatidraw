@@ -37,7 +37,14 @@ extern "C" {
     fn publish_protected_touch_bounds(width: f32, height: f32, edges: &[f32]);
     fn install_pen_scroll(handler: &JsValue);
     fn panel_visible(key: &str) -> bool;
-    fn add_canvas_preset(index: usize, name: &str, label: &str, more: bool);
+    fn add_canvas_preset(
+        index: usize,
+        name: &str,
+        ratio: &str,
+        width: u32,
+        height: u32,
+        more: bool,
+    );
     fn close_canvas_dialog();
     #[allow(clippy::too_many_arguments)]
     fn update_canvas_dialog(
@@ -49,7 +56,6 @@ extern "C" {
         help: &str,
         error: &str,
         invalid_dimensions: bool,
-        more: bool,
         busy: bool,
         can_apply: bool,
         can_crop: bool,
@@ -110,7 +116,7 @@ impl EditorHost for WebHost {
     }
     fn brush_preview(&self, snapshot: &UiProjection) -> Result<Arc<str>, String> {
         nyatidraw_editor_ui::brush_preview::render(
-            self.editor.preview_preset(snapshot),
+            BrowserEditor::preview_preset(snapshot),
             snapshot,
             self.editor.pressure_preset(),
         )
@@ -272,7 +278,6 @@ impl EditorHost for WebHost {
                 dialog.help,
                 dialog.error.unwrap_or_default(),
                 dialog.invalid_dimensions,
-                dialog.more,
                 dialog.busy,
                 dialog.can_apply,
                 dialog.can_crop,
@@ -441,7 +446,6 @@ pub fn canvas_dialog_action(action: &str, value: String) {
             Ok(index) => CanvasDialogAction::Preset(index),
             Err(_) => return,
         },
-        "more" => CanvasDialogAction::More,
         "swap" => CanvasDialogAction::Swap,
         "scale" => match value.parse() {
             Ok(factor) => CanvasDialogAction::Scale(factor),
@@ -550,12 +554,7 @@ pub fn run() -> Result<(), JsValue> {
         gpui_kit::init(cx);
         for (index, (preset, more)) in CanvasDialog::presets().enumerate() {
             let [width, height] = preset.size;
-            add_canvas_preset(
-                index,
-                preset.name,
-                &format!("{} · {width} × {height}", preset.name),
-                more,
-            );
+            add_canvas_preset(index, preset.name, preset.ratio, width, height, more);
         }
         if let Err(error) = cx.text_system().add_fonts(vec![Cow::Borrowed(
             include_bytes!("../assets/IBMPlexSans-Regular.ttf").as_slice(),

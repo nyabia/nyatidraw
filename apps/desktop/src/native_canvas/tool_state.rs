@@ -408,6 +408,44 @@ mod tests {
     }
 
     #[test]
+    fn wet_switching_and_presets_preserve_dry_brush_parameters() {
+        use nyatidraw_api::{BrushMode, ToolCommand};
+
+        let mut drawing = DrawingConfig::from_projection(&nyatidraw_api::UiProjection::empty());
+        let select = |drawing: &mut DrawingConfig, command| {
+            super::super::transform_runtime::selected_tool(drawing, None, command)
+                .unwrap()
+                .apply(drawing);
+        };
+        select(&mut drawing, ToolCommand::Select(DrawingTool::Brush));
+        drawing.size_tenths = 213;
+        drawing.brush_settings.mode = BrushMode::Soft;
+        drawing.brush_settings.smoothing = 37;
+        let dry = drawing.brush_preset_values();
+
+        select(&mut drawing, ToolCommand::CycleSmudgeFamily);
+        assert_eq!(drawing.brush_settings.mode, BrushMode::Smudge);
+        drawing.size_tenths = 404;
+        drawing.opacity_u16 = 20_000;
+        select(&mut drawing, ToolCommand::CycleSmudgeFamily);
+        let wet = drawing.brush_preset_values();
+        assert_eq!(wet.settings.mode, BrushMode::Blur);
+
+        let mut restored = decode(&encode(drawing)).unwrap();
+        assert_eq!(restored.brush_preset_values(), wet);
+        select(&mut restored, ToolCommand::CycleBrushFamily);
+        assert_eq!(restored.brush_preset_values(), dry);
+        select(&mut restored, ToolCommand::SelectSmudge);
+        assert_eq!(restored.brush_preset_values(), wet);
+        restored.apply_brush_preset(dry);
+        assert_eq!(restored.brush_preset_values(), dry);
+        restored.apply_brush_preset(wet);
+        assert_eq!(restored.brush_preset_values(), wet);
+        select(&mut restored, ToolCommand::CycleBrushFamily);
+        assert_eq!(restored.brush_preset_values(), dry);
+    }
+
+    #[test]
     fn persisted_brush_parameters_cannot_reopen_as_a_different_or_invalid_brush() {
         let mut drawing = DrawingConfig::from_projection(&nyatidraw_api::UiProjection::empty());
         drawing.color = [21, 42, 63, 255];
@@ -443,7 +481,7 @@ mod tests {
             (0, 0),
             (8, 255),
             (9, 2),
-            (10, 5),
+            (10, 6),
             (14, 0),
             (18, 0),
             (19, 3),

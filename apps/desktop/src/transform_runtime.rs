@@ -1,24 +1,78 @@
 //! Disposable GPU preview adoption and native transform interaction.
 use super::{
-    ActiveCanvas, BTreeSet, CommandRejectReason, CpuSnapshotAdoption, DrawingTool, EditCommand,
-    LayerId, LayerTree, LayerTreeNode, PointerPhase, StrokePipeline, StylusSample,
+    ActiveCanvas, BTreeSet, CommandRejectReason, CpuSnapshotAdoption, DrawingConfig, DrawingTool,
+    EditCommand, LayerId, LayerTree, LayerTreeNode, PointerPhase, StrokePipeline, StylusSample,
     TRANSPARENT_HISTORY_TILE, TileKey, TileSnapshot, TrySendError, WorkerRequest, empty_raster,
     next_layer_node_id, sync_channel,
 };
 use nyatidraw_api::{
-    AffineTransform, ToolCommand, TransformCommand, TransformProjection, TransformScaleMode,
+    AffineTransform, BrushMode, PencilTemplate, ToolCommand, TransformCommand, TransformProjection,
+    TransformScaleMode,
 };
 use nyatidraw_brush::BrushEvaluator;
 
-pub(super) fn selected_tool(current: DrawingTool, command: ToolCommand) -> Option<DrawingTool> {
-    Some(match command {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ToolSelection {
+    Drawing(DrawingTool),
+    Pencil(PencilTemplate),
+    Smudge(BrushMode),
+}
+
+impl ToolSelection {
+    pub(super) fn apply(self, drawing: &mut DrawingConfig) {
+        match self {
+            Self::Drawing(tool) => drawing.select_tool(tool),
+            Self::Pencil(template) => {
+                drawing.remember_current();
+                drawing.pencil_template = template;
+                drawing.select_tool(DrawingTool::Pencil);
+                drawing.brush_settings.legacy_tip = false;
+            }
+            Self::Smudge(mode) => {
+                drawing.select_smudge();
+                drawing.brush_settings.mode = mode;
+            }
+        }
+    }
+}
+
+pub(super) fn selected_tool(
+    drawing: &DrawingConfig,
+    pending: Option<ToolSelection>,
+    command: ToolCommand,
+) -> Option<ToolSelection> {
+    let (current, wet_mode) = match pending {
+        Some(ToolSelection::Drawing(tool)) => (tool, None),
+        Some(ToolSelection::Pencil(_)) => (DrawingTool::Pencil, None),
+        Some(ToolSelection::Smudge(mode)) => (DrawingTool::Brush, Some(mode)),
+        None => (
+            drawing.tool,
+            drawing.is_smudge().then_some(drawing.brush_settings.mode),
+        ),
+    };
+    let tool = match command {
         ToolCommand::Select(tool) => tool,
-        ToolCommand::SelectPencilTemplate(_) => DrawingTool::Pencil,
+        ToolCommand::SelectSmudge => {
+            let mode = wet_mode.unwrap_or(drawing.remembered[5].settings.mode);
+            return Some(ToolSelection::Smudge(mode));
+        }
+        ToolCommand::SelectPencilTemplate(template) => {
+            return Some(ToolSelection::Pencil(template));
+        }
         ToolCommand::CycleBrushFamily => match current {
             DrawingTool::Pencil => DrawingTool::Pen,
             DrawingTool::Pen => DrawingTool::Brush,
+            DrawingTool::Brush if wet_mode.is_some() => DrawingTool::Brush,
             _ => DrawingTool::Pencil,
         },
+        ToolCommand::CycleSmudgeFamily => {
+            let mode = if wet_mode == Some(BrushMode::Smudge) {
+                BrushMode::Blur
+            } else {
+                BrushMode::Smudge
+            };
+            return Some(ToolSelection::Smudge(mode));
+        }
         ToolCommand::CycleSelectionFamily => match current {
             DrawingTool::MoveArtwork => DrawingTool::Move,
             DrawingTool::Move => DrawingTool::MoveSelection,
@@ -35,7 +89,8 @@ pub(super) fn selected_tool(current: DrawingTool, command: ToolCommand) -> Optio
             }
         }
         _ => return None,
-    })
+    };
+    Some(ToolSelection::Drawing(tool))
 }
 
 impl ActiveCanvas {
@@ -75,15 +130,10 @@ impl ActiveCanvas {
         self.stage_color_adjustment();
     }
 
-    pub(super) fn switch_transform_tool(
-        &mut self,
-        tool: DrawingTool,
-        pencil_template: Option<nyatidraw_api::PencilTemplate>,
-    ) {
+    pub(super) fn switch_transform_tool(&mut self, tool: ToolSelection) {
         // Switching intent stays bounded while the worker owns the draft. Do
         // not mutate the selected tool until its commit/cancel is adopted.
         self.stroke.pending_tool = Some(tool);
-        self.stroke.pending_pencil_template = pencil_template;
         self.stroke.transform_gesture = None;
         self.flush_transform_preview();
         self.stage_cancel_availability();
@@ -115,7 +165,6 @@ impl ActiveCanvas {
             self.stroke.transform_gesture = None;
             self.stroke.pending_transform = None;
             self.stroke.pending_tool = None;
-            self.stroke.pending_pencil_template = None;
             if self.artwork_job.is_some() {
                 self.stroke.pending_transform_cancel = true;
                 self.stage_cancel_availability();
@@ -289,13 +338,11 @@ impl ActiveCanvas {
             return;
         };
         let pending_tool = self.stroke.pending_tool;
-        let pending_pencil_template = self.stroke.pending_pencil_template;
         match self.enqueue_free_transform(command.clone()) {
             Ok(_) => {
                 // Internal Cancel must retain a tool transition; explicit Esc
                 // clears it before reaching this flush.
                 self.stroke.pending_tool = pending_tool;
-                self.stroke.pending_pencil_template = pending_pencil_template;
                 if !matches!(
                     command,
                     TransformCommand::Begin
@@ -314,7 +361,6 @@ impl ActiveCanvas {
                 CommandRejectReason::CommandQueueBusy | CommandRejectReason::StaleProjection { .. },
             ) => {
                 self.stroke.pending_tool = pending_tool;
-                self.stroke.pending_pencil_template = pending_pencil_template;
                 if command == TransformCommand::Cancel {
                     self.stroke.pending_transform_cancel = true;
                 }
@@ -324,7 +370,6 @@ impl ActiveCanvas {
                 self.stroke.pending_transform = None;
                 self.stroke.pending_transform_cancel = false;
                 self.stroke.pending_tool = None;
-                self.stroke.pending_pencil_template = None;
                 self.stroke.transform_starting = false;
                 self.stroke
                     .live_ink
@@ -355,7 +400,6 @@ impl ActiveCanvas {
             // A failed recovery leaves the original draft available for Cancel;
             // never loop forever or switch tools after an unsuccessful commit.
             self.stroke.pending_tool = None;
-            self.stroke.pending_pencil_template = None;
         }
         self.stroke.revalidating_transform = false;
         if matches!(
@@ -363,37 +407,20 @@ impl ActiveCanvas {
             Some(TransformCommand::Commit { .. } | TransformCommand::Cancel)
         ) {
             self.stroke.pending_tool = None;
-            self.stroke.pending_pencil_template = None;
         }
     }
 
     fn finish_transform_tool(&mut self) {
-        let tool = self
-            .stroke
-            .pending_tool
-            .take()
-            .unwrap_or(DrawingTool::Lasso);
-        if let Some(template) = self.stroke.pending_pencil_template.take()
-            && tool == DrawingTool::Pencil
-        {
-            self.drawing.remember_current();
-            self.drawing.pencil_template = template;
-        }
-        self.drawing.select_tool(tool);
-        self.projection
-            .stage_pencil_template(self.drawing.pencil_template);
+        let Some(tool) = self.stroke.pending_tool.take() else {
+            return;
+        };
+        tool.apply(&mut self.drawing);
+        self.drawing.remember_current();
         self.stroke
             .live_ink
-            .set_navigation_tool(tool == DrawingTool::Move);
-        self.projection
-            .stage_brush_settings(self.drawing.brush_settings);
-        self.projection.stage_drawing_controls(
-            self.drawing.tool,
-            self.drawing.size_tenths,
-            self.drawing.opacity_u16,
-            self.drawing.color,
-            self.drawing.background_color,
-        );
+            .set_navigation_tool(self.drawing.tool == DrawingTool::Move);
+        self.drawing.stage_projection(&mut self.projection);
+        self.stroke.materializer.persist_tool_state(self.drawing);
     }
 
     pub(super) fn install_transform_outcome(

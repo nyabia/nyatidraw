@@ -91,37 +91,104 @@ impl Reference {
 }
 
 pub(super) fn tabs(ui: &PanelUi) -> Div {
-    row().children(
-        [("내비게이터", false), ("참조 이미지", true)].map(|(label, show)| {
-            compact_ghost_button(label)
-                .label(label)
+    let rail = is_panel_rail(ui);
+    let icon_faces = rail || ui.panel_width < NAVIGATOR_LABEL_WIDTH;
+    let tabs = if rail { panel_rail(ui) } else { row() };
+    tabs.flex_shrink_0().children(
+        [
+            ("navigator-tab", "내비게이터", IconName::Frame, false),
+            ("reference-tab", "참조 이미지", IconName::SquareDashed, true),
+        ]
+        .map(|(id, label, glyph, show)| {
+            let button = compact_ghost_button(id)
                 .selected(ui.view.panels.reference.show == show)
                 .on_click(ui.cx.listener(move |v, _, window, cx| {
                     v.panels.reference.show = show;
                     v.panels.reference.cancel_contact();
                     window.focus(&v.focus, cx);
                     cx.notify();
-                }))
+                }));
+            let button = if icon_faces {
+                panel_icon_button(button, label, glyph)
+            } else {
+                button.label(label)
+            };
+            button.when(ui.view.compact_workspace, |b| b.min_h(px(36.)))
         }),
     )
 }
 
+#[cfg(any(windows, target_arch = "wasm32"))]
+fn open_button(ui: &PanelUi, icon_face: bool) -> Button {
+    let state = &ui.view.panels.reference;
+    let label = if state.loading {
+        "PNG 여는 중…"
+    } else {
+        "참조 PNG 열기"
+    };
+    let button = compact_button("open-reference")
+        .disabled(state.loading)
+        .on_click(ui.cx.listener(open));
+    if icon_face {
+        panel_icon_button(button, label, IconName::FolderOpen)
+            .when_some(state.error.as_ref(), |b, error| {
+                b.tooltip(error.clone()).border_color(ui.cx.theme().danger)
+            })
+    } else {
+        button.label(label)
+    }
+}
+
+fn remove_button(ui: &PanelUi, icon_face: bool) -> Button {
+    let button = compact_button("remove-reference").on_click(ui.cx.listener(|v, _, _, cx| {
+        let r = &mut v.panels.reference;
+        r.generation = r.generation.wrapping_add(1);
+        r.loading = false;
+        r.error = None;
+        r.fit();
+        if let Some(frame) = r.frame.take() {
+            frame.image.remove_asset(cx);
+        }
+        cx.notify();
+    }));
+    if icon_face {
+        panel_icon_button(button, "참조 이미지 닫기", IconName::X)
+    } else {
+        button.label("닫기")
+    }
+}
+
 pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let state = &ui.view.panels.reference;
-    let mut panel = column().flex_1().min_h_0();
-    #[cfg(any(windows, target_arch = "wasm32"))]
-    {
-        panel = panel.child(
-            compact_button("open-reference")
-                .label(if state.loading {
-                    "PNG 여는 중…"
-                } else {
-                    "참조 PNG 열기"
-                })
-                .disabled(state.loading)
-                .on_click(ui.cx.listener(open)),
-        );
+    if is_panel_rail(ui) {
+        let rail = panel_rail(ui);
+        #[cfg(any(windows, target_arch = "wasm32"))]
+        let rail = rail.child(open_button(ui, true));
+        return rail.when_some(state.frame.as_ref(), |d, frame| {
+            d.child(
+                div()
+                    .id("reference-rail-preview")
+                    .size(px(36.))
+                    .flex_shrink_0()
+                    .bg(rgb(0x323232))
+                    .child(
+                        img(frame.image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            )
+            .child(remove_button(ui, true))
+        });
     }
+    let icon_faces = ui.panel_width < NAVIGATOR_LABEL_WIDTH;
+    let header = row().flex_nowrap().min_w_0().flex_shrink_0();
+    #[cfg(any(windows, target_arch = "wasm32"))]
+    let header = header
+        .child(open_button(ui, icon_faces).when(ui.view.compact_workspace, |b| b.min_h(px(36.))));
+    let header = header.when_some(state.frame.as_ref(), |d, frame| {
+        d.child(ui.heading(frame.name.clone()).flex_1().min_w_0().truncate())
+    });
+    let mut panel = column().flex_1().min_h_0().gap_1().child(header);
     if let Some(error) = &state.error {
         panel = panel.child(div().text_color(ui.cx.theme().danger).child(error.clone()));
     }
@@ -129,8 +196,8 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
         return panel.child(
             div()
                 .flex_1()
-                .min_h(px(40.))
-                .px_2()
+                .min_h_0()
+                .px_1()
                 .text_color(ui.cx.theme().muted_foreground)
                 .child("PNG를 열어 나란히 보거나 색을 채취하세요. 작품에는 추가되지 않습니다."),
         );
@@ -154,7 +221,7 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
         .relative()
         .w_full()
         .flex_1()
-        .min_h(px(48.))
+        .min_h_0()
         .overflow_hidden()
         .bg(rgb(0x323232))
         .child(image)
@@ -225,48 +292,52 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
         .view
         .host
         .supports_command(&EditorCommand::Tool(ToolCommand::SetColor(p.brush_color)));
-    let mut controls = row().child(
-        compact_button("reference-picker")
-            .label("색 채취")
-            .selected(state.picking)
-            .disabled(!can_pick)
-            .on_click(ui.cx.listener(|v, _, w, cx| {
-                let r = &mut v.panels.reference;
-                r.picking = !r.picking;
-                r.contact = None;
-                w.focus(&v.focus, cx);
-                cx.notify();
-            })),
-    );
-    for (label, factor) in [("맞춤", 0.), ("축소", 0.8), ("확대", 1.25)] {
-        controls = controls.child(compact_button(label).label(label).on_click(ui.cx.listener(
-            move |v, _, _, cx| {
-                let r = &mut v.panels.reference;
-                if factor == 0. {
-                    r.fit();
-                } else {
-                    r.zoom = (r.zoom * factor).clamp(1., 16.);
-                    r.contact = None;
-                }
-                cx.notify();
-            },
-        )));
-    }
-    controls = controls.child(format!("{:.0}%", state.zoom * 100.)).child(
-        compact_button("remove-reference")
-            .label("닫기")
-            .on_click(ui.cx.listener(|v, _, _, cx| {
-                let r = &mut v.panels.reference;
-                r.generation = r.generation.wrapping_add(1);
-                r.loading = false;
-                r.error = None;
+    let picker = compact_button("reference-picker")
+        .selected(state.picking)
+        .toggled(state.picking)
+        .disabled(!can_pick)
+        .on_click(ui.cx.listener(|v, _, w, cx| {
+            let r = &mut v.panels.reference;
+            r.picking = !r.picking;
+            r.contact = None;
+            w.focus(&v.focus, cx);
+            cx.notify();
+        }));
+    let picker = if icon_faces {
+        panel_icon_button(picker, "색 채취", IconName::Pipette)
+    } else {
+        picker.label("색 채취")
+    };
+    let touch_target = |b: Button| {
+        b.when(ui.view.compact_workspace, |b| {
+            b.min_h(px(36.)).min_w(px(36.))
+        })
+    };
+    let mut controls = row().flex_shrink_0().child(touch_target(picker));
+    for (id, label, factor, glyph) in [
+        ("reference-fit", "맞춤", 0., IconName::Maximize),
+        ("reference-zoom-out", "축소", 0.8, IconName::Minus),
+        ("reference-zoom-in", "확대", 1.25, IconName::Plus),
+    ] {
+        let button = compact_button(id).on_click(ui.cx.listener(move |v, _, _, cx| {
+            let r = &mut v.panels.reference;
+            if factor == 0. {
                 r.fit();
-                if let Some(frame) = r.frame.take() {
-                    frame.image.remove_asset(cx);
-                }
-                cx.notify();
-            })),
-    );
+            } else {
+                r.zoom = (r.zoom * factor).clamp(1., 16.);
+                r.contact = None;
+            }
+            cx.notify();
+        }));
+        controls = controls.child(touch_target(if icon_faces {
+            panel_icon_button(button, label, glyph)
+        } else {
+            button.label(label)
+        }));
+    }
+    controls = controls
+        .child(format!("{:.0}%", state.zoom * 100.))
+        .child(touch_target(remove_button(ui, icon_faces)));
     let area = if let Some(Contact::Pick { color: Some(c), .. }) = state.contact {
         area.child(
             row()
@@ -287,10 +358,7 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
     } else {
         area
     };
-    panel
-        .child(ui.heading(frame.name.clone()))
-        .child(ui.view.pen_native(area))
-        .child(controls)
+    panel.child(ui.view.pen_native(area)).child(controls)
 }
 
 #[cfg(any(windows, target_arch = "wasm32"))]

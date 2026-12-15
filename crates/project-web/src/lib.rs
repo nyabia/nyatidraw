@@ -82,16 +82,9 @@ impl WebProject {
     }
 
     fn import_portable(bytes: &[u8]) -> Result<Self, String> {
-        use nyatidraw_web_core::WebTool;
-
         let mut project =
             Self::from_document(WebDocument::decode_portable(bytes).map_err(message)?);
-        project.selected_tool = Some(match project.document.tool() {
-            WebTool::Pencil2H | WebTool::Pencil2B => DrawingTool::Pencil,
-            WebTool::Pen => DrawingTool::Pen,
-            WebTool::SoftBrush => DrawingTool::Brush,
-            WebTool::Eraser => DrawingTool::Eraser,
-        });
+        project.selected_tool = Some(project.document.tool().drawing_tool());
         project.saved_selected_tool = project.selected_tool;
         Ok(project)
     }

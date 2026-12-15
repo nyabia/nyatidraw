@@ -17,6 +17,9 @@ try {
       sizeAction(event.target.name, event.target.value);
     }
   });
+  canvasDialog.querySelector("[data-more-presets]").addEventListener("change", event => {
+    sizeAction("preset", event.target.value);
+  });
   canvasDialog.addEventListener("compositionend", event => {
     if (event.target instanceof HTMLInputElement) sizeAction(event.target.name, event.target.value);
   });

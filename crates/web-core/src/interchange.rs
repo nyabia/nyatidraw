@@ -7,9 +7,23 @@ use crate::{
 pub struct WebPreferences {
     pub edit_settings: nyatidraw_api::EditSettings,
     pub tool: WebTool,
-    pub brushes: [BrushSettings; 5],
+    pub brushes: [BrushSettings; WebTool::ALL.len()],
     pub foreground: [u8; 4],
     pub background: [u8; 4],
+}
+
+impl WebPreferences {
+    /// Older portable snapshots and worker packets used a single Brush slot.
+    pub fn split_legacy_wet_brush(&mut self) {
+        let brush = &mut self.brushes[WebTool::SoftBrush as usize];
+        if brush.mode.is_wet() {
+            let wet = std::mem::replace(brush, BrushSettings::for_tool(WebTool::SoftBrush));
+            self.brushes[WebTool::Smudge as usize] = wet;
+            if self.tool == WebTool::SoftBrush {
+                self.tool = WebTool::Smudge;
+            }
+        }
+    }
 }
 
 impl WebDocument {

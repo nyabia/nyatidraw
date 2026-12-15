@@ -144,6 +144,7 @@ impl EditGesture {
                 tolerance: self.settings.tolerance,
                 source: self.settings.source,
             },
+            DrawingTool::Lasso if self.vertices.len() == 1 => EditCommand::ClearSelection,
             DrawingTool::Lasso | DrawingTool::RectangleSelection if self.vertices.len() >= 3 => {
                 if self.settings.selection_mode == nyatidraw_api::SelectionMode::Replace {
                     EditCommand::SelectLasso {
@@ -396,6 +397,20 @@ mod tests {
             eraser: false,
             viewport_revision: 1,
         };
+        for has_selection in [true, false] {
+            let mut tap = EditGesture::begin(
+                DrawingTool::Lasso,
+                EditSettings::default(),
+                [0; 4],
+                has_selection,
+                sample(1.0, PointerPhase::Begin),
+            );
+            tap.push(sample(1.1, PointerPhase::Move));
+            assert_eq!(
+                tap.finish(sample(1.0, PointerPhase::End)),
+                Ok(EditCommand::ClearSelection)
+            );
+        }
         for failure in [
             "cancel",
             "overflow",
@@ -426,6 +441,7 @@ mod tests {
                 "cancel" => end.phase = PointerPhase::Cancel,
                 "viewport" => end.viewport_revision = 2,
                 "nonfinite" => end.position_document.x = f64::NAN,
+                "short" => end = sample(1.0, PointerPhase::End),
                 _ => {}
             }
             assert_eq!(gesture.finish(end).is_ok(), failure == "valid", "{failure}");

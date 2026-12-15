@@ -24,7 +24,7 @@ const SCALE_CONTROLS: [(&str, &str); MULTIPLIERS.len()] = [
 ];
 
 impl EditorView {
-    pub(super) fn resize_dialog(
+    pub(super) fn size_dialog(
         &self,
         page: &PageDraft,
         native: &NativeInputs,
@@ -32,6 +32,11 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let title = if controls.creating {
+            "새 그림"
+        } else {
+            "캔버스"
+        };
         let viewport = window.viewport_size();
         let width = px(400.).min(viewport.width * 0.9);
         let content_width = (width - px(2. * (DIALOG_PADDING + 1.))).max(px(0.));
@@ -53,7 +58,7 @@ impl EditorView {
                     .mb(px(10.))
                     .text_size(px(14.))
                     .font_weight(FontWeight::BOLD)
-                    .child("캔버스"),
+                    .child(title),
             )
             .child(presets)
             .child(scale)
@@ -68,11 +73,10 @@ impl EditorView {
             .child(
                 div()
                     .mb(px(10.))
-                    .text_size(px(10.))
-                    .line_height(px(15.))
-                    .child(
-                        "왼쪽 위 기준으로 출력 영역만 변경합니다. 그림과 바깥쪽 내용은 유지됩니다.",
-                    ),
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(controls.help),
             )
             .children(
                 controls
@@ -90,7 +94,7 @@ impl EditorView {
             });
 
         let scroll = self.pen_scroll_target("canvas-resize-dialog");
-        let dialog = dialog::surface("canvas-resize-dialog", "캔버스")
+        let dialog = dialog::surface("canvas-resize-dialog", title)
             .w(width)
             .max_h(viewport.height * 0.8)
             .overflow_y_scroll()
@@ -326,26 +330,36 @@ impl EditorView {
                 resize_button("resize-apply", 27., controls.can_apply)
                     .flex_1()
                     .min_w_0()
-                    .label("적용")
+                    .label(if controls.creating {
+                        "새 그림 만들기"
+                    } else {
+                        "적용"
+                    })
                     .on_click(
                         cx.listener(|view, _, window, cx| view.commit_page(false, window, cx)),
                     ),
             )
-            .child(
-                resize_button("resize-crop", 27., controls.can_crop)
-                    .flex_1()
-                    .min_w_0()
-                    .label("선택에 맞추기")
-                    .tooltip(CROP_HELP)
-                    .on_click(
-                        cx.listener(|view, _, window, cx| view.commit_page(true, window, cx)),
-                    ),
-            )
+            .when(!controls.creating, |footer| {
+                footer.child(
+                    resize_button("resize-crop", 27., controls.can_crop)
+                        .flex_1()
+                        .min_w_0()
+                        .label("선택에 맞추기")
+                        .tooltip(CROP_HELP)
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.commit_page(true, window, cx)),
+                        ),
+                )
+            })
             .child(
                 resize_button("resize-close", 27., can_close)
                     .flex_1()
                     .min_w_0()
-                    .label("닫기")
+                    .label(if controls.creating {
+                        "취소"
+                    } else {
+                        "닫기"
+                    })
                     .on_click(cx.listener(|view, _, window, cx| view.close_page(window, cx))),
             )
     }

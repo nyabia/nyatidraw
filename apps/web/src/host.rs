@@ -39,8 +39,11 @@ impl BrowserEditor {
     pub fn navigator_snapshot(&self) -> NavigatorSnapshot {
         self.adapter.navigator_snapshot()
     }
-    pub fn preview_preset(&self, projection: &UiProjection) -> nyatidraw_web_core::BrushPreset {
-        self.adapter.preview_preset(projection)
+    #[must_use]
+    pub fn preview_preset(projection: &UiProjection) -> nyatidraw_web_core::BrushPreset {
+        nyatidraw_web_core::WebDocument::preview_brush_preset(
+            nyatidraw_api::BrushPresetValues::from_projection(projection),
+        )
     }
     pub fn canvas_input_mode(&self) -> CanvasInputMode {
         self.adapter.canvas_input_mode()

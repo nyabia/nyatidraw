@@ -2,12 +2,13 @@ use nyatidraw_api::{BrushSettings as NativeBrushSettings, DrawingTool, PencilTem
 use nyatidraw_project::{ProjectBrushState, ProjectToolState};
 use nyatidraw_web_core::{BrushSettings, WebPreferences, WebTool};
 
-const NATIVE_TO_WEB: [WebTool; 5] = [
+const NATIVE_TO_WEB: [WebTool; 6] = [
     WebTool::Pencil2H,
     WebTool::Pen,
     WebTool::SoftBrush,
     WebTool::Eraser,
     WebTool::Pencil2B,
+    WebTool::Smudge,
 ];
 
 pub(super) fn to_web(state: ProjectToolState) -> WebPreferences {
@@ -35,7 +36,7 @@ pub(super) fn to_native(
         size_tenths: 50,
         opacity_u16: u16::MAX,
         settings: NativeBrushSettings::default(),
-    }; 5];
+    }; NATIVE_TO_WEB.len()];
     for (index, tool) in NATIVE_TO_WEB.into_iter().enumerate() {
         let brush = preferences.brushes[tool as usize];
         let size = (brush.size_px * 10.0).round();
@@ -76,6 +77,7 @@ pub(super) fn to_native(
         WebTool::Pen => (DrawingTool::Pen, 1),
         WebTool::SoftBrush => (DrawingTool::Brush, 2),
         WebTool::Eraser => (DrawingTool::Eraser, 3),
+        WebTool::Smudge => (DrawingTool::Brush, 5),
     };
     let tool = match selected {
         Some(DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush | DrawingTool::Eraser)

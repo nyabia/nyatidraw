@@ -14,7 +14,7 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::HiDpi::GetDpiForWindow,
         UI::Input::KeyboardAndMouse::{
-            GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_SPACE,
+            GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_LWIN, VK_RWIN, VK_SPACE,
         },
         UI::Input::Pointer::{
             GetPointerInfo, GetPointerPenInfo, GetPointerType, POINTER_FLAG_CANCELED,
@@ -1227,9 +1227,15 @@ impl WindowsViewportInput {
     fn observe(&mut self, hwnd: HWND, message: &MSG, controls: Option<PenControls>) -> bool {
         match message.message {
             WM_KEYDOWN => {
-                // Holding Escape must not cancel a draft and then clear its
-                // retained selection when the worker completes asynchronously.
-                if message.wParam.0 == 0x1b && message.lParam.0 & (1 << 30) != 0 {
+                let rub = message.wParam.0 == 0x52
+                    && !control_is_down()
+                    && !shift_is_down()
+                    && !alt_is_down()
+                    && !platform_key_is_down();
+                // Escape cancels only one stage; B and R cycle once per press.
+                if (matches!(message.wParam.0, 0x1b | 0x42) || rub)
+                    && message.lParam.0 & (1 << 30) != 0
+                {
                     return true;
                 }
                 let command = match message.wParam.0 {
@@ -1292,6 +1298,9 @@ impl WindowsViewportInput {
                     )),
                     0x42 => Some(nyatidraw_api::EditorCommand::Tool(
                         nyatidraw_api::ToolCommand::CycleBrushFamily,
+                    )),
+                    0x52 if rub => Some(nyatidraw_api::EditorCommand::Tool(
+                        nyatidraw_api::ToolCommand::CycleSmudgeFamily,
                     )),
                     0x47 => Some(nyatidraw_api::EditorCommand::Tool(
                         nyatidraw_api::ToolCommand::CycleSelectionFamily,
@@ -1494,6 +1503,11 @@ fn shift_is_down() -> bool {
 fn control_is_down() -> bool {
     // SAFETY: querying process-independent virtual-key state has no pointers.
     unsafe { GetKeyState(0x11) < 0 }
+}
+
+fn platform_key_is_down() -> bool {
+    // SAFETY: GetKeyState only queries thread input state.
+    unsafe { GetKeyState(i32::from(VK_LWIN.0)) < 0 || GetKeyState(i32::from(VK_RWIN.0)) < 0 }
 }
 
 fn alt_is_down() -> bool {

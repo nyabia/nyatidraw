@@ -40,7 +40,7 @@ fn malicious_records() -> Vec<Vec<u8>> {
     assert_eq!(&fixture[205..209], &12_u32.to_le_bytes(), "two runs");
     assert_eq!(&fixture[209..211], &1_u16.to_le_bytes(), "one opaque pixel");
     [
-        (20, vec![5]),
+        (20, vec![6]),
         (29, f32::NAN.to_bits().to_le_bytes().to_vec()),
         (41, vec![2]),
         (104, u128::MAX.to_le_bytes().to_vec()),
@@ -58,6 +58,73 @@ fn malicious_records() -> Vec<Vec<u8>> {
     .into_iter()
     .map(|(offset, replacement)| mutate_record(&fixture, offset, &replacement))
     .collect()
+}
+
+#[test]
+fn preview_uses_supplied_tool_and_settings_instead_of_current_document_brush() {
+    use nyatidraw_api::{BrushPresetValues, PencilTemplate};
+    for (tool, pencil, mode) in [
+        (
+            WebTool::Pencil2H,
+            PencilTemplate::Mechanical2H,
+            BrushMode::Soft,
+        ),
+        (
+            WebTool::Pencil2B,
+            PencilTemplate::Graphite2B,
+            BrushMode::Soft,
+        ),
+        (WebTool::Pen, PencilTemplate::Mechanical2H, BrushMode::Soft),
+        (
+            WebTool::Eraser,
+            PencilTemplate::Mechanical2H,
+            BrushMode::Soft,
+        ),
+        (
+            WebTool::SoftBrush,
+            PencilTemplate::Mechanical2H,
+            BrushMode::Coloring,
+        ),
+        (
+            WebTool::SoftBrush,
+            PencilTemplate::Mechanical2H,
+            BrushMode::Soft,
+        ),
+        (
+            WebTool::Smudge,
+            PencilTemplate::Mechanical2H,
+            BrushMode::Smudge,
+        ),
+        (
+            WebTool::Smudge,
+            PencilTemplate::Mechanical2H,
+            BrushMode::Blur,
+        ),
+    ] {
+        let mut settings = nyatidraw_api::BrushSettings::for_tool(tool.drawing_tool());
+        settings.mode = mode;
+        settings.hardness_u16 = 24_000;
+        let values = BrushPresetValues {
+            tool: tool.drawing_tool(),
+            pencil_template: pencil,
+            size_tenths: 137,
+            opacity_u16: 47_000,
+            settings,
+        };
+        let mut document = WebDocument::default();
+        document.select_tool(tool).unwrap();
+        document
+            .set_brush_settings(BrushSettings::from_protocol(
+                values.size_tenths,
+                values.opacity_u16,
+                values.settings,
+            ))
+            .unwrap();
+        assert_eq!(
+            WebDocument::preview_brush_preset(values),
+            document.brush_preset()
+        );
+    }
 }
 
 #[test]
@@ -96,6 +163,38 @@ fn broad_coloring_crosses_signed_tiles_without_losing_undo_or_tool_limits() {
         document.set_brush_settings(settings),
         Err(WebError::InvalidBrush)
     );
+}
+
+#[test]
+fn cancelling_stroke_restores_changed_tiles_without_dirtying_white_layer() {
+    let mut document = WebDocument::new_with_white_background(CanvasSpec {
+        width_px: 257,
+        height_px: 140,
+        pixels_per_inch: 96,
+    })
+    .unwrap();
+    document
+        .set_brush_settings(BrushSettings {
+            size_px: 8.0,
+            ..document.brush_settings()
+        })
+        .unwrap();
+    document.begin_stroke(point(122.0, 64.0, 1.0, 1.0)).unwrap();
+    document.end_stroke(point(122.0, 64.0, 1.0, 2.0)).unwrap();
+    let before = document.snapshot().clone();
+    let left = TileKey::from_pixel(document.active_layer(), 128, 122, 64);
+    let right = TileKey { x: 1, ..left };
+
+    document.set_foreground([255, 0, 0, 255]);
+    document.begin_stroke(point(127.0, 64.0, 1.0, 3.0)).unwrap();
+    assert_ne!(document.snapshot().get(left), before.get(left));
+    assert!(before.get(right).is_none() && document.snapshot().get(right).is_some());
+
+    let cancelled = document.cancel_stroke();
+    assert_eq!(cancelled.dirty_tiles, [left, right]);
+    assert!(!cancelled.committed);
+    assert_eq!(document.snapshot(), &before);
+    assert_eq!(document.history_len(), 1);
 }
 
 #[test]
@@ -181,6 +280,31 @@ fn shared_brush_history_and_cancellation_preserve_exact_artwork() {
         assert_eq!(eraser.snapshot(), &before);
         assert_eq!(eraser.history_len(), history);
     }
+}
+
+#[test]
+fn hard_round_has_an_opaque_core_and_a_soft_rim_inside_the_circle() {
+    let mut doc = WebDocument::new(CanvasSpec {
+        width_px: 96,
+        height_px: 96,
+        pixels_per_inch: 96,
+    })
+    .unwrap();
+    doc.select_tool(WebTool::SoftBrush).unwrap();
+    doc.set_brush_settings(BrushSettings {
+        size_px: 80.,
+        mode: BrushMode::Coloring,
+        ..doc.brush_settings()
+    })
+    .unwrap();
+    doc.begin_stroke(point(48.5, 48.5, 1., 1.)).unwrap();
+    doc.end_stroke(point(48.5, 48.5, 1., 2.)).unwrap();
+    let pixels = doc.export_rgba8().unwrap();
+    let alpha = |distance: usize| pixels[(48 * 96 + 48 + distance) * 4 + 3];
+    assert_eq!(alpha(0), 255);
+    assert_eq!(alpha(30), 255);
+    assert!(255 > alpha(37) && alpha(37) > alpha(39) && alpha(39) > 0);
+    assert_eq!(alpha(41), 0);
 }
 
 #[test]
@@ -366,7 +490,7 @@ fn layer_color_metadata_preserves_raw_artwork_history_and_portable_recovery() {
 
     let original = WebDocument::import_rgba8(1, 1, &[255; 4]).unwrap();
     let mut legacy = original.encode_portable().unwrap();
-    legacy.truncate(legacy.len() - 32 - 4 * WebTool::ALL.len());
+    legacy.truncate(legacy.len() - 32 - 4 * WebTool::ALL.len() - 15);
     assert_eq!(legacy.remove(175), 0);
     legacy[..8].copy_from_slice(b"NYWEB001");
     let brush_flags_offset = 29 + WebTool::SoftBrush as usize * 15 + 12;

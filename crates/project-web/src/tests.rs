@@ -525,6 +525,9 @@ fn native_web_native_roundtrip_preserves_artwork_metadata_preferences_and_histor
     state.remembered[0].size_tenths = 1;
     state.remembered[0].settings.size_minimum_u16 = 42_000;
     state.remembered[4].settings.opacity_minimum_u16 = 15_000;
+    state.remembered[2].size_tenths = 170;
+    state.remembered[5].size_tenths = 730;
+    state.remembered[5].settings.mode = nyatidraw_api::BrushMode::Blur;
     let memory = MemoryProjectDb::open(&original, MAX_NTDR_BYTES).unwrap();
     memory
         .db()
