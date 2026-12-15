@@ -1,7 +1,8 @@
-import init, { RecoveryEngine, export_animated_webp, export_reduced_png, export_sprite_sheet, export_webp } from "./ntdr.js";
+import { loadWasm } from "../wasm.js";
 import { storeWorkspace } from "./storage.js";
 
-const ready = init().then(() => new RecoveryEngine());
+const ready = loadWasm(new URL("./ntdr_bg.wasm", import.meta.url), import("./ntdr.js"));
+let engine;
 let busy = false;
 self.onmessage = async ({ data }) => {
   const { id, packet, download, timings, slot } = data;
@@ -10,9 +11,9 @@ self.onmessage = async ({ data }) => {
     return;
   }
   busy = true;
-  let engine;
   try {
-    engine = await ready;
+    const { RecoveryEngine, export_animated_webp, export_reduced_png, export_sprite_sheet, export_webp } = await ready;
+    engine ??= new RecoveryEngine();
     if (data.kind === "export-animated-webp") {
       const bytes = export_animated_webp(packet, data.looping);
       self.postMessage({ id, bytes }, [bytes.buffer]);

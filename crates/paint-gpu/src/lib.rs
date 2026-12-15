@@ -12,9 +12,9 @@ mod selection;
 pub use selection::{GpuSelectionError, GpuSelectionMask};
 
 pub use compositor::{
-    CompositeRenderError, CompositeRenderStats, GpuCompositeScene, LayerUploadError,
-    LiveStrokeDisposition, LiveStrokeError, LiveStrokeOutcome, LiveStrokeReplacement,
-    LiveStrokeToken, MAX_PERSISTENT_SCENE_BYTES,
+    CompositeRenderError, CompositeRenderStats, GpuCompositeScene, GpuInkReadback,
+    GpuInkReadbackError, LayerUploadError, LiveStrokeDisposition, LiveStrokeError,
+    LiveStrokeOutcome, LiveStrokeReplacement, LiveStrokeToken, MAX_PERSISTENT_SCENE_BYTES,
 };
 
 use std::sync::mpsc;

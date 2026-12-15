@@ -6,6 +6,9 @@
   <meta name="color-scheme" content="dark">
   <title>NyatiDraw</title>
   <link rel="icon" href="data:,">
+  <link rel="modulepreload" href="./wasm.js">
+  <link rel="modulepreload" id="editor-bindings" href="./pkg/editor.js">
+  <script type="application/json" id="worker-assets"></script>
   <style>
     * { box-sizing: border-box }
     html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #25252a; color: #eee; font: 14px system-ui, sans-serif }
@@ -133,6 +136,6 @@
       </div>
     </div>
   </dialog>
-  <script type="module" src="./start.js"></script>
+  <script type="module" id="editor-bootstrap" src="./start.js" data-wasm="./pkg/editor_bg.wasm"></script>
 </body>
 </html>

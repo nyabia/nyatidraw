@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Bounded, CPU-authoritative drawing session shared by browser hosts.
+//! Bounded drawing session with immutable CPU snapshots of committed artwork.
 //! No filesystem, browser, UI, GPU, or desktop project-store dependencies.
 
 use std::collections::{BTreeSet, VecDeque};
 
 pub use nyatidraw_api::{BrushMode, CanvasSpec, LayerBlendMode, LayerColorEffect, LayerId};
 use nyatidraw_api::{ContentRootId, GroupId, LayerTreeNodeId};
-pub use nyatidraw_brush::BrushPreset;
+pub use nyatidraw_brush::{BrushDab, BrushPreset};
 use nyatidraw_brush::{
     BrushPresetId, PencilKind, ROUND_BRUSH_ENGINE_VERSION, ROUND_BRUSH_PRESET_SCHEMA_VERSION,
     RoundBrushEvaluator, pencil_preset,
@@ -28,6 +28,7 @@ mod interchange;
 mod masks;
 mod transform;
 pub use artwork_move::{ArtworkMoveDraft, ArtworkMovePreview};
+pub use drawing::InkBatch;
 pub use interchange::WebPreferences;
 #[cfg(test)]
 mod animation_tests;

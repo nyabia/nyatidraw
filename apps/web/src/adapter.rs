@@ -914,7 +914,8 @@ impl WebUiBackend {
         use EditorCommand as C;
         match command {
             C::History(HistoryCommand::Undo) => {
-                self.editor.read(|r| r.document.can_undo()).unwrap_or(false)
+                self.editor.ink_closing()
+                    || self.editor.read(|r| r.document.can_undo()).unwrap_or(false)
             }
             C::History(HistoryCommand::Redo) => {
                 self.editor.read(|r| r.document.can_redo()).unwrap_or(false)
@@ -936,7 +937,7 @@ impl WebUiBackend {
         reason = "one bounded semantic command dispatch"
     )]
     pub(crate) fn push_editor_command(
-        &self,
+        self: &Rc<Self>,
         based_on: Revision,
         command: EditorCommand,
     ) -> Result<(), String> {
@@ -955,6 +956,19 @@ impl WebUiBackend {
         }
         if self.editor.read(|_| ()).is_none() {
             return Err("그림을 여는 중입니다.".into());
+        }
+        if matches!(command, EditorCommand::History(_) | EditorCommand::Tool(_))
+            && self.editor.ink_closing()
+        {
+            // The revision was checked at dispatch. Replay relative to the preceding stroke.
+            let backend = Rc::downgrade(self);
+            return self.editor.after_ink(move || {
+                let Some(backend) = backend.upgrade() else {
+                    return Ok(());
+                };
+                let revision = Revision(*backend.editor.revision.peek());
+                backend.push_editor_command(revision, command)
+            });
         }
         if self
             .editor

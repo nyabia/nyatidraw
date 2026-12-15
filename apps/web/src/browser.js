@@ -253,20 +253,18 @@ export async function claimWorkspace() {
 }
 let workerAssets;
 function recoveryAssets() {
-  if (!workerAssets) workerAssets = (async () => {
-    const response = await fetch(new URL("./worker/manifest.json", document.baseURI), { cache: "no-store" });
-    if (!response.ok) throw new Error("저장 Worker 파일을 읽지 못했습니다.");
-    const manifest = await response.json();
+  if (!workerAssets) {
+    const manifest = JSON.parse(document.getElementById("worker-assets").textContent);
     if (manifest.protocol !== 2 || !/^recovery-[a-f0-9]+\.js$/.test(manifest.entry)
         || !/^storage-[a-f0-9]+\.js$/.test(manifest.storage)) {
       throw new Error("저장 Worker 버전이 맞지 않습니다. 새로고침해주세요.");
     }
-    return manifest;
-  })();
+    workerAssets = manifest;
+  }
   return workerAssets;
 }
 async function recoveryStorage() {
-  const assets = await recoveryAssets();
+  const assets = recoveryAssets();
   return import(new URL(`./worker/${assets.storage}`, document.baseURI).href);
 }
 export async function loadWorkspace() {
@@ -312,7 +310,7 @@ export function saveInWorker(packet, download) {
 async function saveCheckpoint(packet, download) {
   if (!workspaceClaimed || recoveryRetired) throw new Error("복구 작업 공간에 저장할 수 없습니다.");
   if (recoveryBroken) throw recoveryBroken;
-  const assets = await recoveryAssets();
+  const assets = recoveryAssets();
   if (recoveryRetired) throw new Error("편집 세션이 종료되어 복구 저장을 마쳤습니다.");
   if (!recoveryWorker) {
     recoveryWorker = new Worker(new URL(`./worker/${assets.entry}`, document.baseURI), {
@@ -369,7 +367,7 @@ async function runImageExport(payload, transfer) {
   imageExportRunning = true;
   let worker;
   try {
-    const assets = await recoveryAssets();
+    const assets = recoveryAssets();
     worker = new Worker(new URL(`./worker/${assets.entry}`, document.baseURI), {
       type: "module", name: "NyatiDraw image export",
     });

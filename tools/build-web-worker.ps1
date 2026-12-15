@@ -40,7 +40,7 @@ $bindingsName = ContentName 'ntdr' ([Text.Encoding]::UTF8.GetBytes($bindings)) '
 $storage = [IO.File]::ReadAllText((Join-Path $repositoryRoot 'apps/web-worker/storage.js'))
 $storageName = ContentName 'storage' ([Text.Encoding]::UTF8.GetBytes($storage)) 'js'
 [IO.File]::WriteAllText((Join-Path $output $storageName), $storage)
-$entry = [IO.File]::ReadAllText((Join-Path $repositoryRoot 'apps/web-worker/recovery.js')).Replace('./ntdr.js', "./$bindingsName").Replace('./storage.js', "./$storageName")
+$entry = [IO.File]::ReadAllText((Join-Path $repositoryRoot 'apps/web-worker/recovery.js')).Replace('./ntdr.js', "./$bindingsName").Replace('./storage.js', "./$storageName").Replace('ntdr_bg.wasm', $wasmName)
 $entryName = ContentName 'recovery' ([Text.Encoding]::UTF8.GetBytes($entry)) 'js'
 [IO.File]::WriteAllText((Join-Path $output $entryName), $entry)
 $manifest = @{ protocol = 2; entry = $entryName; storage = $storageName } | ConvertTo-Json -Compress

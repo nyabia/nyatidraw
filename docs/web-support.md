@@ -52,10 +52,10 @@ X/Y 반복·메시 변형·레이어 색상화 등 공용 편집기 자체의 �
 ```text
 DOM Pointer / coalesced samples
   → browser host: capture, viewport → document coordinates
-  → web-core: shared brush + smoothing + CPU tile painting
-  → CPU-authoritative snapshot + dirty tile keys
-  → existing GpuCompositeScene: wgpu / WebGPU composition
-  → browser canvas present
+  → web-core: shared brush + smoothing → ordered dabs
+  → Image: WebGPU live ink → composition → browser canvas
+      End → asynchronous touched tile readback → web-core history
+  → Wet tools / layer mask: CPU tile painting → dirty upload → composition
 
 GPUI Kit controls / edit gestures → editor shared edit plans → web-core accepts history
 completed tile delta + metadata → dedicated Worker (own WASM)
@@ -77,8 +77,12 @@ completed tile delta + metadata → dedicated Worker (own WASM)
 - `crates/paint-gpu::GpuCompositeScene`: 기존 합성기를 웹 호스트에서도 사용한다.
   새 브러시 엔진이나 Canvas 2D 그림판을 따로 만들지 않았다.
 
-웹 브러시의 획은 메인 WASM 스레드에서 CPU가 계산하고 GPU가 표시·합성한다.
-Windows의 GPU 잉크와 같지 않다. 선택 회전은 다른 경로다. 지원되는 래스터 레이어의
+이미지 레이어의 연필·펜·원형 브러시·지우개는 Windows와 같은 GPU 잉크 경로로 칠한다.
+입력 좌표·필압·간격은 WASM에서 계산하고, 픽셀은 WebGPU에서 칠하고 합성한다.
+획을 마치면 해당 타일만 비동기로 읽어 한 번의 편집으로 기록한다. 문지르기·흐리기와
+레이어 마스크 편집은 CPU에서 계산한다. [획 확정과 취소](decisions/ADR-0068-web-ink.md)
+
+선택 회전은 다른 경로다. 지원되는 래스터 레이어의
 드래그에서는 고정한 원본과 선택 마스크를 GPU가 새 각도로 그린다. 드래그 중에는
 원본 타일·Undo·복구 파일을 바꾸지 않는다. 확정할 때만 최종 위치의 픽셀과 선택 영역을
 계산해 한 번의 편집으로 기록한다. 취소하면 원본을 그대로 사용한다. 복잡한 레이어 구성이나
@@ -311,7 +315,7 @@ HTTP 200이며 protocol 1, entry `recovery-b7b2357f9d3cbb8b2592.js`다.
 - 한 편집 상태에 서로 다른 128×128 픽셀 타일은 최대 1024개(64MiB), 프레임·레이어에서
   타일을 가리키는 항목은 최대 2048개다. 프레임을 복제하면 바뀌지 않은 픽셀은 공유한다.
   따라서 몇 번째 프레임에서 상한에 닿는지는 그림의 내용과 레이어 구성에 따라 달라진다.
-- 페이지 밖 픽셀을 보존하지만 입력 좌표는 ±32768, 펜·브러시·지우개 지름은 0.1~400px, 연필은 0.1~200px로 제한한다.
+- 페이지 밖 픽셀을 보존하지만 입력 좌표는 ±32768, 펜·브러시·지우개 지름은 0.1~2000px, 연필은 0.1~200px로 제한한다.
 - 현재 상태와 Undo/Redo의 유지 예산은 128MiB. 취소 가능한 진행 획과 이벤트 임시 타일,
   PNG/파일 바이트, JS 복사본, GPU 메모리는 별도다. 이를 브라우저 전체 RAM 최대값으로 읽으면 안 된다.
 - NTDR 컨테이너는 128MiB, 이전 portable payload는 68MiB까지 받는다.
@@ -322,6 +326,13 @@ HTTP 200이며 protocol 1, entry `recovery-b7b2357f9d3cbb8b2592.js`다.
 - 실제 GPU texture 크기·메모리 제약 때문에 코어 상한 이내라도 표시를 거부할 수 있다.
 
 ## 로컬 실행과 배포 경로
+
+편집기와 저장 Worker의 WASM은 각각 파일 내용의 해시를 이름에 넣는다.
+초기 페이지에 같은 빌드의 바인딩 경로와 Worker 목록을 포함한다. 세션 키와 그림 데이터는
+실행 파일 주소에 넣지 않는다. 브라우저가 허용하면 초기화에 성공한 WASM 응답을
+Cache Storage에 따로 보관한다. 해당 모듈의 새 버전을 보관한 뒤 이전 버전을 지운다.
+다른 최상위 사이트, 비공개 세션, 저장소 차단·정리 등으로 캐시가 분리되거나 사라질 수 있다.
+이 경우에도 일반 HTTP 캐시와 네트워크로 시작할 수 있다. 오프라인 실행을 보장하지 않는다.
 
 프로젝트의 Rust toolchain, PowerShell, WASM 타깃을 지원하는 LLVM Clang을 사용한다.
 Clang이 PATH에 없으면 `CC_wasm32_unknown_unknown`으로 지정한다. Windows 빌드 스크립트는

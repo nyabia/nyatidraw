@@ -685,7 +685,7 @@ impl GpuCompositeScene {
                     relative(area.min, source),
                     tile,
                     area,
-                    closed,
+                    closed.as_ref(),
                     RGBA8_BYTES_PER_PIXEL,
                 );
             }

@@ -60,12 +60,30 @@ try {
     & $bindings (Join-Path $cargoOutput "wasm32-unknown-unknown/$profile/nyatidraw_gpui_web.wasm") --target web --out-name editor --out-dir $pkg --no-typescript --remove-name-section
     if ($LASTEXITCODE -ne 0) { throw 'GPUI web bindings failed.' }
     & (Join-Path $PSScriptRoot 'build-web-worker.ps1') -PublicDirectory $staging -DebugBuild:$DebugBuild -CargoTargetDirectory (Join-Path $workspace 'target/gpui-web-worker-cargo')
-    Copy-Item -LiteralPath (Join-Path $app 'index.html'), (Join-Path $app 'start.js'),
+    Copy-Item -LiteralPath (Join-Path $app 'start.js'), (Join-Path $app 'wasm.js'),
         (Join-Path $app 'assets/IBM-Plex-LICENSE.txt'), (Join-Path $workspace 'THIRD-PARTY-ASSETS.txt') -Destination $staging
     $integration = New-Item -ItemType Directory -Force (Join-Path $staging 'integration')
     Get-ChildItem -LiteralPath (Join-Path $workspace 'web-integration') -File |
         Where-Object Extension -in '.js', '.html', '.css' | Copy-Item -Destination $integration
-    foreach ($asset in @('index.html', 'start.js', 'pkg/editor_bg.wasm', 'pkg/editor.js', 'worker/manifest.json', 'integration/nyatidraw.js', 'IBM-Plex-LICENSE.txt')) {
+    $wasmPath = Join-Path $pkg 'editor_bg.wasm'
+    $wasmHash = (Get-FileHash -LiteralPath $wasmPath -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 20)
+    $wasmName = "editor-$wasmHash.wasm"
+    Move-Item -LiteralPath $wasmPath -Destination (Join-Path $staging $wasmName)
+    $js = Join-Path $pkg 'editor.js'
+    [IO.File]::WriteAllText($js, [IO.File]::ReadAllText($js).Replace('editor_bg.wasm', "../$wasmName"))
+    $hashes = Get-ChildItem -LiteralPath $pkg -File -Recurse | Sort-Object FullName | Get-FileHash -Algorithm SHA256
+    $bundleHash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($hashes.Hash -join '')))
+    $bindingsDir = 'pkg-' + [Convert]::ToHexString($bundleHash).ToLowerInvariant().Substring(0, 20)
+    Rename-Item -LiteralPath $pkg -NewName $bindingsDir
+    $manifest = [IO.File]::ReadAllText((Join-Path $staging 'worker/manifest.json'))
+    $startHash = (Get-FileHash -LiteralPath (Join-Path $staging 'start.js')).Hash.ToLowerInvariant().Substring(0, 20)
+    $html = [IO.File]::ReadAllText((Join-Path $app 'index.html')).
+        Replace('./start.js', "./start.js?v=$startHash").
+        Replace('./pkg/editor_bg.wasm', "./$wasmName").
+        Replace('./pkg/editor.js', "./$bindingsDir/editor.js").
+        Replace('id="worker-assets"></script>', "id=`"worker-assets`">$manifest</script>")
+    [IO.File]::WriteAllText((Join-Path $staging 'index.html'), $html)
+    foreach ($asset in @('index.html', 'start.js', 'wasm.js', $wasmName, "$bindingsDir/editor.js", 'worker/manifest.json', 'integration/nyatidraw.js', 'IBM-Plex-LICENSE.txt')) {
         if ((Get-Item -LiteralPath (Join-Path $staging $asset)).Length -eq 0) { throw "Empty GPUI bundle asset $asset" }
     }
     $guard = [IO.File]::Open((Join-Path $outputRoot '.publish.lock'), 'OpenOrCreate', 'Write', 'None')

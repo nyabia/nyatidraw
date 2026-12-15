@@ -82,6 +82,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check apps/gpui-web/start.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check apps/gpui-web/wasm.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check apps/web-worker/recovery.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check apps/gpui-web/src/platform.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Browser pen input tests

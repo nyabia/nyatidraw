@@ -13,11 +13,15 @@ use nyatidraw_document::{
     layer_stacks,
 };
 use nyatidraw_input::{Point, ViewportTransform, ViewportValidationError};
-use nyatidraw_tiles::{CompositeCache, TILE_BYTE_LEN, TILE_EDGE, TileKey};
+use nyatidraw_tiles::{CompositeCache, TILE_BYTE_LEN, TILE_EDGE, TileKey, TileObject};
 #[path = "compositor_affine.rs"]
 mod affine;
+#[path = "compositor_ink.rs"]
+mod ink;
 #[path = "compositor_masks.rs"]
 mod masks;
+
+pub use ink::{GpuInkReadback, GpuInkReadbackError};
 
 use crate::presentation::{self, AreaReducer};
 use crate::{
@@ -32,6 +36,7 @@ const UNIFORM_VALUE_BYTES: usize = 32;
 const WORKSPACE_TILE_UNIFORM_BYTES: usize = 64;
 const VIEWPORT_UNIFORM_BYTES: u64 = 80;
 const MAX_SPARSE_ATLAS_SLOTS: u32 = 2_048;
+const SPARSE_ATLAS_BANK_LAYERS: u32 = 128;
 const COMPOSITE_SCRATCH_BYTES: u64 = TILE_BYTE_LEN as u64 * 4;
 const COMPOSITE_FIXED_BYTES: u64 = COMPOSITE_SCRATCH_BYTES
     + (nyatidraw_tiles::color::LAYER_COLOR_TRANSFER_ENTRIES * size_of::<u32>()) as u64;
@@ -157,7 +162,9 @@ struct SparseAtlasSurface {
 }
 
 struct SparseAtlas {
-    texture: wgpu::Texture,
+    banks: Vec<Option<wgpu::Texture>>,
+    layers_per_bank: u32,
+    slot_count: u32,
     slots: Vec<Option<SparseAtlasSurface>>,
     key_to_slot: BTreeMap<SparseSurfaceKey, u32>,
     clock: u64,
@@ -165,7 +172,22 @@ struct SparseAtlas {
 
 impl SparseAtlas {
     fn new(device: &wgpu::Device, slot_count: u32) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let layers_per_bank = device
+            .limits()
+            .max_texture_array_layers
+            .min(SPARSE_ATLAS_BANK_LAYERS);
+        Self {
+            banks: vec![None; slot_count.div_ceil(layers_per_bank) as usize],
+            layers_per_bank,
+            slot_count,
+            slots: (0..slot_count).map(|_| None).collect(),
+            key_to_slot: BTreeMap::new(),
+            clock: 1,
+        }
+    }
+
+    fn create_bank(device: &wgpu::Device, slot_count: u32) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
             label: Some("nayati-signed-workspace-atlas"),
             size: wgpu::Extent3d {
                 width: TILE_EDGE,
@@ -181,13 +203,7 @@ impl SparseAtlas {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
-        Self {
-            texture,
-            slots: (0..slot_count).map(|_| None).collect(),
-            key_to_slot: BTreeMap::new(),
-            clock: 1,
-        }
+        })
     }
 
     fn slot(&self, key: SparseSurfaceKey) -> Option<u32> {
@@ -235,13 +251,14 @@ impl SparseAtlas {
             self.key_to_slot.remove(&surface.key);
             surface.key
         });
-        let array_layer = u32::try_from(slot).map_err(|_| ())?;
-        let tile = GpuWorkingTile::from_array_layer(
-            self.texture.clone(),
-            array_layer,
-            TILE_EDGE,
-            TILE_EDGE,
-        );
+        let index = u32::try_from(slot).map_err(|_| ())?;
+        let bank = index / self.layers_per_bank;
+        let array_layer = index % self.layers_per_bank;
+        let layers = (self.slot_count - bank * self.layers_per_bank).min(self.layers_per_bank);
+        let texture =
+            self.banks[bank as usize].get_or_insert_with(|| Self::create_bank(device, layers));
+        let tile =
+            GpuWorkingTile::from_array_layer(texture.clone(), array_layer, TILE_EDGE, TILE_EDGE);
         let source_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nayati-sparse-atlas-source"),
             layout: source_layout,
@@ -256,15 +273,29 @@ impl SparseAtlas {
             presentation_bind_group: presentation::source_binding(
                 device,
                 source_layout,
-                &self.texture,
+                texture,
                 array_layer,
             ),
             tile,
             source_bind_group,
             last_used: self.clock,
         });
-        self.key_to_slot.insert(key, array_layer);
-        Ok((array_layer, evicted))
+        self.key_to_slot.insert(key, index);
+        Ok((index, evicted))
+    }
+}
+
+enum ClosedSparseTile {
+    Uploaded(Box<[u8]>),
+    Materialized(TileObject),
+}
+
+impl AsRef<[u8]> for ClosedSparseTile {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Uploaded(bytes) => bytes,
+            Self::Materialized(tile) => tile.pixels(),
+        }
     }
 }
 
@@ -551,7 +582,7 @@ pub struct GpuCompositeScene {
     page_mips_dirty: bool,
     workspace_params: DynamicWorkspaceParams,
     sparse_atlas: SparseAtlas,
-    sparse_closed_tiles: BTreeMap<TileKey, Box<[u8]>>,
+    sparse_closed_tiles: BTreeMap<TileKey, ClosedSparseTile>,
     sparse_preview_tiles: BTreeSet<TileKey>,
     sparse_coordinates: BTreeSet<TileCoordinate>,
     display: Option<GpuWorkingTile>,
@@ -610,13 +641,12 @@ impl GpuCompositeScene {
                 surfaces,
             });
         }
-        let slots = self.sparse_atlas.slots.len().min(
-            usize::try_from(
-                (MAX_PERSISTENT_SCENE_BYTES - page_bytes - COMPOSITE_FIXED_BYTES)
-                    / TILE_BYTE_LEN as u64,
-            )
-            .unwrap_or(usize::MAX),
-        );
+        let slots = usize::try_from(
+            ((MAX_PERSISTENT_SCENE_BYTES - page_bytes - COMPOSITE_FIXED_BYTES)
+                / TILE_BYTE_LEN as u64)
+                .min(u64::from(sparse_slot_limit(&self.device))),
+        )
+        .expect("bounded sparse slot count");
         validate_presentation_mips(size, slots)?;
         Ok(slots)
     }
@@ -669,7 +699,7 @@ impl GpuCompositeScene {
     pub fn replace_tree(&mut self, tree: LayerTree) -> Result<(), CompositeRenderError> {
         let atlas_slots = self.replacement_atlas_slots(&tree)?;
         self.end_affine_preview();
-        if atlas_slots < self.sparse_atlas.slots.len() {
+        if atlas_slots != self.sparse_atlas.slots.len() {
             self.sparse_atlas = SparseAtlas::new(
                 &self.device,
                 u32::try_from(atlas_slots)
@@ -735,7 +765,9 @@ impl GpuCompositeScene {
         self.sparse_coordinates = self
             .sparse_closed_tiles
             .iter()
-            .filter(|(key, bytes)| has_off_page_ink(key.coordinate(), self.document_size, bytes))
+            .filter(|(key, tile)| {
+                has_off_page_ink(key.coordinate(), self.document_size, tile.as_ref())
+            })
             .map(|(key, _)| key.coordinate())
             .collect();
         Ok(())
@@ -780,11 +812,9 @@ impl GpuCompositeScene {
         }
         let tile_byte_len = TILE_BYTE_LEN as u64;
         let sparse_slot_budget = (MAX_PERSISTENT_SCENE_BYTES - required_bytes) / tile_byte_len;
-        let atlas_slots = u32::try_from(
-            sparse_slot_budget.min(u64::from(device.limits().max_texture_array_layers)),
-        )
-        .unwrap_or(device.limits().max_texture_array_layers)
-        .min(MAX_SPARSE_ATLAS_SLOTS);
+        let atlas_slots = u32::try_from(sparse_slot_budget)
+            .unwrap_or(u32::MAX)
+            .min(sparse_slot_limit(device));
         if atlas_slots == 0 {
             return Err(CompositeRenderError::AllocationBudgetExceeded {
                 required_bytes: required_bytes.saturating_add(tile_byte_len),
@@ -1164,7 +1194,10 @@ impl GpuCompositeScene {
                     protected.insert(SparseSurfaceKey::LiveBackup(key));
                 }
             }
-            if protected.len() > self.sparse_atlas.slots.len() {
+            // A viewport batch must still have room to compose at least one
+            // coordinate, including at a different coordinate from the stroke.
+            let workspace_slots = self.rasters.len() + self.groups.len();
+            if protected.len().saturating_add(workspace_slots) > self.sparse_atlas.slots.len() {
                 return Err(LiveStrokeError::SparseAtlasExhausted);
             }
         }
@@ -1259,6 +1292,9 @@ impl GpuCompositeScene {
                 .dab_count
                 .saturating_add(sparse_submission.dab_count);
         }
+        if has_sparse {
+            self.copy_live_boundary_to_page(token.layer, &batch)?;
+        }
         submission.document_dirty = signed_dirty_for_keys(batch.keys().copied());
         for key in batch.into_keys() {
             if tile_requires_sparse(key.coordinate(), self.document_size) {
@@ -1292,8 +1328,7 @@ impl GpuCompositeScene {
         token: LiveStrokeToken,
         disposition: LiveStrokeDisposition,
     ) -> Result<LiveStrokeOutcome, LiveStrokeError> {
-        self.validate_live_token(token)?;
-        let active = self.live_stroke.take().expect("token validated");
+        let active = self.take_live_stroke(token)?;
         if disposition == LiveStrokeDisposition::Cancel && !active.dirty_tiles.is_empty() {
             let destination = self
                 .rasters
@@ -1469,7 +1504,18 @@ impl GpuCompositeScene {
         .map(Some)
     }
 
-    fn validate_live_token(&self, token: LiveStrokeToken) -> Result<(), LiveStrokeError> {
+    fn take_live_stroke(
+        &mut self,
+        token: LiveStrokeToken,
+    ) -> Result<ActiveLiveStroke, LiveStrokeError> {
+        self.validate_live_token(token)?;
+        Ok(self.live_stroke.take().expect("token validated"))
+    }
+
+    fn validate_live_token(
+        &self,
+        token: LiveStrokeToken,
+    ) -> Result<&ActiveLiveStroke, LiveStrokeError> {
         let Some(active) = &self.live_stroke else {
             return Err(LiveStrokeError::NoActiveStroke);
         };
@@ -1479,7 +1525,7 @@ impl GpuCompositeScene {
                 actual: token,
             });
         }
-        Ok(())
+        Ok(active)
     }
 
     /// Uploads one CPU-authoritative closed tile and invalidates only its
@@ -1547,7 +1593,7 @@ impl GpuCompositeScene {
                 self.prune_sparse_coordinate(key.coordinate());
             } else {
                 self.sparse_closed_tiles
-                    .insert(key, pixels.to_vec().into_boxed_slice());
+                    .insert(key, ClosedSparseTile::Uploaded(pixels.into()));
                 if has_off_page_ink(key.coordinate(), self.document_size, pixels) {
                     self.sparse_coordinates.insert(key.coordinate());
                 } else {
@@ -1909,9 +1955,9 @@ impl GpuCompositeScene {
                     .iter()
                     .any(|key| key.coordinate() == coordinate)
             })
-            || self.sparse_closed_tiles.iter().any(|(key, pixels)| {
+            || self.sparse_closed_tiles.iter().any(|(key, tile)| {
                 key.coordinate() == coordinate
-                    && has_off_page_ink(coordinate, self.document_size, pixels)
+                    && has_off_page_ink(coordinate, self.document_size, tile.as_ref())
             })
         {
             return;
@@ -2077,7 +2123,7 @@ impl GpuCompositeScene {
         let pixels = self
             .sparse_closed_tiles
             .get(&key)
-            .map_or(self.zero_tile.as_slice(), Box::as_ref);
+            .map_or(self.zero_tile.as_slice(), AsRef::as_ref);
         let surface = self
             .sparse_atlas
             .surface(SparseSurfaceKey::Raster(key))
@@ -2215,16 +2261,16 @@ impl GpuCompositeScene {
             .map_err(|()| CompositeRenderError::SparseAtlasExhausted)?;
         self.composite_stack_tile(&group, coordinate, true)?;
         if group_id == self.tree.root_id() {
-            let slot = self
+            let surface = self
                 .sparse_atlas
-                .slot(SparseSurfaceKey::Group(key))
+                .surface(SparseSurfaceKey::Group(key))
                 .ok_or(CompositeRenderError::SparseAtlasExhausted)?;
             self.area_reducer.rebuild(
                 &self.device,
                 &self.queue,
                 &self.source_layout,
-                &self.sparse_atlas.texture,
-                slot,
+                &surface.tile.texture,
+                surface.tile.copy_origin.z,
             );
         }
         self.sparse_cache.insert(key, ());
@@ -3659,6 +3705,16 @@ fn has_off_page_ink(coordinate: TileCoordinate, document_size: [u32; 2], pixels:
                     .iter()
                     .any(|&byte| byte != 0)
             }))
+}
+
+fn sparse_slot_limit(device: &wgpu::Device) -> u32 {
+    // Browser limits are per texture, not per scene. Atlas banks let WebGPU
+    // reach the existing total budget even on devices exposing 256 layers.
+    if cfg!(target_arch = "wasm32") {
+        MAX_SPARSE_ATLAS_SLOTS
+    } else {
+        MAX_SPARSE_ATLAS_SLOTS.min(device.limits().max_texture_array_layers)
+    }
 }
 
 fn tile_requires_sparse(coordinate: TileCoordinate, document_size: [u32; 2]) -> bool {

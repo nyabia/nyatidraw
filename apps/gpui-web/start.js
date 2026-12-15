@@ -1,7 +1,10 @@
+import { loadWasm } from "./wasm.js";
+
 const status = document.getElementById("startup-status");
 try {
-  const { default: initialize, browser_action, canvas_dialog_action, canvas_key, replace_selection, run } = await import("./pkg/editor.js");
-  await initialize();
+  const wasm = new URL(document.getElementById("editor-bootstrap").dataset.wasm, document.baseURI);
+  const bindings = import(document.getElementById("editor-bindings").href);
+  const { browser_action, canvas_dialog_action, canvas_key, replace_selection, run } = await loadWasm(wasm, bindings);
   // GPUI's touch IME diff drops a shared prefix when replacing a selection (100 → 150).
   document.addEventListener("beforeinput", event => {
     const field = event.target;

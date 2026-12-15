@@ -20,6 +20,7 @@ use crate::{browser, gpu::WebRenderer};
 mod animation;
 mod artwork_move;
 mod frame_previews;
+mod ink;
 mod recovery_status;
 pub use recovery_status::RecoveryStatus;
 
@@ -156,6 +157,7 @@ struct TouchViewStart {
 pub struct Runtime {
     pub pressure_preset: PressurePreset,
     pressure_mapper: LivePressureMapper,
+    ink: ink::Ink,
     pub document: WebProject,
     tool_preferences: crate::tool_preferences::AppToolPreferences,
     pub renderer: WebRenderer,
@@ -418,15 +420,15 @@ impl Editor {
                 let Some(editor) = editor.upgrade() else {
                     return;
                 };
-                Editor(editor).input(
-                    &phase,
+                Editor(editor).dispatch_input(ink::Input {
+                    phase,
                     x,
                     y,
                     pressure,
                     time,
                     is_pen,
-                    flags.unwrap_or_default(),
-                );
+                    flags: flags.unwrap_or_default(),
+                });
             },
         );
         let cleanup = browser::bind_canvas(canvas, callback.as_ref().unchecked_ref());
@@ -564,25 +566,28 @@ impl Editor {
     }
 
     pub(crate) fn cancel_gesture(&self) {
-        self.input("cancel", 0.0, 0.0, 0.0, 0.0, false, 0);
+        self.dispatch_input(ink::Input {
+            phase: "cancel".into(),
+            ..Default::default()
+        });
     }
 
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        clippy::too_many_arguments,
         clippy::too_many_lines
     )]
-    fn input(
-        &self,
-        phase: &str,
-        x: f64,
-        y: f64,
-        pressure: f64,
-        time_ms: f64,
-        is_pen: bool,
-        flags: u8,
-    ) {
+    fn input(&self, input: ink::Input) {
+        let ink::Input {
+            phase,
+            x,
+            y,
+            pressure,
+            time: time_ms,
+            is_pen,
+            flags,
+        } = input;
+        let phase = phase.as_str();
         let mouse_grid = flags & MOUSE_GRID_FLAG != 0;
         if *self.integration_busy.peek() || *self.integration_closed.peek() {
             return;
@@ -641,7 +646,7 @@ impl Editor {
                     runtime.renderer.set_gesture_preview(&[], false);
                     let was_drawing = runtime.document.is_drawing();
                     save = was_drawing || runtime.save_pending;
-                    let update = runtime.document.cancel_stroke();
+                    let update = runtime.cancel_brush()?;
                     if was_drawing {
                         runtime.apply_stroke(&update)?;
                     } else {
@@ -768,7 +773,7 @@ impl Editor {
                     } else if runtime.gesture.take().is_some() {
                         CanvasUpdate::default()
                     } else if runtime.document.is_drawing() {
-                        runtime.document.cancel_stroke()
+                        runtime.cancel_brush()?
                     } else {
                         runtime
                             .document
@@ -993,34 +998,20 @@ impl Editor {
                     .document
                     .retain_mouse_grid_view(mouse_grid.then_some(runtime.viewport));
             }
-            let update = match phase {
-                "begin" if mouse_grid => runtime
-                    .document
-                    .begin_mouse_stroke(sample, runtime.viewport),
-                "begin" => runtime
-                    .document
-                    .begin_stroke_at_scale(sample, runtime.viewport.zoom),
-                "move" if runtime.document.is_drawing() => runtime.document.move_stroke(sample),
-                "end" if runtime.document.is_drawing() => runtime.document.end_stroke(sample),
-                _ => return Ok(()),
-            };
-            let update = match update {
-                Ok(update) => update,
+            if phase != "begin"
+                && (!matches!(phase, "move" | "end") || !runtime.document.is_drawing())
+            {
+                return Ok(());
+            }
+            let drawing = self.brush_input(runtime, phase, sample, mouse_grid);
+            match drawing {
+                Ok(changed) => redraw = changed || phase != "move",
                 Err(error) => {
-                    runtime.document.cancel_stroke();
-                    runtime.pressure_mapper.clear();
                     save = true;
                     refresh = true;
-                    if let Err(gpu_error) = runtime.renderer.sync_document(&runtime.document) {
-                        runtime.gpu_failed = true;
-                        return Err(gpu_error);
-                    }
-                    return Err(error.to_string());
+                    runtime.abort_brush()?;
+                    return Err(error);
                 }
-            };
-            if phase == "move" && !update.changed {
-                redraw = false;
-                return Ok(());
             }
             if phase == "begin" {
                 let size = (runtime.document.brush_settings().size_px * 10.0).round() as u16;
@@ -1040,17 +1031,8 @@ impl Editor {
                     self.set_recovery_status(RecoveryStatus::Pending);
                 }
             }
-            save = update.committed || phase == "end";
-            refresh = phase == "begin" || phase == "end";
-            if phase == "begin" {
-                runtime.renderer.reset_upload_cache();
-            }
-            if let Err(error) = runtime.apply_stroke(&update) {
-                runtime.document.cancel_stroke();
-                runtime.gpu_failed = true;
-                save = true;
-                return Err(error);
-            }
+            save = phase == "end" && !runtime.document.is_drawing();
+            refresh = phase == "begin" || save;
             Ok(())
         })();
         if let Err(error) = result {
@@ -1105,6 +1087,10 @@ impl Editor {
                 let advanced = runtime.advance_animation();
                 let changed = advanced.as_ref().is_ok_and(|changed| *changed)
                     || !matches!(transform, Ok(false));
+                let ink_error = runtime
+                    .flush_ink()
+                    .err()
+                    .map(|error| runtime.abort_brush().err().unwrap_or(error));
                 let result = advanced.and_then(|_| {
                     runtime.flush_pending_uploads()?;
                     runtime.renderer.transform_guide(
@@ -1116,7 +1102,9 @@ impl Editor {
                 if result.is_err() {
                     runtime.animation_playback = None;
                     runtime.gpu_failed = true;
-                    runtime.document.cancel_stroke();
+                    if !runtime.ink.closing() {
+                        let _ = runtime.cancel_brush();
+                    }
                 }
                 let brush_cursor = if !runtime.gpu_failed
                     && runtime.animation_playback.is_none()
@@ -1129,7 +1117,7 @@ impl Editor {
                 };
                 browser::set_brush_cursor_diameter(brush_cursor);
                 (
-                    result,
+                    result.and(ink_error.map_or(Ok(()), Err)),
                     changed,
                     runtime.animation_playback.is_some(),
                     move_error,
@@ -1337,7 +1325,9 @@ impl Editor {
         let hosted = browser::is_hosted();
         let Some((draft, use_worker)) = self.read(|runtime| {
             (
-                runtime.gesture.is_some() || runtime.has_edit_draft(),
+                runtime.document.is_drawing()
+                    || runtime.gesture.is_some()
+                    || runtime.has_edit_draft(),
                 !hosted && runtime.recovery_enabled && !runtime.worker_failed,
             )
         }) else {
@@ -1818,6 +1808,7 @@ impl Runtime {
         Self {
             pressure_preset: app_pressure_preset(),
             pressure_mapper: LivePressureMapper::default(),
+            ink: ink::Ink::default(),
             document,
             tool_preferences,
             renderer,

@@ -15,6 +15,9 @@ use crate::{
     within_resident_tile_budget,
 };
 
+mod ink;
+pub use ink::InkBatch;
+
 const MAX_DABS_PER_UPDATE: u32 = 2048;
 const MAX_SAMPLES_PER_STROKE: u64 = 65_536;
 const MAX_DABS_PER_STROKE: usize = 262_144;
@@ -28,6 +31,7 @@ const MAX_GRID_REPLAY_DABS: u64 = 32_768;
 pub(super) struct ActiveStroke {
     pub(super) before: Artwork,
     evaluation: StrokeEvaluation,
+    ink: Option<ink::InkFootprint>,
     grid: Option<GridReplay>,
     color: PremultipliedRgba8,
     erase: bool,
@@ -194,7 +198,7 @@ impl WebDocument {
         point: StrokePoint,
         view: ViewportTransform,
     ) -> Result<CanvasUpdate, WebError> {
-        self.start_stroke(point, view.zoom, (view.zoom < 1.0 - 1e-9).then_some(view))
+        self.start_stroke(point, view.zoom, grid_view_for(view))
     }
 
     /// Stops collecting optional refinement when the coordinate mapping changes.
@@ -216,6 +220,16 @@ impl WebDocument {
         scale: f64,
         grid_view: Option<ViewportTransform>,
     ) -> Result<CanvasUpdate, WebError> {
+        let dabs = self.capture_stroke(point, scale, grid_view)?;
+        self.paint_or_cancel(&dabs)
+    }
+
+    fn capture_stroke(
+        &mut self,
+        point: StrokePoint,
+        scale: f64,
+        grid_view: Option<ViewportTransform>,
+    ) -> Result<Vec<BrushDab>, WebError> {
         if self.stroke.is_some() {
             self.cancel_stroke();
             return Err(WebError::StrokeInProgress);
@@ -279,6 +293,7 @@ impl WebDocument {
         self.stroke = Some(ActiveStroke {
             before: self.artwork.clone(),
             evaluation,
+            ink: None,
             grid,
             color: PremultipliedRgba8(srgb8_to_linear_premultiplied(self.foreground)),
             erase: sample.eraser,
@@ -288,13 +303,14 @@ impl WebDocument {
             wet,
             selection: self.selection.clone(),
         });
-        self.paint_or_cancel(&dabs)
+        Ok(dabs)
     }
 
     /// Applies one document-space sample. Batch coalesced browser samples in order.
     /// # Errors
     /// Invalid/nonfinite input or exhausted work bounds cancel the whole live stroke.
     pub fn move_stroke(&mut self, point: StrokePoint) -> Result<CanvasUpdate, WebError> {
+        self.require_cpu_stroke()?;
         self.advance_stroke(point, PointerPhase::Move)
     }
 
@@ -302,21 +318,26 @@ impl WebDocument {
     /// # Errors
     /// Invalid input or exhausted work bounds cancel the stroke. No-op paint is not an error.
     pub fn end_stroke(&mut self, point: StrokePoint) -> Result<CanvasUpdate, WebError> {
-        if let Some(update) = self.finish_grid_stroke(point) {
+        self.require_cpu_stroke()?;
+        if let Some(dabs) = self.grid_dabs(point)
+            && let Some(update) = self.finish_grid_stroke(&dabs)
+        {
             return Ok(update);
         }
         self.advance_stroke(point, PointerPhase::End)?;
-        let token = self
-            .stroke
-            .as_mut()
-            .and_then(|stroke| stroke.evaluation.token.take())
-            .ok_or(WebError::NoStroke)?;
-        let mut dabs = Vec::new();
-        self.evaluator.end(token, &mut dabs);
-        if !dabs.is_empty() {
-            self.paint_or_cancel(&dabs)?;
-        }
         self.end_active_stroke(None)
+    }
+
+    fn require_cpu_stroke(&self) -> Result<(), WebError> {
+        if self
+            .stroke
+            .as_ref()
+            .is_some_and(|stroke| stroke.ink.is_none())
+        {
+            Ok(())
+        } else {
+            Err(WebError::NoStroke)
+        }
     }
 
     fn end_active_stroke(&mut self, preview: Option<&Artwork>) -> Result<CanvasUpdate, WebError> {
@@ -338,7 +359,7 @@ impl WebDocument {
         Ok(update)
     }
 
-    fn finish_grid_stroke(&mut self, end: StrokePoint) -> Option<CanvasUpdate> {
+    fn grid_dabs(&mut self, end: StrokePoint) -> Option<Vec<BrushDab>> {
         let mut grid = self.stroke.as_mut()?.grid.take()?;
         grid.reconstruct(end)?;
         let mut dabs = vec![grid.first_dab];
@@ -363,14 +384,17 @@ impl WebDocument {
             )
             .ok()?;
         self.evaluator.end(grid.initial.token.take()?, &mut dabs);
+        Some(dabs)
+    }
 
+    fn finish_grid_stroke(&mut self, dabs: &[BrushDab]) -> Option<CanvasUpdate> {
         // Stage the rerasterization against the original artwork. If optional work
         // exceeds paint limits, the already-validated live stroke can still finish.
         let stroke = self.stroke.as_mut()?;
         let before = stroke.before.clone();
         let mask_work = std::mem::take(&mut stroke.mask_work);
         let preview = std::mem::replace(&mut self.artwork, before);
-        if self.paint_dabs(&dabs).is_err() {
+        if self.paint_dabs(dabs).is_err() {
             self.artwork = preview;
             self.stroke.as_mut()?.mask_work = mask_work;
             return None;
@@ -383,6 +407,9 @@ impl WebDocument {
         let Some(stroke) = self.stroke.take() else {
             return CanvasUpdate::default();
         };
+        if stroke.ink.is_some() {
+            return CanvasUpdate::default();
+        }
         let update = difference(&self.artwork, &stroke.before, false);
         self.artwork = stroke.before;
         update
@@ -441,6 +468,10 @@ impl WebDocument {
                 .is_some_and(|grid| grid.record(point).is_none())
         {
             stroke.grid = None;
+        }
+        if phase == PointerPhase::End {
+            let token = stroke.evaluation.token.take().ok_or(WebError::NoStroke)?;
+            self.evaluator.end(token, &mut dabs);
         }
         if phase == PointerPhase::End
             && self.brush_settings().mode == crate::BrushMode::Smudge
@@ -676,6 +707,10 @@ impl StrokeEvaluation {
     }
 }
 
+fn grid_view_for(view: ViewportTransform) -> Option<ViewportTransform> {
+    (view.zoom < 1.0 - 1e-9).then_some(view)
+}
+
 fn path_error(error: StrokePathError) -> WebError {
     match error {
         StrokePathError::SampleBudgetExceeded => WebError::LimitExceeded,
@@ -805,6 +840,253 @@ mod tests {
                 (weighted / sum - (16.0 + (col - 16.0) / 8.0)).powi(2)
             })
             .sum()
+    }
+
+    #[test]
+    fn renderer_batches_preserve_pressure_and_replace_only_the_refined_mouse_preview() {
+        let view = grid_view(0.125);
+        for (tool, mouse, retain) in [
+            (WebTool::Pen, true, true),
+            (WebTool::Pen, true, false),
+            (WebTool::Pencil2B, false, true),
+            (WebTool::Pencil2H, false, true),
+            (WebTool::SoftBrush, false, true),
+        ] {
+            let make = || {
+                let mut doc = grid_document();
+                doc.select_tool(tool).unwrap();
+                doc
+            };
+            let mut reference = make();
+            let mut ink = make();
+            let mut rendered = make();
+            let mut samples = grid_samples(false).zip(0_u8..).map(|(mut p, i)| {
+                if !mouse {
+                    p.pressure = 0.25 + f32::from(i) / 80.0;
+                    p.x -= 64.0;
+                }
+                p
+            });
+            let begin = samples.next().unwrap();
+            if mouse {
+                reference.begin_mouse_stroke(begin, view).unwrap();
+            } else {
+                reference.begin_stroke_at_scale(begin, view.zoom).unwrap();
+            }
+            let batch = ink.begin_ink(begin, view, mouse).unwrap();
+            // Use the existing reference rasterizer as an independent consumer
+            // of the emitted batches, not as part of the ink transaction.
+            rendered.capture_stroke(begin, view.zoom, None).unwrap();
+            rendered.paint_dabs(&batch.dabs).unwrap();
+            for point in samples.by_ref().take(39) {
+                ink.retain_mouse_grid_view(retain.then_some(view));
+                reference.retain_mouse_grid_view(retain.then_some(view));
+                reference.move_stroke(point).unwrap();
+                let batch = ink.move_ink(point).unwrap();
+                assert!(!batch.replace);
+                rendered.paint_dabs(&batch.dabs).unwrap();
+            }
+            assert_eq!(reference.snapshot(), rendered.snapshot());
+            let end = samples.next().unwrap();
+            reference.end_stroke(end).unwrap();
+            let batch = ink.end_ink(end).unwrap();
+            assert_eq!(batch.replace, mouse && retain);
+            if batch.replace {
+                rendered.artwork.tiles = crate::TileSnapshot::empty();
+            }
+            rendered.paint_dabs(&batch.dabs).unwrap();
+            assert_eq!(reference.snapshot(), rendered.snapshot());
+            assert!(ink.snapshot().is_empty());
+            assert!(ink.is_drawing());
+            assert_eq!(ink.undo(), Err(WebError::StrokeInProgress));
+            let tiles = rendered
+                .snapshot()
+                .iter()
+                .map(|(key, tile)| (key, tile.pixels().to_vec()))
+                .collect();
+            assert!(ink.accept_ink(tiles).unwrap().committed);
+            assert_eq!(ink.snapshot(), reference.snapshot());
+            assert_eq!(ink.accept_ink(Vec::new()), Err(WebError::NoStroke));
+            assert_eq!(ink.undo_len(), 1);
+            ink.undo().unwrap();
+            assert!(ink.snapshot().is_empty());
+            ink.redo().unwrap();
+            assert_eq!(ink.snapshot(), reference.snapshot());
+        }
+    }
+
+    #[test]
+    fn invalid_or_cancelled_readback_never_publishes_a_partial_edit_or_loses_redo() {
+        let mut doc = grid_document();
+        let point = StrokePoint {
+            x: 0.0,
+            ..grid_samples(false).next().unwrap()
+        };
+        doc.begin_stroke(point).unwrap();
+        doc.end_stroke(point).unwrap();
+        doc.undo().unwrap();
+        let key = TileKey {
+            layer: doc.active_layer(),
+            x: 0,
+            y: 0,
+            mip: 0,
+        };
+        let other = TileKey { x: -1, ..key };
+        let valid = || vec![255; TILE_BYTE_LEN];
+        let mut malformed = valid();
+        malformed[TILE_BYTE_LEN - 1] = 254;
+        doc.begin_ink(point, grid_view(1.0), false).unwrap();
+        doc.end_ink(point).unwrap();
+        assert_eq!(
+            doc.accept_ink(vec![(key, valid())]),
+            Err(WebError::InvalidPixels)
+        );
+        assert!(doc.snapshot().is_empty());
+        assert!(doc.can_redo());
+        for bad in [
+            (key, valid()),
+            (TileKey { x: 1, ..key }, valid()),
+            (TileKey { mip: 1, ..other }, valid()),
+            (
+                TileKey {
+                    layer: crate::LayerId(2),
+                    ..other
+                },
+                valid(),
+            ),
+            (other, malformed),
+            (other, vec![0; TILE_BYTE_LEN - 1]),
+        ] {
+            doc.begin_ink(point, grid_view(1.0), false).unwrap();
+            doc.end_ink(point).unwrap();
+            assert_eq!(
+                doc.accept_ink(vec![(key, valid()), bad]),
+                Err(WebError::InvalidPixels)
+            );
+            assert!(!doc.is_drawing());
+            assert!(doc.snapshot().is_empty());
+            assert_eq!((doc.undo_len(), doc.redo_len()), (0, 1));
+        }
+        doc.begin_ink(point, grid_view(1.0), false).unwrap();
+        assert_eq!(doc.end_stroke(point), Err(WebError::NoStroke));
+        assert_eq!(
+            doc.accept_ink(vec![(key, valid())]),
+            Err(WebError::NoStroke)
+        );
+        doc.end_ink(point).unwrap();
+        assert!(doc.move_ink(point).is_err());
+        doc.cancel_stroke();
+        assert_eq!(
+            doc.accept_ink(vec![(key, valid())]),
+            Err(WebError::NoStroke)
+        );
+        assert!(doc.snapshot().is_empty());
+        assert!(doc.can_redo());
+        doc.begin_ink(point, grid_view(1.0), false).unwrap();
+        assert!(
+            doc.move_ink(StrokePoint {
+                x: f64::NAN,
+                ..point
+            })
+            .is_err()
+        );
+        assert!(!doc.is_drawing());
+        assert!(doc.can_redo());
+    }
+
+    #[test]
+    fn image_readback_cannot_override_alpha_lock_selection_or_mask_target() {
+        let mut doc = WebDocument::import_rgba8(2, 1, &[255; 8]).unwrap();
+        let layer = doc.active_layer();
+        let point = StrokePoint {
+            x: 0.5,
+            y: 0.5,
+            ..grid_samples(false).next().unwrap()
+        };
+        let view = grid_view(1.0);
+        doc.set_layer_alpha_locked(layer, true).unwrap();
+        doc.selection = Some(std::sync::Arc::new(
+            nyatidraw_paint_cpu::SelectionMask::from_coverage_at([0, 0], [1, 1], &[255]).unwrap(),
+        ));
+        let before = doc.snapshot().clone();
+        let (key, tile) = before.iter().next().unwrap();
+        for index in [0, 4] {
+            let mut bytes = tile.pixels().to_vec();
+            bytes[index..index + 3].fill(0);
+            if index == 0 {
+                bytes[3] = 0;
+            }
+            doc.begin_ink(point, view, false).unwrap();
+            doc.end_ink(point).unwrap();
+            assert_eq!(
+                doc.accept_ink(vec![(key, bytes)]),
+                Err(WebError::InvalidPixels)
+            );
+            assert_eq!(doc.snapshot(), &before);
+        }
+        let mut recolored = tile.pixels().to_vec();
+        recolored[..3].fill(0);
+        doc.begin_ink(point, view, false).unwrap();
+        doc.end_ink(point).unwrap();
+        assert!(doc.accept_ink(vec![(key, recolored)]).unwrap().committed);
+        doc.select_tool(WebTool::Eraser).unwrap();
+        assert!(matches!(
+            doc.begin_ink(point, view, false),
+            Err(WebError::LayerUnavailable)
+        ));
+        doc.set_layer_alpha_locked(layer, false).unwrap();
+        doc.select_tool(WebTool::Smudge).unwrap();
+        assert!(!doc.supports_gpu_ink());
+        assert!(doc.begin_ink(point, view, false).is_err());
+        doc.select_tool(WebTool::Pen).unwrap();
+        doc.apply_mask_command(nyatidraw_api::MaskCommand::AddRevealAll(layer))
+            .unwrap();
+        assert!(!doc.supports_gpu_ink());
+        assert!(doc.begin_ink(point, view, false).is_err());
+        assert!(!doc.is_drawing());
+    }
+
+    #[test]
+    fn eraser_readback_removes_transparent_tiles_without_recording_unchanged_bytes() {
+        let mut doc = WebDocument::import_rgba8(1, 1, &[255; 4]).unwrap();
+        let before = doc.snapshot().clone();
+        let (key, tile) = before.iter().next().unwrap();
+        let point = StrokePoint {
+            x: 0.5,
+            y: 0.5,
+            ..grid_samples(false).next().unwrap()
+        };
+        doc.select_tool(WebTool::Eraser).unwrap();
+        let readback = |pixels| {
+            vec![
+                (key, pixels),
+                (TileKey { x: -1, ..key }, vec![0; TILE_BYTE_LEN]),
+                (TileKey { y: -1, ..key }, vec![0; TILE_BYTE_LEN]),
+                (
+                    TileKey {
+                        x: -1,
+                        y: -1,
+                        ..key
+                    },
+                    vec![0; TILE_BYTE_LEN],
+                ),
+            ]
+        };
+        doc.begin_ink(point, grid_view(1.0), false).unwrap();
+        doc.end_ink(point).unwrap();
+        assert!(
+            !doc.accept_ink(readback(tile.pixels().to_vec()))
+                .unwrap()
+                .changed
+        );
+        assert_eq!(doc.history_len(), 0);
+        doc.begin_ink(point, grid_view(1.0), false).unwrap();
+        doc.end_ink(point).unwrap();
+        let update = doc.accept_ink(readback(vec![0; TILE_BYTE_LEN])).unwrap();
+        assert_eq!(update.dirty_tiles, vec![key]);
+        assert!(doc.snapshot().is_empty());
+        doc.undo().unwrap();
+        assert_eq!(doc.snapshot(), &before);
     }
 
     #[test]

@@ -15,7 +15,12 @@ if (-not $WebPublicDirectory) {
 }
 if ($WebPublicDirectory) {
     $WebPublicDirectory = [IO.Path]::GetFullPath($WebPublicDirectory)
-    foreach ($asset in @('index.html', 'start.js', 'pkg/editor.js', 'pkg/editor_bg.wasm')) {
+    $html = [IO.File]::ReadAllText((Join-Path $WebPublicDirectory 'index.html'))
+    if ($html -notmatch 'data-wasm="\./(editor-[a-f0-9]{20}\.wasm)"') { throw 'Missing editor WASM reference.' }
+    $editorWasm = $Matches[1]
+    if ($html -notmatch 'href="\./(pkg-[a-f0-9]{20}/editor\.js)"') { throw 'Missing editor bindings reference.' }
+    $editorJs = $Matches[1]
+    foreach ($asset in @('index.html', 'start.js', 'wasm.js', $editorJs, $editorWasm)) {
         $path = Join-Path $WebPublicDirectory $asset
         if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
             (Get-Item -LiteralPath $path).Length -eq 0) {
@@ -35,7 +40,10 @@ if ($WebPublicDirectory) {
         -not (Get-ChildItem -LiteralPath $workerRoot -Filter 'ntdr-*.js' -File)) {
         throw 'Recovery Worker WASM bindings are missing.'
     }
-    $header = @(Get-Content -LiteralPath (Join-Path $WebPublicDirectory 'pkg/editor_bg.wasm') -AsByteStream -TotalCount 4)
+    if (-not $html.Contains((Get-Content -LiteralPath (Join-Path $workerRoot 'manifest.json') -Raw))) {
+        throw 'Worker assets differ from the bundled manifest.'
+    }
+    $header = @(Get-Content -LiteralPath (Join-Path $WebPublicDirectory $editorWasm) -AsByteStream -TotalCount 4)
     if (($header -join ',') -ne '0,97,115,109') { throw 'Web editor output does not contain a valid WebAssembly header.' }
 }
 elseif ($RequireWeb) {

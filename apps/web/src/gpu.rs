@@ -4,10 +4,20 @@ use std::{
 };
 
 use nyatidraw_input::ViewportTransform;
-use nyatidraw_paint_gpu::GpuCompositeScene;
+use nyatidraw_paint_gpu::{GpuCompositeScene, GpuSelectionMask};
 use nyatidraw_web_core::{TILE_BYTE_LEN, TileKey, WebDocument};
 use web_sys::HtmlCanvasElement;
 use wgpu::CurrentSurfaceTexture as Frame;
+
+mod ink;
+
+pub(crate) use ink::InkReadback;
+use ink::{ErrorScopes, InkSession, ValidationQueue};
+
+struct SelectionGpu {
+    source: Arc<nyatidraw_paint_cpu::SelectionMask>,
+    gpu: GpuSelectionMask,
+}
 
 pub struct WebRenderer {
     canvas: HtmlCanvasElement,
@@ -20,10 +30,12 @@ pub struct WebRenderer {
     scene: GpuCompositeScene,
     presenter: TexturePresenter,
     failure: Arc<Mutex<Option<String>>>,
+    validation: ValidationQueue,
+    ink: InkSession,
     zero_tile: Box<[u8]>,
     uploaded_tiles: BTreeMap<TileKey, Option<nyatidraw_tiles::ObjectHash>>,
     uploaded_masks: BTreeMap<nyatidraw_tiles::CoverageTileKey, Option<nyatidraw_tiles::ObjectHash>>,
-    selection: Option<Arc<nyatidraw_paint_cpu::SelectionMask>>,
+    selection: Option<SelectionGpu>,
     transform_guide_active: bool,
 }
 
@@ -110,20 +122,21 @@ impl WebRenderer {
         };
         let document_size = document_size(doc);
         validate_texture_size(&device, document_size)?;
-        let memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scopes = ErrorScopes::new(&device);
         surface.configure(&device, &config);
         let presenter = TexturePresenter::new(&device, view_format);
-        let scene_result =
-            GpuCompositeScene::new(&device, &queue, document_size, doc.display_layers().clone());
-        let validation_error = validation_scope.pop().await;
-        let memory_error = memory_scope.pop().await;
-        if let Some(error) = validation_error.or(memory_error) {
+        let scene =
+            GpuCompositeScene::new(&device, &queue, document_size, doc.display_layers().clone())
+                .map_err(|error| format!("Create canvas scene: {error:?}"))
+                .and_then(|mut scene| {
+                    scene.set_workspace_background([[40, 40, 40]; 2]);
+                    upload_snapshot(&mut scene, doc)?;
+                    Ok(scene)
+                });
+        if let Some(error) = scopes.finish().await {
             return Err(format!("WebGPU renderer initialization failed: {error}"));
         }
-        let mut scene = scene_result.map_err(|error| format!("Create canvas scene: {error:?}"))?;
-        scene.set_workspace_background([[40, 40, 40]; 2]);
-        upload_snapshot(&mut scene, doc)?;
+        let scene = scene?;
         let renderer = Self {
             canvas,
             instance,
@@ -135,6 +148,8 @@ impl WebRenderer {
             scene,
             presenter,
             failure,
+            validation: ValidationQueue::default(),
+            ink: InkSession::default(),
             zero_tile: vec![0; TILE_BYTE_LEN].into_boxed_slice(),
             uploaded_tiles: BTreeMap::new(),
             uploaded_masks: BTreeMap::new(),
@@ -163,21 +178,27 @@ impl WebRenderer {
         self.check_device()?;
         let size = document_size(doc);
         validate_texture_size(&self.device, size)?;
-        self.scene
-            .replace_document(size, doc.display_layers().clone())
-            .map_err(|error| format!("Replace canvas scene: {error:?}"))?;
-        upload_snapshot(&mut self.scene, doc)?;
-        self.sync_chrome(doc)
+        self.checked_update("canvas sync", |renderer| {
+            renderer
+                .scene
+                .replace_document(size, doc.display_layers().clone())
+                .map_err(|error| format!("Replace canvas scene: {error:?}"))?;
+            upload_snapshot(&mut renderer.scene, doc)?;
+            renderer.sync_chrome(doc)
+        })
     }
 
     pub fn sync_onion_scene(&mut self, doc: &WebDocument) -> Result<(), String> {
         self.check_device()?;
         if self.scene.tree() != doc.display_layers() {
             self.reset_upload_cache();
-            self.scene
-                .replace_tree(doc.display_layers().clone())
-                .map_err(|error| format!("Replace onion scene: {error:?}"))?;
-            upload_onions(&mut self.scene, doc)?;
+            self.checked_update("onion scene sync", |renderer| {
+                renderer
+                    .scene
+                    .replace_tree(doc.display_layers().clone())
+                    .map_err(|error| format!("Replace onion scene: {error:?}"))?;
+                upload_onions(&mut renderer.scene, doc)
+            })?;
         }
         self.sync_chrome(doc)
     }
@@ -234,14 +255,18 @@ impl WebRenderer {
     ) -> Result<(), String> {
         self.reset_upload_cache();
         self.check_device()?;
-        self.scene
-            .replace_document(document_size(doc), doc.render_layers().clone())
-            .map_err(|error| format!("Move preview scene: {error:?}"))?;
-        upload_tiles(&mut self.scene, &preview.tiles, doc.render_layers())?;
-        self.scene
-            .set_solo(doc.solo_node())
-            .map_err(|error| format!("Move preview solo: {error:?}"))?;
-        self.sync_selection(preview.selection.as_ref())
+        self.checked_update("artwork move preview", |renderer| {
+            renderer
+                .scene
+                .replace_document(document_size(doc), doc.render_layers().clone())
+                .map_err(|error| format!("Move preview scene: {error:?}"))?;
+            upload_tiles(&mut renderer.scene, &preview.tiles, doc.render_layers())?;
+            renderer
+                .scene
+                .set_solo(doc.solo_node())
+                .map_err(|error| format!("Move preview solo: {error:?}"))?;
+            renderer.sync_selection(preview.selection.as_ref())
+        })
     }
 
     fn sync_selection(
@@ -249,26 +274,35 @@ impl WebRenderer {
         selection: Option<&Arc<nyatidraw_paint_cpu::SelectionMask>>,
     ) -> Result<(), String> {
         let unchanged = match (&self.selection, selection) {
-            (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+            (Some(before), Some(after)) => Arc::ptr_eq(&before.source, after),
             (None, None) => true,
             _ => false,
         };
-        if !unchanged {
+        if unchanged {
+            return Ok(());
+        }
+        self.checked_update("selection upload", |renderer| {
             let mask = selection
-                .map(|mask| {
-                    nyatidraw_paint_gpu::GpuSelectionMask::from_coverage(
-                        &self.device,
-                        mask.origin(),
-                        mask.dimensions(),
-                        mask.coverage_bytes(),
+                .map(|source| {
+                    GpuSelectionMask::from_coverage(
+                        &renderer.device,
+                        source.origin(),
+                        source.dimensions(),
+                        source.coverage_bytes(),
                     )
+                    .map(|gpu| SelectionGpu {
+                        source: Arc::clone(source),
+                        gpu,
+                    })
                 })
                 .transpose()
                 .map_err(|e| format!("Selection: {e:?}"))?;
-            self.scene.set_selection_overlay(mask.as_ref());
-            self.selection = selection.cloned();
-        }
-        Ok(())
+            renderer
+                .scene
+                .set_selection_overlay(mask.as_ref().map(|mask| &mask.gpu));
+            renderer.selection = mask;
+            Ok(())
+        })
     }
 
     pub fn set_gesture_preview(&mut self, points: &[[i32; 2]], closed: bool) {
@@ -310,22 +344,31 @@ impl WebRenderer {
         } else {
             doc.display_snapshot()
         };
-        for key in keys {
-            if doc.display_layers().raster(key.layer).is_none() {
-                continue;
+        let mut scopes = None;
+        let result = (|| {
+            for key in keys {
+                if doc.display_layers().raster(key.layer).is_none() {
+                    continue;
+                }
+                let tile = snapshot.get(*key);
+                let hash = tile.map(nyatidraw_tiles::TileObject::hash);
+                if self.uploaded_tiles.get(key) == Some(&hash) {
+                    continue;
+                }
+                let pixels = tile.map_or(self.zero_tile.as_ref(), |tile| tile.pixels());
+                scopes.get_or_insert_with(|| ErrorScopes::new(&self.device));
+                self.scene
+                    .upload_closed_tile(*key, pixels)
+                    .map_err(|error| format!("Upload changed canvas tile: {error:?}"))?;
+                self.uploaded_tiles.insert(*key, hash);
             }
-            let tile = snapshot.get(*key);
-            let hash = tile.map(nyatidraw_tiles::TileObject::hash);
-            if self.uploaded_tiles.get(key) == Some(&hash) {
-                continue;
-            }
-            let pixels = tile.map_or(self.zero_tile.as_ref(), |tile| tile.pixels());
-            self.scene
-                .upload_closed_tile(*key, pixels)
-                .map_err(|error| format!("Upload changed canvas tile: {error:?}"))?;
-            self.uploaded_tiles.insert(*key, hash);
+            Ok(())
+        })();
+        if let Some(scopes) = scopes {
+            self.validation
+                .track(scopes, "canvas tile upload", &self.failure);
         }
-        Ok(())
+        result
     }
 
     pub fn upload_dirty_masks(
@@ -422,15 +465,29 @@ impl WebRenderer {
         self.surface.configure(&self.device, &self.config);
     }
 
+    fn checked_update<T>(
+        &mut self,
+        operation: &'static str,
+        update: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let scopes = ErrorScopes::new(&self.device);
+        let result = update(self);
+        self.validation.track(scopes, operation, &self.failure);
+        result
+    }
+
     fn check_device(&self) -> Result<(), String> {
-        let failure = self
-            .failure
-            .lock()
-            .map_err(|_| "WebGPU error state could not be read".to_owned())?;
-        match failure.as_ref() {
-            Some(message) => Err(message.clone()),
-            None => Ok(()),
-        }
+        check_failure(&self.failure)
+    }
+}
+
+fn check_failure(slot: &Mutex<Option<String>>) -> Result<(), String> {
+    let failure = slot
+        .lock()
+        .map_err(|_| "WebGPU error state could not be read".to_owned())?;
+    match failure.as_ref() {
+        Some(message) => Err(message.clone()),
+        None => Ok(()),
     }
 }
 

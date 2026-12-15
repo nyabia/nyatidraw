@@ -8,9 +8,10 @@ use nyatidraw_brush::BrushDab;
 use nyatidraw_document::{GroupNode, LayerNode, LayerTree, LayerTreeNode};
 use nyatidraw_input::{Point, ViewportTransform};
 use nyatidraw_paint_gpu::{
-    GpuCompositeScene, GpuRoundDabPainter, LayerUploadError, LiveStrokeDisposition, LiveStrokeError,
+    GpuCompositeScene, GpuInkReadback, GpuRoundDabPainter, LayerUploadError, LiveStrokeDisposition,
+    LiveStrokeError,
 };
-use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey};
+use nyatidraw_tiles::{TILE_BYTE_LEN, TILE_EDGE, TileKey, TileSnapshot};
 
 const SIZE: u32 = 256;
 const ROOT: GroupId = GroupId(700);
@@ -134,6 +135,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .finish_live_stroke(replacement.active, LiveStrokeDisposition::Cancel)
         .map_err(debug_error)?;
 
+    check_packed_ink(&device, &queue)?;
+
     println!(
         concat!(
             "{{\"event\":\"gpu_live_stroke_transaction\",",
@@ -141,6 +144,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "\"release_profile\":{},\"cancel_tiles\":{},",
             "\"cancel_exact\":true,\"commit_exact\":true,",
             "\"replacement_cancelled\":true,\"stale_rejected\":true,",
+            "\"packed_ink_reloads_signed_and_boundary\":true,",
+            "\"pending_readback_cancel_exact\":true,",
             "\"full_document_readbacks_in_live_path\":0,\"pass\":true}}"
         ),
         adapter_info.name,
@@ -150,6 +155,131 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cancelled.dirty_tiles.len(),
     );
     Ok(())
+}
+
+fn check_packed_ink(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut scene = GpuCompositeScene::new(
+        device,
+        queue,
+        [TILE_EDGE + 3, TILE_EDGE],
+        tree().map_err(debug_error)?,
+    )
+    .map_err(debug_error)?;
+    let mut painter = GpuRoundDabPainter::new(device, queue, [1.0, 0.0, 0.0, 1.0]);
+    let key = |x| TileKey {
+        layer: INK,
+        mip: 0,
+        x,
+        y: 0,
+    };
+    let pixel = |x, y| (y * TILE_EDGE as usize + x) * 4;
+    let negative = lit(-10.5, 52.5);
+    let token = scene.begin_live_stroke(INK).map_err(debug_error)?;
+    scene
+        .apply_live_dabs(
+            &mut painter,
+            token,
+            &[negative, lit(64.5, 63.5), lit(136.5, 80.5)],
+        )
+        .map_err(debug_error)?;
+    let packed = scene.copy_live_ink(token).map_err(debug_error)?;
+    let tiles = packed_pixels(device, packed)?;
+    if tiles.iter().map(|(key, _)| *key).collect::<Vec<_>>() != [key(-1), key(0), key(1)] {
+        return Err("packed copy omitted a signed, page or partial tile".into());
+    }
+    for ((_, bytes), offset) in tiles
+        .iter()
+        .zip([pixel(117, 52), pixel(64, 63), pixel(8, 80)])
+    {
+        if bytes[offset..offset + 4] != [255, 0, 0, 255] {
+            return Err("packed copy read from the wrong tile origin or row".into());
+        }
+    }
+    let snapshot = TileSnapshot::from_tiles(tiles).map_err(debug_error)?;
+    scene
+        .commit_materialized_ink(token, &snapshot)
+        .map_err(debug_error)?;
+
+    // Discard atlas residency without uploading anything from the caller.
+    scene
+        .replace_tree(scene.tree().clone())
+        .map_err(debug_error)?;
+    let viewport = ViewportTransform {
+        pan: Point { x: 100.0, y: 0.0 },
+        ..identity_viewport()
+    };
+    scene.render_viewport(viewport).map_err(debug_error)?;
+    for x in [-1, 1] {
+        let resident = scene
+            .readback_resident_raster_tile(key(x))
+            .map_err(debug_error)?
+            .ok_or("committed sparse tile did not reload")?;
+        if resident.pixels
+            != snapshot
+                .get(key(x))
+                .ok_or("missing accepted tile")?
+                .pixels()
+        {
+            return Err("sparse reload lost the accepted pixels".into());
+        }
+    }
+
+    let token = scene.begin_live_stroke(INK).map_err(debug_error)?;
+    let mut eraser = GpuRoundDabPainter::new_eraser(device, queue);
+    scene
+        .apply_live_dabs(&mut eraser, token, &[negative])
+        .map_err(debug_error)?;
+    let packed = scene.copy_live_ink(token).map_err(debug_error)?;
+    scene
+        .finish_live_stroke(token, LiveStrokeDisposition::Cancel)
+        .map_err(debug_error)?;
+
+    let old_result = packed_pixels(device, packed)?;
+    let [(left, left_bytes), (right, right_bytes)] = old_result.as_slice() else {
+        return Err("late eraser copy did not span the page edge".into());
+    };
+    let center = pixel(117, 52);
+    let inside = pixel(0, 52);
+    if [*left, *right] != [key(-1), key(0)]
+        || left_bytes[center..center + 4] != [0; 4]
+        || right_bytes[inside..inside + 4] != [0; 4]
+    {
+        return Err("rollback rewrote a copy already submitted for mapping".into());
+    }
+    let restored = scene
+        .readback_resident_raster_tile(key(-1))
+        .map_err(debug_error)?
+        .ok_or("cancelled tile not resident")?;
+    if restored.pixels
+        != snapshot
+            .get(key(-1))
+            .ok_or("missing accepted tile")?
+            .pixels()
+    {
+        return Err("pending readback prevented exact GPU rollback".into());
+    }
+    Ok(())
+}
+
+type ReadbackTiles = Vec<(TileKey, Vec<u8>)>;
+
+fn packed_pixels(
+    device: &wgpu::Device,
+    packed: GpuInkReadback,
+) -> Result<ReadbackTiles, Box<dyn std::error::Error>> {
+    let buffer = packed.buffer().ok_or("ink copy has no staging buffer")?;
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+    device.poll(wgpu::PollType::Wait)?;
+    receiver.recv()??;
+    packed.into_tiles().map_err(debug_error).map_err(Into::into)
 }
 
 fn tree() -> Result<LayerTree, nyatidraw_document::LayerTreeError> {
@@ -191,6 +321,14 @@ fn identity_viewport() -> ViewportTransform {
         zoom: 1.0,
         rotation_radians: 0.0,
         mirrored_horizontal: false,
+    }
+}
+
+fn lit(x: f64, y: f64) -> BrushDab {
+    BrushDab {
+        opacity: 1.0,
+        flow: 1.0,
+        ..dab(x, y)
     }
 }
 

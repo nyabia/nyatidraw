@@ -58,7 +58,7 @@ fn vertex_main(
 // Pencil v3: fixed procedural paper, 1/16 px shape grid. Keep this integer
 // contract in sync with crates/brush/src/pencil.rs, not with UI/view coordinates.
 fn paper_tooth(pixel: vec2<u32>) -> u32 {
-    var value = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu ^ 0x4e594154u;
+    var value = (pixel.x * 0x9e3779b9u) ^ (pixel.y * 0x85ebca6bu) ^ 0x4e594154u;
     value ^= value >> 16u;
     value *= 0x7feb352du;
     value ^= value >> 15u;
