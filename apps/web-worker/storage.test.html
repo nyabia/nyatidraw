@@ -1,0 +1,87 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Hosted project recovery test</title>
+<pre id="result">Running</pre>
+<script type="module">
+import { archiveHostedWorkspace, loadWorkspace, recentProjects, removeHostedWorkspace, storeWorkspace } from "./storage.js";
+
+// Run this page from a local HTTP server. Only these scratch databases are touched.
+const scratch = `storage-test-${crypto.randomUUID()}-`;
+const open = indexedDB.open.bind(indexedDB);
+const hostedDb = "nyatidraw-hosted-v1";
+const standaloneDb = "nyatidraw-web-v1";
+const realNow = Date.now;
+let now = 2_000_000_000_000;
+Date.now = () => now;
+Object.defineProperty(indexedDB, "open", {
+  configurable: true,
+  value: (name, version) => open(scratch + name, version),
+});
+
+const library = (origin, key) => `recent-v1:${JSON.stringify([origin, key.repeat(32)])}`;
+const primary = library("https://one.example", "a");
+const otherAccount = library("https://one.example", "b");
+const otherOrigin = library("https://two.example", "a");
+const bytes = value => new Uint8Array([value]);
+const result = document.getElementById("result");
+function assert(condition, message) { if (!condition) throw new Error(message); }
+function wait(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+async function assertProject(slot, value, message) {
+  const restored = await loadWorkspace(slot);
+  assert(restored instanceof Uint8Array && restored.length === 1 && restored[0] === value, message);
+}
+async function complete(slot, scope, value) {
+  await storeWorkspace(bytes(value), slot, scope);
+  assert(await archiveHostedWorkspace(slot, scope), `Completion lost ${slot}`);
+}
+
+try {
+  const seed = indexedDB.open(hostedDb, 1);
+  seed.onupgradeneeded = () => {
+    const store = seed.result.createObjectStore("hosted");
+    store.createIndex("savedAt", "savedAt");
+    store.put({ bytes: bytes(1), savedAt: now }, "legacy-draft");
+  };
+  (await wait(seed)).close();
+  await assertProject("legacy-draft", 1, "Hosted schema upgrade destroyed a draft");
+  await storeWorkspace(bytes(2), null);
+  await storeWorkspace(bytes(3), "unfinished", primary);
+  assert(!(await archiveHostedWorkspace("unfinished", otherAccount)), "Another account archived an active draft");
+  assert((await recentProjects(primary)).length === 0, "An unfinished checkpoint appeared in Recents");
+
+  await complete("other-account", otherAccount, 4);
+  await complete("other-origin", otherOrigin, 5);
+  await complete("first", primary, 6);
+  const [first] = await recentProjects(primary);
+  await complete("second", primary, 7);
+  await complete("third", primary, 8);
+  assert(await loadWorkspace(first.slot) === null, "Pruned completed project is still accessible");
+  assert(await loadWorkspace("third") === null, "Retired draft key still loads a completed project");
+  await removeHostedWorkspace("third");
+  const visible = await recentProjects(primary);
+  assert(visible.length === 2 && visible[0].savedAt === now, "Recents did not enforce the two-project limit");
+  await assertProject(visible[0].slot, 8, "Newest project bytes did not survive retirement");
+  await assertProject(visible[1].slot, 7, "Previous project is missing or incorrectly ordered");
+  await assertProject((await recentProjects(otherAccount))[0].slot, 4, "Pruning touched another account");
+  await assertProject((await recentProjects(otherOrigin))[0].slot, 5, "Pruning touched another host origin");
+  await assertProject("unfinished", 3, "Pruning touched an active draft");
+
+  now += 30 * 24 * 60 * 60 * 1000 + 1;
+  assert((await recentProjects(primary)).length === 0, "Expired projects appeared in Recents");
+  assert(await loadWorkspace(visible[0].slot) === null, "Expired project restored through a cached handle");
+  await assertProject(null, 2, "Hosted expiry touched standalone artwork");
+  result.textContent = "PASS: hosted project recovery";
+} catch (error) {
+  result.textContent = `FAIL: ${error.message}`;
+  throw error;
+} finally {
+  Date.now = realNow;
+  delete indexedDB.open;
+  await Promise.all([hostedDb, standaloneDb].map(name => wait(indexedDB.deleteDatabase(scratch + name))));
+}
+</script>

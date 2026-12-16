@@ -45,6 +45,12 @@ extern "C" {
         height: u32,
         looping: bool,
     ) -> Promise;
+    #[wasm_bindgen(js_name = recentProjectsEnabled)]
+    pub fn recent_projects_enabled() -> bool;
+    #[wasm_bindgen(js_name = openedRecentProject)]
+    pub fn opened_recent_project() -> bool;
+    #[wasm_bindgen(js_name = setFinalCheckpoint)]
+    pub fn set_final_checkpoint(saved: bool);
     #[wasm_bindgen(js_name = recoveryRequested)]
     pub fn recovery_requested() -> bool;
     #[wasm_bindgen(js_name = claimWorkspace)]

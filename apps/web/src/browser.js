@@ -44,9 +44,9 @@ function sendIntegration(type, extra = {}, transfer = []) {
 function hostedRecoverySlot(origin, key) {
   return `hosted-v1:${JSON.stringify([origin, key])}`;
 }
-function validateRecoveryKey(data) {
-  if (!Object.hasOwn(data, "recoveryKey")) return undefined;
-  const key = data.recoveryKey;
+function validateRecoveryKey(data, field) {
+  if (!Object.hasOwn(data, field)) return undefined;
+  const key = data[field];
   if (typeof key !== "string" || key.length !== 32 || /[^0-9a-f]/.test(key)) {
     throw new Error("작업 복구 연결 설정이 올바르지 않습니다.");
   }
@@ -108,7 +108,12 @@ export function beginIntegration() {
       clearTimeout(timeout);
       window.removeEventListener("message", onInit);
       try {
-        const key = validateRecoveryKey(data);
+        const key = validateRecoveryKey(data, "recoveryKey");
+        const recentKey = validateRecoveryKey(data, "recentKey");
+        if (recentKey !== undefined) {
+          if (!key || recentKey === key) throw new Error("최근 프로젝트 연결 설정이 올바르지 않습니다.");
+          integration.library = `recent-v1:${JSON.stringify([origin, recentKey])}`;
+        }
         const config = validateIntegrationConfig(data.config);
         integration.initializedConfig = true;
         integration.hostToolbar = data.config.hostToolbar === true;
@@ -125,6 +130,7 @@ export function beginIntegration() {
     window.addEventListener("message", onInit);
     sendIntegration("ready", {
       supportsRecovery: true,
+      supportsRecentProjects: true,
       supportsCanvasBackground: true,
       supportsWebP: true,
       supportsAnimatedWebP: true,
@@ -267,11 +273,56 @@ async function recoveryStorage() {
   const assets = recoveryAssets();
   return import(new URL(`./worker/${assets.storage}`, document.baseURI).href);
 }
+export function recentProjectsEnabled() { return integration?.library !== undefined; }
+export function openedRecentProject() { return integration?.openedRecent === true; }
+export function setFinalCheckpoint(saved) {
+  integration.finalCheckpoint = saved ? recoveryId : undefined;
+}
+
+async function chooseRecentProject(projects) {
+  const dialog = document.getElementById("recent-projects");
+  const list = dialog.querySelector("ol");
+  const dateFormat = new Intl.DateTimeFormat("ko-KR", { dateStyle: "medium", timeStyle: "medium" });
+  for (const [index, project] of projects.entries()) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.value = String(index);
+    button.textContent = `${index + 1}. ${dateFormat.format(project.savedAt)} · 복사본 열기`;
+    item.append(button);
+    list.append(item);
+  }
+  sendIntegration("choosing-project");
+  try {
+    return await new Promise(resolve => {
+      dialog.onclick = event => {
+        const button = event.target.closest("button");
+        if (button) dialog.close(button.value);
+      };
+      dialog.onclose = () => resolve(projects[dialog.returnValue]);
+      dialog.showModal();
+    });
+  } finally {
+    dialog.onclick = dialog.onclose = null;
+    list.replaceChildren();
+    sendIntegration("project-chosen");
+  }
+}
 export async function loadWorkspace() {
   if (!canStartStandalone() && !(integration?.recoverySlot && workspaceClaimed)) {
     throw new Error("복구 작업 공간에 접근할 수 없습니다.");
   }
-  return (await recoveryStorage()).loadWorkspace(integration?.recoverySlot ?? null);
+  const storage = await recoveryStorage();
+  const draft = await storage.loadWorkspace(integration?.recoverySlot ?? null);
+  if (draft !== null || !recentProjectsEnabled()) return draft;
+  const projects = await storage.recentProjects(integration.library);
+  if (!projects.length) return null;
+  const project = await chooseRecentProject(projects);
+  if (!project) return null;
+  const bytes = await storage.loadWorkspace(project.slot);
+  if (!bytes) throw new Error("최근 프로젝트가 만료되었거나 삭제되었습니다.");
+  integration.openedRecent = true;
+  return bytes;
 }
 async function retireHostedRecovery() {
   const slot = integration?.recoverySlot;
@@ -279,12 +330,20 @@ async function retireHostedRecovery() {
   recoveryRetired = true;
   let timeout;
   const deadline = new Promise(resolve => { timeout = setTimeout(resolve, 3000); });
-  const remove = async () => {
+  const retire = async () => {
     await recoverySave?.catch(() => {});
-    if (!recoveryBroken) await (await recoveryStorage()).removeHostedWorkspace(slot);
+    if (recoveryBroken) return;
+    const storage = await recoveryStorage();
+    if (recentProjectsEnabled()) {
+      if (integration.finalCheckpoint === recoveryId) {
+        await storage.archiveHostedWorkspace(slot, integration.library);
+      }
+    } else {
+      await storage.removeHostedWorkspace(slot);
+    }
   };
   // Attachment already succeeded. A retired key may leave a bounded orphan if storage is unavailable.
-  try { await Promise.race([remove(), deadline]); }
+  try { await Promise.race([retire(), deadline]); }
   catch {}
   finally { clearTimeout(timeout); }
 }
@@ -356,6 +415,7 @@ async function saveCheckpoint(packet, download) {
     try {
       recoveryWorker.postMessage({
         id, packet, download, timings: timingEnabled, slot: integration?.recoverySlot ?? null,
+        ...(recentProjectsEnabled() ? { library: integration.library } : {}),
       }, [packet.buffer]);
     }
     catch (error) { breakRecovery(error); }

@@ -28,6 +28,13 @@ const RECOVERY_QUIET_MS: f64 = 600.0;
 const RECOVERY_MAX_WAIT_MS: f64 = 3000.0;
 const PREVIEW_DELAY_MS: f64 = 200.0;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryTrigger {
+    Edit,
+    Document,
+    Complete,
+}
+
 /// Downloads the original stored bytes, including projects from older web versions.
 ///
 /// # Errors
@@ -187,6 +194,7 @@ pub struct Runtime {
     rotation_start: Option<(nyatidraw_input::ViewportRotationDrag, ViewportTransform)>,
     touch_view_start: Option<TouchViewStart>,
     save_generation: u64,
+    completion_generation: Option<u64>,
     save_running: bool,
     save_pending: bool,
     save_not_before: f64,
@@ -308,6 +316,18 @@ impl Editor {
         }
     }
 
+    fn resume_checkpoint(&self, failed: bool, restored: bool) {
+        if failed {
+            self.set_recovery_status(RecoveryStatus::Failed);
+        } else if restored {
+            if browser::opened_recent_project() {
+                self.persist_recovery(RecoveryTrigger::Document);
+            } else {
+                self.set_recovery_status(RecoveryStatus::Saved);
+            }
+        }
+    }
+
     pub async fn initialize(&self) -> Result<(), String> {
         let hosted = browser::is_hosted();
         if !hosted && !browser::can_start_standalone() {
@@ -381,11 +401,7 @@ impl Editor {
         runtime.fit();
         *self.runtime.peek().borrow_mut() = Some(runtime);
         self.bind_canvas_input(&canvas, selected_tool);
-        if recovery_error.is_some() {
-            self.set_recovery_status(RecoveryStatus::Failed);
-        } else if restored {
-            self.set_recovery_status(RecoveryStatus::Saved);
-        }
+        self.resume_checkpoint(recovery_error.is_some(), restored);
         self.ready.set(true);
         self.report(match (hosted, restored) {
             (true, true) => "작업 복구 완료 · 완료를 눌러 PNG를 전달하세요",
@@ -1182,12 +1198,18 @@ impl Editor {
     }
 
     pub fn persist(&self) {
-        self.persist_recovery(true);
+        self.persist_recovery(RecoveryTrigger::Edit);
     }
 
     #[allow(clippy::too_many_lines)]
-    fn persist_recovery(&self, save_app_preferences: bool) {
+    fn persist_recovery(&self, trigger: RecoveryTrigger) {
         let hosted = browser::is_hosted();
+        if trigger != RecoveryTrigger::Complete
+            && (*self.integration_busy.peek() || *self.integration_closed.peek())
+            && browser::recent_projects_enabled()
+        {
+            return;
+        }
         let cell = self.runtime.peek().clone();
         {
             let mut borrow = cell.borrow_mut();
@@ -1198,7 +1220,7 @@ impl Editor {
             if !runtime.recovery_enabled {
                 return;
             }
-            if save_app_preferences
+            if trigger == RecoveryTrigger::Edit
                 && !hosted
                 && let Err(error) = runtime.tool_preferences.save(&runtime.document)
             {
@@ -1208,12 +1230,16 @@ impl Editor {
             if !runtime.save_pending {
                 runtime.save_due_by = now + RECOVERY_MAX_WAIT_MS;
             }
-            runtime.save_not_before = if runtime.download_pending {
+            let immediate = runtime.download_pending || trigger == RecoveryTrigger::Complete;
+            runtime.save_not_before = if immediate {
                 now
             } else {
                 (now + RECOVERY_QUIET_MS).min(runtime.save_due_by)
             };
             runtime.save_generation += 1;
+            if trigger == RecoveryTrigger::Complete {
+                runtime.completion_generation = Some(runtime.save_generation);
+            }
             runtime.save_pending = true;
             self.set_recovery_status(RecoveryStatus::Pending);
             if runtime.save_running {
@@ -1235,6 +1261,8 @@ impl Editor {
                     };
                     if runtime.document.is_drawing() {
                         runtime.save_running = false;
+                        drop(borrow);
+                        editor.finish_completion_checkpoint(None);
                         return;
                     }
                     if browser::monotonic_now() < runtime.save_not_before {
@@ -1266,6 +1294,7 @@ impl Editor {
                         editor.warn(format!(
                             "자동 복구 저장 실패 · 작업 저장으로 내려받으세요: {error}"
                         ));
+                        editor.finish_completion_checkpoint(None);
                         return;
                     }
                 };
@@ -1279,6 +1308,9 @@ impl Editor {
                     return;
                 };
                 if let Err(error) = result {
+                    if runtime.save_pending && runtime.completion_generation.is_some() {
+                        continue;
+                    }
                     runtime.save_running = false;
                     runtime.worker_failed = true;
                     drop(borrow);
@@ -1287,6 +1319,7 @@ impl Editor {
                         "브라우저 저장 실패 · 작업 파일을 내려받으세요: {}",
                         browser::error_text(&error)
                     ));
+                    editor.finish_completion_checkpoint(None);
                     return;
                 }
                 runtime.recovery_checkpoint = Some(request.checkpoint);
@@ -1316,6 +1349,7 @@ impl Editor {
                 } else {
                     editor.set_recovery_status(RecoveryStatus::Pending);
                 }
+                editor.finish_completion_checkpoint(current.then_some(generation));
                 return;
             }
         });
@@ -1530,14 +1564,59 @@ impl Editor {
         {
             return;
         }
-        let Some(result) = self.read(|runtime| {
-            if runtime.document.is_drawing()
-                || runtime.gesture.is_some()
-                || runtime.transform_drag.is_some()
-                || runtime.document.transform_projection().is_some()
-            {
-                return Err("진행 중인 획 또는 변형을 완료한 뒤 다시 시도해주세요.".to_owned());
+        let recent = browser::recent_projects_enabled();
+        if recent && self.ink_closing() {
+            let editor = Rc::downgrade(&self.0);
+            if let Err(error) = self.after_ink(move || {
+                if let Some(editor) = editor.upgrade().map(Editor) {
+                    editor.complete_integration();
+                }
+                Ok(())
+            }) {
+                self.warn(error);
             }
+            return;
+        }
+        let Some((editing, recovery_enabled)) = self.read(|runtime| {
+            (
+                runtime.document.is_drawing()
+                    || runtime.gesture.is_some()
+                    || runtime.transform_drag.is_some()
+                    || runtime.document.transform_projection().is_some(),
+                runtime.recovery_enabled,
+            )
+        }) else {
+            return;
+        };
+        if editing {
+            self.warn("진행 중인 획 또는 변형을 완료한 뒤 다시 시도해주세요.");
+            return;
+        }
+        self.integration_busy.set(true);
+        browser::set_modal_open(true);
+        if recent && recovery_enabled {
+            // Freeze input through both the serial checkpoint and the matching image export.
+            self.persist_recovery(RecoveryTrigger::Complete);
+            return;
+        }
+        self.send_completion();
+    }
+
+    fn finish_completion_checkpoint(&self, saved: Option<u64>) {
+        let expected = self
+            .runtime
+            .peek()
+            .borrow_mut()
+            .as_mut()
+            .and_then(|runtime| runtime.completion_generation.take());
+        if let Some(generation) = expected {
+            browser::set_final_checkpoint(saved == Some(generation));
+            self.send_completion();
+        }
+    }
+
+    fn send_completion(&self) {
+        let Some(result) = self.read(|runtime| -> Result<_, String> {
             let canvas = runtime.document.canvas();
             let (width, height) = (canvas.width_px, canvas.height_px);
             if browser::integration_uses_webp() {
@@ -1579,12 +1658,12 @@ impl Editor {
         let pending = match result {
             Ok(value) => value,
             Err(error) => {
+                browser::set_modal_open(false);
+                self.integration_busy.set(false);
                 self.warn(error);
                 return;
             }
         };
-        self.integration_busy.set(true);
-        browser::set_modal_open(true);
         self.report("호스트에 그림 전달 중…");
         let editor = self.clone();
         spawn_local(async move {
@@ -1788,7 +1867,7 @@ impl Editor {
         result?;
         self.refresh();
         self.redraw();
-        self.persist_recovery(false);
+        self.persist_recovery(RecoveryTrigger::Document);
         self.report("새 그림으로 전환했습니다.");
         if let Some(notice) = import_notice {
             self.warn(notice);
@@ -1847,6 +1926,7 @@ impl Runtime {
             rotation_start: None,
             touch_view_start: None,
             save_generation: 0,
+            completion_generation: None,
             save_running: false,
             save_pending: false,
             save_not_before: 0.0,

@@ -5,7 +5,7 @@ const ready = loadWasm(new URL("./ntdr_bg.wasm", import.meta.url), import("./ntd
 let engine;
 let busy = false;
 self.onmessage = async ({ data }) => {
-  const { id, packet, download, timings, slot } = data;
+  const { id, packet, download, timings, slot, library } = data;
   if (busy) {
     self.postMessage({ id, error: "Recovery worker queue is full" });
     return;
@@ -39,7 +39,7 @@ self.onmessage = async ({ data }) => {
     const encodeStart = performance.timeOrigin + started;
     const bytes = engine.stage(packet);
     const encodeMs = performance.now() - started;
-    await storeWorkspace(bytes, slot);
+    await storeWorkspace(bytes, slot, library);
     engine.accept();
     self.postMessage({ id, bytes: download ? bytes : null,
       metrics: timings ? { encodeMs, encodeStart, encodeEnd: encodeStart + encodeMs,
