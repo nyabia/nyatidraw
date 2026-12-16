@@ -50,20 +50,8 @@ const TOOLS: [(ToolCommand, &str, IconName, &str, &str); 14] = [
         "B",
         "연필 (B) · 필압으로 연필선 그리기",
     ),
-    (
-        ToolCommand::Select(DrawingTool::Pen),
-        "펜",
-        IconName::PenTool,
-        "B",
-        "펜 (B) · 단단한 선 그리기",
-    ),
-    (
-        ToolCommand::Select(DrawingTool::Brush),
-        "브러시",
-        IconName::Paintbrush,
-        "B",
-        "브러시 (B) · 채색 또는 부드러운 음영",
-    ),
+    crate::quick_tools::TOOLS[0],
+    crate::quick_tools::TOOLS[1],
     (
         ToolCommand::SelectSmudge,
         "문지르기",
@@ -71,20 +59,8 @@ const TOOLS: [(ToolCommand, &str, IconName, &str, &str); 14] = [
         "R",
         "문지르기 (R) · 레이어의 색 밀기 · R로 흐리기 전환",
     ),
-    (
-        ToolCommand::Select(DrawingTool::Eraser),
-        "지우개",
-        IconName::Eraser,
-        "E",
-        "지우개 (E) · 현재 레이어 지우기",
-    ),
-    (
-        ToolCommand::Select(DrawingTool::Fill),
-        "채우기",
-        IconName::PaintBucket,
-        "F",
-        "채우기 (F) · 연결된 영역 채우기",
-    ),
+    crate::quick_tools::TOOLS[2],
+    crate::quick_tools::TOOLS[3],
     (
         ToolCommand::Select(DrawingTool::Gradient),
         "그라데이션",
@@ -92,13 +68,7 @@ const TOOLS: [(ToolCommand, &str, IconName, &str, &str); 14] = [
         "F",
         "그라데이션 (F) · 끌어서 색 연결",
     ),
-    (
-        ToolCommand::Select(DrawingTool::Eyedropper),
-        "스포이트",
-        IconName::Pipette,
-        "C",
-        "스포이트 (C) · 그림에서 색 채취",
-    ),
+    crate::quick_tools::TOOLS[4],
 ];
 
 pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {

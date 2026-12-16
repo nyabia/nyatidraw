@@ -8,6 +8,7 @@ mod dock;
 mod panels;
 mod pen_scroll;
 mod preferences;
+mod quick_tools;
 mod theme;
 mod touch_regions;
 mod work_menu;
@@ -134,6 +135,7 @@ pub trait EditorHost {
     /// Replaces the protected touch regions for the just-painted editor workspace.
     /// Bounds are clipped, window-local logical pixels with exclusive right/bottom edges.
     fn protected_touch_bounds(&self, _window: &Window, _bounds: &[Bounds<Pixels>]) {}
+    fn quick_tool_bounds(&self, _bounds: &[Bounds<Pixels>]) {}
     fn close_screen(&self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
         None
     }
@@ -162,6 +164,7 @@ pub struct EditorView {
     compact_panels: dock::CompactPanels,
     compact_workspace: bool,
     compact_page: compact_workspace::Page,
+    quick_tools_open: bool,
     canvas_drawn: bool,
     touch_regions: Rc<std::cell::RefCell<touch_regions::TouchRegions>>,
     pen_scroll_targets: std::cell::RefCell<std::collections::HashMap<ElementId, PenScrollTarget>>,
@@ -189,6 +192,7 @@ impl EditorView {
             compact_panels: dock::CompactPanels::default(),
             compact_workspace: false,
             compact_page: compact_workspace::Page::Canvas,
+            quick_tools_open: false,
             canvas_drawn: false,
             touch_regions: Default::default(),
             pen_scroll_targets: Default::default(),
@@ -705,6 +709,9 @@ impl Focusable for EditorView {
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(screen) = self.host.close_screen(window, cx) {
+            self.touch_regions
+                .borrow_mut()
+                .clear_quick(self.host.as_ref());
             self.host.document_canvas_visible(false);
             return self.pen_frame(div().size_full().child(screen));
         }
@@ -726,6 +733,7 @@ impl Render for EditorView {
             self.dismissed = None;
             self.pending_dock_resize = None;
             self.compact_page = compact_workspace::Page::Canvas;
+            self.quick_tools_open = false;
         }
         self.poll_dock_resize();
         self.poll_page_result(window, cx);
@@ -748,6 +756,9 @@ impl Render for EditorView {
         }
         self.compact_dock =
             !self.compact_workspace && width < self.dock_min_width(state.dock.root(), false);
+        if !self.show_quick_tools() {
+            self.quick_tools_open = false;
+        }
         self.canvas_drawn = false;
         if self.dismissed != state.edit.error {
             self.dismissed = None;

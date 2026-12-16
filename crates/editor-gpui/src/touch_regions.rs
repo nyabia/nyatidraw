@@ -5,25 +5,40 @@ use std::{cell::RefCell, panic::Location};
 pub(super) struct TouchRegions {
     painted: Vec<Bounds<Pixels>>,
     published: Vec<Bounds<Pixels>>,
+    quick_painted: Vec<Bounds<Pixels>>,
+    quick_published: Vec<Bounds<Pixels>>,
     viewport: Option<(Size<Pixels>, f32)>,
     visible: Option<Bounds<Pixels>>,
     notice: Option<Bounds<Pixels>>,
 }
 
 impl TouchRegions {
+    pub(super) fn clear_quick(&mut self, host: &dyn EditorHost) {
+        if !self.quick_published.is_empty() {
+            self.quick_published.clear();
+            host.quick_tool_bounds(&[]);
+        }
+        self.quick_painted.clear();
+    }
+
     fn publish(&mut self, host: &dyn EditorHost, window: &Window) {
         if let Some(notice) = self.notice {
-            for index in (0..self.painted.len()).rev() {
-                let bounds = self.painted[index];
-                let covered = bounds.intersect(&notice);
-                if !covered.is_empty() {
-                    self.painted.swap_remove(index);
-                    self.painted
-                        .extend(uncovered(bounds, covered).filter(|part| !part.is_empty()));
+            for regions in [&mut self.painted, &mut self.quick_painted] {
+                for index in (0..regions.len()).rev() {
+                    let bounds = regions[index];
+                    let covered = bounds.intersect(&notice);
+                    if !covered.is_empty() {
+                        regions.swap_remove(index);
+                        regions.extend(uncovered(bounds, covered).filter(|part| !part.is_empty()));
+                    }
                 }
             }
         }
         let viewport = Some((window.viewport_size(), window.scale_factor()));
+        if self.quick_painted != self.quick_published || self.viewport != viewport {
+            std::mem::swap(&mut self.quick_painted, &mut self.quick_published);
+            host.quick_tool_bounds(&self.quick_published);
+        }
         if self.painted != self.published || self.viewport != viewport {
             self.viewport = viewport;
             std::mem::swap(&mut self.painted, &mut self.published);
@@ -60,6 +75,7 @@ enum Role {
         regions: Rc<RefCell<TouchRegions>>,
     },
     Protected(Rc<RefCell<TouchRegions>>),
+    QuickTool(Rc<RefCell<TouchRegions>>),
     Notice(Rc<RefCell<TouchRegions>>),
     Menu(Rc<dyn EditorHost>),
     PenFrame(PenScroll),
@@ -120,6 +136,10 @@ impl EditorView {
             return child;
         }
         geometry(child, Role::Menu(self.host.clone())).into_any_element()
+    }
+
+    pub(super) fn protect_canvas_control(&self, child: impl IntoElement) -> AnyElement {
+        geometry(child, Role::QuickTool(self.touch_regions.clone())).into_any_element()
     }
 
     pub(super) fn protect_panel_touch(
@@ -220,6 +240,7 @@ impl Element for TouchGeometry {
                 {
                     let mut regions = regions.borrow_mut();
                     regions.painted.clear();
+                    regions.quick_painted.clear();
                     regions.notice = None;
                     regions.visible = enabled.then(|| window.fully_visible_bounds());
                 }
@@ -230,7 +251,8 @@ impl Element for TouchGeometry {
                 host.paint_menu_bounds(bounds.intersect(&window.content_mask().bounds));
                 self.child.paint(window, cx);
             }
-            role @ (Role::Protected(regions) | Role::Notice(regions)) => {
+            role
+            @ (Role::Protected(regions) | Role::QuickTool(regions) | Role::Notice(regions)) => {
                 {
                     let mut regions = regions.borrow_mut();
                     if let Some(visible) = regions.visible {
@@ -238,10 +260,11 @@ impl Element for TouchGeometry {
                             .intersect(&window.content_mask().bounds)
                             .intersect(&visible);
                         if !clipped.is_empty() {
-                            if matches!(role, Role::Protected(_)) {
-                                regions.painted.push(clipped);
-                            } else {
-                                regions.notice = Some(clipped);
+                            match role {
+                                Role::Protected(_) => regions.painted.push(clipped),
+                                Role::QuickTool(_) => regions.quick_painted.push(clipped),
+                                Role::Notice(_) => regions.notice = Some(clipped),
+                                _ => unreachable!(),
                             }
                         }
                     }

@@ -150,7 +150,8 @@ impl Item {
 
 impl EditorView {
     pub(crate) fn layer_menu_open(&self) -> bool {
-        self.panels.layer_interaction.menu.is_some()
+        let interaction = &self.panels.layer_interaction;
+        interaction.menu.is_some() || interaction.settings.is_some()
     }
 
     pub(super) fn layer_menu_target(&self) -> Option<LayerTreeNodeId> {
@@ -218,6 +219,15 @@ impl EditorView {
             self.panels.layer_interaction.correction = None;
             self.reveal_layer_correction(cx);
         }
+        let settings = &mut self.panels.layer_interaction.settings;
+        if settings
+            .as_mut()
+            .is_some_and(|settings| !std::mem::take(&mut settings.anchored))
+        {
+            *settings = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
         if !std::mem::take(&mut self.panels.layer_interaction.menu.as_mut()?.anchored) {
             self.dismiss_layer_menu(false, window, cx);
             return None;
@@ -257,6 +267,14 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = event.keystroke.key.as_str();
+        if self.panels.layer_interaction.settings.is_some() {
+            if key == "escape" {
+                self.panels.layer_interaction.settings = None;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return true;
+        }
         if let Some(menu) = &self.panels.layer_interaction.menu {
             if key == "escape" {
                 self.dismiss_layer_menu(true, window, cx);

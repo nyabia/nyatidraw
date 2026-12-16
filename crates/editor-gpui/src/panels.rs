@@ -844,9 +844,13 @@ fn panel_with_layout(
             .when(!horizontal_rail, |d| d.w_full().flex_col())
             .when(
                 horizontal_rail
-                    || (!narrow_rail && matches!(kind, PanelKind::Layers | PanelKind::Navigator)),
+                    || kind == PanelKind::Layers
+                    || (!narrow_rail && kind == PanelKind::Navigator),
                 |d| d.h_full(),
             )
+            .when(kind == PanelKind::Layers, |d| {
+                d.w_full().min_h_0().min_w_0()
+            })
             .when(horizontal_rail, |d| d.items_center())
             .p(px(layout.padding))
             .text_sm()
@@ -920,6 +924,68 @@ fn panel_icon_button(button: Button, label: &'static str, glyph: IconName) -> Bu
 }
 
 fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
+    const TOUCH: f32 = 44.;
+    const SWATCH: f32 = 40.;
+    const BUTTON_GAP: f32 = 2.;
+    const SLOT_WIDTH: f32 = SWATCH + BUTTON_GAP + TOUCH;
+    const GRID_GAP: f32 = 4.;
+    const PICKER_GAP: f32 = 6.;
+    const PREVIEW_HEIGHT: f32 = 30.;
+    const VALUE_STRIP_WIDTH: f32 = 24.;
+
+    fn contains(node: &DockNode, kind: PanelKind) -> bool {
+        match node {
+            DockNode::Panel(panel) => *panel == kind,
+            DockNode::Tabs { panels, .. } => panels.contains(&kind),
+            DockNode::Split { first, second, .. } => {
+                contains(first, kind) || contains(second, kind)
+            }
+        }
+    }
+
+    fn palette_on_left(mut node: &DockNode) -> bool {
+        while let DockNode::Split {
+            axis,
+            first,
+            second,
+            ..
+        } = node
+        {
+            let color_first = contains(first, PanelKind::Color);
+            let (color_side, other_side) = if color_first {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            if contains(other_side, PanelKind::Canvas) {
+                return *axis != DockAxis::Horizontal || !color_first;
+            }
+            node = color_side;
+        }
+        true
+    }
+
+    let color_chip = |color: [u8; 4], selected: bool| {
+        div()
+            .relative()
+            .size_full()
+            .rounded_sm()
+            .overflow_hidden()
+            .when(color[3] != 255, |d| d.child(checkerboard()))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if selected {
+                        white()
+                    } else {
+                        rgb(0x555555).into()
+                    })
+                    .bg(rgba(u32::from_be_bytes(color))),
+            )
+    };
     let can_pick = ui
         .view
         .host
@@ -930,56 +996,87 @@ fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
     palette.observe(&p.recent_colors);
     let slots = palette.slots;
     let rail = !quick && is_panel_rail(ui);
-    let swatch_height = if ui.view.compact_workspace { 28. } else { 22. };
+    let full = !quick && !rail;
+    let count = slots.iter().flatten().count();
     let mut recent = if rail {
         panel_rail(ui)
-    } else {
+    } else if quick {
         row()
             .gap(px(3.))
             .flex_shrink_0()
-            .when(quick, |d| {
-                d.flex_nowrap().h(px(22.)).w(px(237.)).max_w_full()
-            })
-            .when(!quick, |d| d.w_full())
+            .flex_nowrap()
+            .h(px(22.))
+            .w(px(237.))
+            .max_w_full()
+    } else {
+        div().flex().items_start().gap(px(GRID_GAP))
     };
+    let mut focused_slot = None;
+    let mut visible_index = 0;
     for (index, slot_color) in slots.into_iter().enumerate() {
-        if rail && slot_color.is_none() {
+        if !quick && slot_color.is_none() {
             continue;
         }
         let slot = div()
             .id(("palette-slot", index))
-            .group("palette-slot")
-            .relative()
-            .when(quick, |d| d.flex_1().min_w_0().h_full())
-            .when(rail, |d| d.size(px(PANEL_RAIL_CONTROL)).flex_shrink_0())
-            .when(!quick && !rail, |d| {
-                d.w(px(swatch_height)).h(px(swatch_height)).flex_shrink_0()
+            .when(quick, |d| {
+                d.group("palette-slot").flex_1().min_w_0().h_full()
             })
-            .rounded_sm()
-            .border_1()
-            .border_color(rgb(0x444444))
-            .bg(rgb(0x505050));
+            .when(rail, |d| d.size(px(PANEL_RAIL_CONTROL)).flex_shrink_0())
+            .when(full, |d| {
+                d.flex()
+                    .gap(px(BUTTON_GAP))
+                    .w(px(SLOT_WIDTH))
+                    .h(px(TOUCH))
+                    .flex_shrink_0()
+            })
+            .when(!full, |d| {
+                d.relative()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(0x444444))
+                    .bg(rgb(0x505050))
+            });
         let Some(entry) = slot_color else {
             recent = recent.child(slot);
             continue;
         };
         let color = entry.color;
         let label = format!("#{:08X}", u32::from_be_bytes(color));
+        let focus = full.then(|| {
+            ui.window
+                .use_keyed_state(("palette-control-focus", index), ui.cx, |_, cx| {
+                    [cx.focus_handle(), cx.focus_handle()]
+                })
+        });
+        let focus = focus.as_ref().map(|focus| focus.read(ui.cx));
+        if focus.is_some_and(|handles| handles.iter().any(|h| h.is_focused(ui.window))) {
+            focused_slot = Some(visible_index);
+        }
+        visible_index += 1;
         let swatch = compact_ghost_button(("recent-color", index))
             .tooltip(label.clone())
             .accessibility_label(label)
             .disabled(!can_pick)
-            .size_full()
             .p_0()
-            .child(
-                div()
-                    .size_full()
-                    .rounded_sm()
-                    .when(color == p.brush_color, |d| {
-                        d.border_1().border_color(white())
-                    })
-                    .bg(rgba(u32::from_be_bytes(color))),
-            )
+            .when_some(focus, |b, [swatch, _]| b.track_focus(swatch))
+            .when(full, |b| {
+                b.w(px(SWATCH))
+                    .h(px(TOUCH))
+                    .flex_shrink_0()
+                    .child(color_chip(color, color == p.brush_color))
+            })
+            .when(!full, |b| {
+                b.size_full().child(
+                    div()
+                        .size_full()
+                        .rounded_sm()
+                        .when(color == p.brush_color, |d| {
+                            d.border_1().border_color(white())
+                        })
+                        .bg(rgba(u32::from_be_bytes(color))),
+                )
+            })
             .on_click(ui.cx.listener(move |view, _, window, cx| {
                 window.focus(&view.focus, cx);
                 view.send(EditorCommand::Tool(ToolCommand::SetColor(color)), cx)
@@ -1004,39 +1101,63 @@ fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
         } else {
             "색상 고정"
         };
-        let pin = div()
-            .absolute()
-            .occlude()
-            .right_0()
-            .top_0()
-            .size(px(12.))
-            .when(!pinned, |d| {
-                d.opacity(0.).group_hover("palette-slot", |s| s.opacity(1.))
+        let pin = compact_button("pin-color")
+            .p_0()
+            .tooltip(pin_label)
+            .when_some(focus, |b, [_, pin]| b.track_focus(pin))
+            .when(full, |b| {
+                b.w(px(TOUCH))
+                    .h(px(TOUCH))
+                    .flex_shrink_0()
+                    .selected(pinned)
+                    .toggled(pinned)
+                    .when(pinned, |button| {
+                        button
+                            .bg(rgb(theme::ACTIVE_PANEL))
+                            .border_color(rgb(theme::ACTIVE_TAB_LINE))
+                    })
+                    .accessibility_label(format!("{pin_label} #{:08X}", u32::from_be_bytes(color)))
+                    .child(icon(IconName::Pin).size(px(20.)))
             })
-            .child(
-                compact_button("pin-color")
-                    .size_full()
-                    .p_0()
-                    .tooltip(pin_label)
+            .when(quick, |b| {
+                b.size_full()
                     .accessibility_label(pin_label)
                     .child(icon(IconName::Pin).size(px(10.)))
-                    .on_click(ui.cx.listener(move |v, _, window, cx| {
-                        cx.stop_propagation();
-                        let Some(mut next) = v.panels.palette.clone() else {
-                            return;
-                        };
-                        let Some(pins) = next.toggle_pin(index, color) else {
-                            return;
-                        };
-                        match v.host.save_palette_pins(pins) {
-                            Ok(()) => v.panels.palette = Some(next),
-                            Err(message) => v.notice = Some(message),
-                        }
-                        window.focus(&v.focus, cx);
-                        cx.notify();
-                    })),
-            );
-        recent = recent.child(slot.child(swatch).child(pin));
+            })
+            .on_click(ui.cx.listener(move |v, _, window, cx| {
+                cx.stop_propagation();
+                let Some(mut next) = v.panels.palette.clone() else {
+                    return;
+                };
+                let Some(pins) = next.toggle_pin(index, color) else {
+                    return;
+                };
+                match v.host.save_palette_pins(pins) {
+                    Ok(()) => v.panels.palette = Some(next),
+                    Err(message) => v.notice = Some(message),
+                }
+                window.focus(&v.focus, cx);
+                cx.notify();
+            }));
+        let slot = slot.child(swatch);
+        recent = if quick {
+            recent.child(
+                slot.child(
+                    div()
+                        .absolute()
+                        .occlude()
+                        .right_0()
+                        .top_0()
+                        .size(px(12.))
+                        .when(!pinned, |d| {
+                            d.opacity(0.).group_hover("palette-slot", |s| s.opacity(1.))
+                        })
+                        .child(pin),
+                ),
+            )
+        } else {
+            recent.child(slot.child(pin))
+        };
     }
     if quick {
         let chip = |color: [u8; 4]| {
@@ -1117,13 +1238,136 @@ fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
             );
         panel_rail(ui).child(swap).child(recent)
     } else {
-        column()
-            .w_full()
-            .gap(px(6.))
-            .when(can_pick && ui.panel_width >= 72., |el| {
-                el.child(ui.view.color_wheel(p.brush_color, ui.cx))
-            })
-            .child(recent)
+        let (width, height) = if ui.view.compact_workspace {
+            ui.view
+                .wheel
+                .panel_size()
+                .map_or((ui.panel_width, ui.panel_height - 88.), |size| {
+                    (size.width - 16., size.height - 16.)
+                })
+        } else {
+            (ui.panel_width, ui.panel_height)
+        };
+        let show_wheel = can_pick && width >= 72.;
+        let edge = |width: f32, height: f32| {
+            (width - VALUE_STRIP_WIDTH)
+                .min(height - PREVIEW_HEIGHT - PICKER_GAP)
+                .clamp(48., 210.)
+                .floor()
+        };
+        let side_edge = edge(width - SLOT_WIDTH - PICKER_GAP, height);
+        let bottom_edge = edge(
+            width,
+            height - if count > 0 { TOUCH + PICKER_GAP } else { 0. },
+        );
+        let side = show_wheel
+            && count > 0
+            && height >= 2. * TOUCH + GRID_GAP
+            && side_edge >= 72.
+            && (side_edge >= 112. || side_edge >= bottom_edge);
+        let edge = if side { side_edge } else { bottom_edge };
+        let (wheel, live_color, picker_width) = if show_wheel {
+            let (wheel, live_color) = ui.view.color_wheel(p.brush_color, edge, ui.cx);
+            (Some(wheel), live_color, edge + VALUE_STRIP_WIDTH)
+        } else {
+            (None, p.brush_color, width.min(210.))
+        };
+        let picker = column()
+            .w(px(picker_width))
+            .flex_shrink_0()
+            .gap(px(PICKER_GAP))
+            .child(
+                div()
+                    .id("current-color")
+                    .role(Role::Group)
+                    .aria_label(format!("현재 색상 #{:08X}", u32::from_be_bytes(live_color)))
+                    .h(px(PREVIEW_HEIGHT))
+                    .w_full()
+                    .child(color_chip(live_color, false)),
+            )
+            .children(wheel);
+        if count == 0 {
+            return column().w_full().items_center().child(picker);
+        }
+
+        let recents = recent
+            .id("recent-colors")
+            .role(Role::Group)
+            .aria_label("최근 색상")
+            .flex_shrink_0();
+        let slots_in_width = |width: f32| ((width + GRID_GAP) / (SLOT_WIDTH + GRID_GAP)) as usize;
+        let rows_in_height = |height: f32| ((height + GRID_GAP) / (TOUCH + GRID_GAP)) as usize;
+        let scroll = |ui: &mut PanelUi, key: &'static str| {
+            let scroll = ui.view.pen_scroll_target(key);
+            let previous = ui.window.use_keyed_state(
+                ("recent-colors-focused-slot", usize::from(side)),
+                ui.cx,
+                |_, _| std::cell::Cell::new(None),
+            );
+            if previous.read(ui.cx).replace(focused_slot) != focused_slot
+                && let Some(index) = focused_slot
+            {
+                scroll.handle().scroll_to_item(index);
+            }
+            scroll
+        };
+        if side {
+            let rows = rows_in_height(height);
+            let columns = count
+                .div_ceil(rows)
+                .min(slots_in_width(width - picker_width - PICKER_GAP));
+            let recents = recents
+                .w(px(columns as f32 * (SLOT_WIDTH + GRID_GAP) - GRID_GAP))
+                .flex_wrap();
+            let recents = if count > columns * rows {
+                let scroll = scroll(ui, "recent-colors-vertical");
+                scroll.vertical(
+                    recents
+                        .h(px(rows as f32 * (TOUCH + GRID_GAP) - GRID_GAP))
+                        .overflow_y_scroll()
+                        .track_scroll(scroll.handle()),
+                )
+            } else {
+                recents.into_any_element()
+            };
+            let layout = div()
+                .flex()
+                .w_full()
+                .items_start()
+                .justify_center()
+                .gap(px(PICKER_GAP));
+            if ui.view.compact_workspace || palette_on_left(p.dock.root()) {
+                layout.child(recents).child(picker)
+            } else {
+                layout.child(picker).child(recents)
+            }
+        } else {
+            let height = height
+                - PREVIEW_HEIGHT
+                - PICKER_GAP
+                - if show_wheel { edge + PICKER_GAP } else { 0. };
+            let recents = recents.w_full();
+            let recents = if count <= slots_in_width(width) * rows_in_height(height) {
+                recents.flex_wrap().justify_center().into_any_element()
+            } else {
+                let scroll = scroll(ui, "recent-colors-horizontal");
+                crate::touch_regions::pen_scroll(
+                    recents
+                        .h(px(TOUCH))
+                        .flex_nowrap()
+                        .overflow_x_scroll()
+                        .track_scroll(scroll.handle()),
+                    &scroll,
+                    crate::PenScrollAxis::Horizontal,
+                )
+            };
+            column()
+                .w_full()
+                .items_center()
+                .gap(px(PICKER_GAP))
+                .child(picker)
+                .child(recents)
+        }
     }
 }
 

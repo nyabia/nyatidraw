@@ -25,6 +25,8 @@ let downloadExpiry;
 let previousBounds = "";
 let previousModal = "";
 let viewportBox = [0, 0, 0, 0];
+let quickTools = [];
+let menuBounds;
 
 export function position_canvas(x, y, width, height) {
   const css = `left:${x}px;top:${y}px;width:${Math.max(0, width)}px;height:${Math.max(0, height)}px`;
@@ -33,6 +35,7 @@ export function position_canvas(x, y, width, height) {
     document.body.style.setProperty("--drawing-top", `${y}px`);
     viewportBox = [x, y, width, height];
     previousBounds = css;
+    updateCanvasClip();
   }
 }
 
@@ -207,15 +210,40 @@ export function canvas_dock_drag(active) {
     slot.querySelector("canvas")?.dispatchEvent(new Event("nyati-hide-canvas"));
   }
   slot.toggleAttribute("data-dock-drag", active);
-  if (!active && slot.style.clipPath) slot.style.clipPath = "";
+  if (!active && menuBounds) {
+    menuBounds = undefined;
+    updateCanvasClip();
+  }
 }
 
 export function clip_for_menu(x, y, width, height) {
+  menuBounds = [x, y, x + width, y + height];
+  updateCanvasClip();
+}
+
+export function clip_for_quick_tools(edges) {
+  quickTools = Array.from(edges);
+  updateCanvasClip();
+}
+
+// GPUI paints controls below the WebGPU drawing surface. Clip both paint and
+// pointer hits, using window-local CSS pixels instead of the canvas bitmap size.
+function updateCanvasClip() {
   const [sx, sy, w, h] = viewportBox;
-  const l = Math.max(0, x - sx), t = Math.max(0, y - sy);
-  const r = Math.min(w, x + width - sx), b = Math.min(h, y + height - sy);
-  const clip = r <= l || b <= t ? "" :
-    `polygon(evenodd, 0 0,100% 0,100% 100%,0 100%,0 0,${l}px ${t}px,${l}px ${b}px,${r}px ${b}px,${r}px ${t}px,${l}px ${t}px)`;
+  const edges = menuBounds ?? quickTools;
+  let holes = "";
+  for (let i = 0; i < edges.length; i += 4) {
+    const l = Math.max(0, edges[i] - sx), t = Math.max(0, edges[i + 1] - sy);
+    const r = Math.min(w, edges[i + 2] - sx), b = Math.min(h, edges[i + 3] - sy);
+    if (r <= l || b <= t) continue;
+    if (menuBounds || Math.abs(r - l - (b - t)) > 1) {
+      holes += `M${l} ${t}H${r}V${b}H${l}Z`;
+    } else {
+      const radius = (r - l) / 2, y = (t + b) / 2;
+      holes += `M${l} ${y}A${radius} ${radius} 0 1 0 ${r} ${y}A${radius} ${radius} 0 1 0 ${l} ${y}Z`;
+    }
+  }
+  const clip = holes ? `path(evenodd, "M0 0H${w}V${h}H0Z${holes}")` : "";
   if (slot.style.clipPath !== clip) slot.style.clipPath = clip;
 }
 

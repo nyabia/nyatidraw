@@ -135,13 +135,17 @@ impl EditorView {
         workspace
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         window.focus(&focus, cx)
                     })
-                    .child(self.host.canvas(window, cx)),
+                    .child(self.host.canvas(window, cx))
+                    .when(self.show_quick_tools(), |canvas| {
+                        canvas.child(self.quick_tools(cx))
+                    }),
             )
             .into_any_element()
     }

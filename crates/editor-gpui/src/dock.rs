@@ -58,6 +58,7 @@ impl PanelLayout {
 fn minimum_panel_height(panel: PanelKind) -> f32 {
     match panel {
         PanelKind::Canvas => 96.,
+        PanelKind::Layers => 112.,
         PanelKind::Brush => 52.,
         _ => 48.,
     }
@@ -768,11 +769,9 @@ impl EditorView {
                 d.child(self.wheel.measure_panel())
             })
             .child(panel);
-        let body = if !strip
-            && matches!(
-                kind,
-                PanelKind::Canvas | PanelKind::Layers | PanelKind::Navigator
-            ) {
+        let body = if kind == PanelKind::Layers {
+            body.overflow_hidden().into_any_element()
+        } else if !strip && matches!(kind, PanelKind::Canvas | PanelKind::Navigator) {
             body.into_any_element()
         } else {
             let key = if horizontal_rail {

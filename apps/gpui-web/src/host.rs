@@ -35,6 +35,7 @@ extern "C" {
     fn canvas_dock_drag(active: bool);
     fn clip_for_menu(x: f32, y: f32, width: f32, height: f32);
     fn publish_protected_touch_bounds(width: f32, height: f32, edges: &[f32]);
+    fn clip_for_quick_tools(edges: &[f32]);
     fn install_pen_scroll(handler: &JsValue);
     fn panel_visible(key: &str) -> bool;
     fn add_canvas_preset(
@@ -99,6 +100,16 @@ struct WebHost {
     editor: Rc<BrowserEditor>,
     navigator: RefCell<Option<(Arc<str>, ImageSource)>>,
     pen_scroll: PenScroll,
+}
+
+fn panel_edges(bounds: &[Bounds<Pixels>]) -> Vec<f32> {
+    bounds
+        .iter()
+        .flat_map(|bounds| {
+            let end = bounds.bottom_right();
+            [bounds.origin.x, bounds.origin.y, end.x, end.y].map(f32::from)
+        })
+        .collect()
 }
 
 impl EditorHost for WebHost {
@@ -244,14 +255,10 @@ impl EditorHost for WebHost {
     }
     fn protected_touch_bounds(&self, window: &Window, bounds: &[Bounds<Pixels>]) {
         let size = window.viewport_size();
-        let edges: Vec<_> = bounds
-            .iter()
-            .flat_map(|bounds| {
-                let end = bounds.bottom_right();
-                [bounds.origin.x, bounds.origin.y, end.x, end.y].map(f32::from)
-            })
-            .collect();
-        publish_protected_touch_bounds(size.width.into(), size.height.into(), &edges);
+        publish_protected_touch_bounds(size.width.into(), size.height.into(), &panel_edges(bounds));
+    }
+    fn quick_tool_bounds(&self, bounds: &[Bounds<Pixels>]) {
+        clip_for_quick_tools(&panel_edges(bounds));
     }
     fn new_canvas_spec(&self) -> CanvasSpec {
         CanvasSpec {

@@ -1,5 +1,8 @@
 use super::*;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::{
+    menu::{DropdownMenu, PopupMenuItem},
+    popover::Popover,
+};
 
 mod appearance;
 mod menu;
@@ -13,6 +16,13 @@ pub(super) struct LayerInteraction {
     menu: Option<menu::LayerMenu>,
     rename: Option<LayerRename>,
     correction: Option<LayerId>,
+    settings: Option<LayerSettings>,
+    short_panel: Option<bool>,
+}
+
+struct LayerSettings {
+    node: LayerTreeNodeId,
+    anchored: bool,
 }
 
 #[derive(Clone)]
@@ -362,6 +372,123 @@ fn action_face(button: Button) -> Button {
         .border_color(rgb(theme::DIALOG_BUTTON_BORDER))
 }
 
+fn short_header_button(
+    button: Button,
+    glyph: IconName,
+    label: &'static str,
+    compact: bool,
+) -> Button {
+    action_face(button)
+        .w(px(if compact { 40. } else { 32. }))
+        .when(compact, |b| b.min_h(px(36.)))
+        .p_0()
+        .flex_shrink_0()
+        .accessibility_label(label)
+        .tooltip(label)
+        .child(icon(glyph).size_4())
+}
+
+fn layer_settings(ui: &mut PanelUi, p: &UiProjection, layer: &LayerProjection) -> Popover {
+    let node = layer.id;
+    let open = ui
+        .view
+        .panels
+        .layer_interaction
+        .settings
+        .as_mut()
+        .is_some_and(|settings| {
+            settings.anchored = settings.node == node;
+            settings.anchored
+        });
+    let view = ui.cx.weak_entity();
+    let trigger = short_header_button(
+        compact_button("layer-settings-button"),
+        IconName::Blend,
+        "레이어 설정",
+        ui.view.compact_workspace,
+    );
+    Popover::new("layer-settings")
+        .anchor(Anchor::TopRight)
+        .trigger(trigger)
+        .open(open)
+        .on_open_change(move |open, _, cx| {
+            let _ = view.update(cx, |view, cx| {
+                view.panels.layer_interaction.settings = open.then_some(LayerSettings {
+                    node,
+                    anchored: false,
+                });
+                cx.notify();
+            });
+        })
+        .p_0()
+        .when(open, |popover| {
+            let viewport = ui.window.viewport_size();
+            let width = px(ui.panel_width).min((viewport.width - px(16.)).max(px(1.)));
+            let controls = style_controls(ui, p, layer).flex_shrink_0();
+            let scroll = ui.view.pen_scroll_target("layer-settings-scroll");
+            let surface = div()
+                .id("layer-settings-scroll")
+                .w(width)
+                .max_h((viewport.height - px(24.)).max(px(1.)))
+                .overflow_y_scroll()
+                .track_scroll(scroll.handle())
+                .p_1()
+                .text_sm()
+                .child(controls);
+            popover.child(
+                ui.view
+                    .measure_menu_surface(ui.view.pen_native(scroll.vertical(surface))),
+            )
+        })
+}
+
+fn layer_controls(
+    ui: &mut PanelUi,
+    p: &UiProjection,
+    selected: Option<LayerTreeNodeId>,
+    short: bool,
+) -> Div {
+    let compact = ui.view.compact_workspace;
+    let layer = p.layers.iter().find(|l| Some(l.id) == selected);
+    let actions = [
+        ("레이어 추가", IconName::Plus, LayerCommand::AddRaster),
+        ("그룹 추가", IconName::Folder, LayerCommand::AddGroup),
+        (
+            "흰 배경",
+            IconName::Square,
+            LayerCommand::AddWhiteBackground,
+        ),
+    ];
+    let enabled = !busy(p);
+    let icon_faces = short && ui.panel_width < 260.;
+    let mut add = row()
+        .when(icon_faces, |r| r.justify_between())
+        .children(actions.map(|(label, glyph, cmd)| {
+            let command = EditorCommand::Layer(cmd);
+            if icon_faces {
+                short_header_button(
+                    ui.command_button(label, command, enabled),
+                    glyph,
+                    label,
+                    compact,
+                )
+            } else {
+                action_face(ui.button(label, command, false, enabled))
+                    .flex_grow(1.)
+                    .when(compact, |button| button.min_h(px(36.)))
+            }
+        }));
+    let style = if short {
+        if let Some(layer) = layer {
+            add = add.child(layer_settings(ui, p, layer));
+        }
+        None
+    } else {
+        layer.map(|layer| style_controls(ui, p, layer))
+    };
+    column().gap_1().flex_shrink_0().child(add).children(style)
+}
+
 pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let enabled = !busy(p);
     if ui.view.panels.last_active_layer != p.active_layer {
@@ -384,41 +511,61 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let selected = selected_layer(ui.view, p);
     let rail = is_panel_rail(ui);
     let inline = ui.panel_width >= LAYER_INLINE_WIDTH;
-    let compact = ui.view.compact_workspace;
-    let mut controls = column().gap_1();
-    if !rail {
-        controls = controls.child(
-            row().children(
-                [
-                    ("레이어 추가", LayerCommand::AddRaster),
-                    ("그룹 추가", LayerCommand::AddGroup),
-                    ("흰 배경", LayerCommand::AddWhiteBackground),
-                ]
-                .map(|(label, cmd)| {
-                    action_face(ui.button(label, EditorCommand::Layer(cmd), false, enabled))
-                        .flex_grow(1.)
-                        .when(compact, |button| button.min_h(px(36.)))
-                }),
-            ),
-        );
-        if let Some(layer) = p.layers.iter().find(|l| Some(l.id) == selected) {
-            controls = controls.child(style_controls(ui, p, layer));
-        }
+    let min_inline_height = px(if ui.panel_width < 240. { 420. } else { 340. });
+    let short = ui
+        .view
+        .panels
+        .layer_interaction
+        .short_panel
+        .unwrap_or(px(ui.panel_height) < min_inline_height);
+    let panel = if rail {
+        panel_rail(ui).child(
+            panel_icon_button(
+                ui.command_button(
+                    "add-layer-rail",
+                    EditorCommand::Layer(LayerCommand::AddRaster),
+                    enabled,
+                ),
+                "레이어 추가",
+                IconName::Plus,
+            )
+            .flex_shrink_0(),
+        )
+    } else {
+        let view = ui.cx.weak_entity();
+        column()
+            .gap_1()
+            .child(layer_controls(ui, p, selected, short))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let measured = bounds.size.height < min_inline_height;
+                        if short != measured {
+                            window.defer(cx, move |_, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    view.panels.layer_interaction.short_panel = Some(measured);
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
     }
+    .relative()
+    .size_full()
+    .min_w_0()
+    .min_h_0()
+    .overflow_hidden();
     let mut hidden_below = None;
     let based_on = p.revision;
     let rows = &mut ui.view.panels.layer_interaction.rows;
     rows.values_mut().for_each(|row| row.rendered = false);
     let mut list = if rail {
-        panel_rail(ui).child(panel_icon_button(
-            ui.command_button(
-                "add-layer-rail",
-                EditorCommand::Layer(LayerCommand::AddRaster),
-                enabled,
-            ),
-            "레이어 추가",
-            IconName::Plus,
-        ))
+        panel_rail(ui)
     } else {
         column().gap_1()
     }
@@ -797,32 +944,30 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
         .layer_interaction
         .rows
         .retain(|_, row| row.rendered);
-    if rail {
-        return panel_rail(ui).child(list);
-    }
-    let mut panel = column().size_full().min_h_0().gap_1();
-    let min_pinned_height = if ui.panel_width < 240. { 420. } else { 340. };
-    if ui.panel_height >= min_pinned_height {
-        panel = panel.child(controls.flex_shrink_0());
+    let horizontal = ui.horizontal_rail;
+    let scroll = ui.view.pen_scroll_target(match (rail, horizontal) {
+        (true, true) => "layer-rail-x",
+        (true, false) => "layer-rail-y",
+        (false, _) => "layer-list",
+    });
+    let port = div()
+        .id("layer-list")
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden()
+        .track_scroll(scroll.handle())
+        .child(list);
+    let port = if horizontal {
+        crate::touch_regions::pen_scroll(
+            port.h_full().flex().items_center().overflow_x_scroll(),
+            &scroll,
+            crate::PenScrollAxis::Horizontal,
+        )
     } else {
-        list = column()
-            .gap_1()
-            .child(controls)
-            .child(list)
-            .id("layer-stack");
-    }
-    let scroll = ui.view.pen_scroll_target("layer-list");
-    panel.child(
-        scroll.vertical(
-            div()
-                .id("layer-list")
-                .flex_1()
-                .min_h(px(42.))
-                .overflow_y_scroll()
-                .track_scroll(scroll.handle())
-                .child(list),
-        ),
-    )
+        scroll.vertical(port.w_full().overflow_y_scroll())
+    };
+    panel.child(port)
 }
 
 fn style_controls(ui: &mut PanelUi, p: &UiProjection, l: &LayerProjection) -> Div {

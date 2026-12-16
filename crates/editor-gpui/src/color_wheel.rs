@@ -8,15 +8,22 @@ enum Axis {
     Value,
 }
 
+#[derive(Clone, Copy)]
+struct ColorDrag {
+    axis: Axis,
+    area: Bounds<Pixels>,
+    before: [f32; 3],
+}
+
 pub(super) struct Wheel {
     hue: f32,
     saturation: f32,
     value: f32,
     authority: Option<[u8; 4]>,
-    drag: Option<(Axis, [f32; 3])>,
+    drag: Option<ColorDrag>,
     focus: [FocusHandle; 3],
     ring: ImageSource,
-    panel_edge: Rc<Cell<f32>>,
+    panel_size: Rc<Cell<Option<Size<f32>>>>,
 }
 
 impl Wheel {
@@ -32,7 +39,7 @@ impl Wheel {
             authority: None,
             drag: None,
             focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            panel_edge: Rc::new(Cell::new(136.)),
+            panel_size: Rc::default(),
             ring: ImageSource::Image(Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 include_bytes!("../assets/hue-ring.png").to_vec(),
@@ -40,15 +47,16 @@ impl Wheel {
         }
     }
 
+    pub(super) fn panel_size(&self) -> Option<Size<f32>> {
+        self.panel_size.get()
+    }
+
     pub(super) fn measure_panel(&self) -> AnyElement {
-        let edge = self.panel_edge.clone();
+        let panel_size = self.panel_size.clone();
         canvas(
             move |bounds, window, _| {
-                let available = (f32::from(bounds.size.height) - 52.)
-                    .min(f32::from(bounds.size.width) - 40.)
-                    .clamp(48., 210.)
-                    .floor();
-                if edge.replace(available) != available {
+                let measured = Some(bounds.size.map(f32::from));
+                if panel_size.replace(measured) != measured {
                     window.refresh();
                 }
             },
@@ -59,6 +67,7 @@ impl Wheel {
         .size_full()
         .into_any_element()
     }
+
     pub(super) fn cancel(&mut self) {
         self.authority = None;
         self.drag = None;
@@ -101,32 +110,51 @@ impl Wheel {
         })
     }
 
-    fn sample(&mut self, axis: Axis, p: Point<Pixels>, area: Bounds<Pixels>, begin: bool) -> bool {
-        if area.size.width <= px(0.) || area.size.height <= px(0.) {
+    fn begin_drag(&mut self, axis: Axis, p: Point<Pixels>, area: Bounds<Pixels>) -> bool {
+        if self.drag.is_some() || area.size.width <= px(0.) || area.size.height <= px(0.) {
             return false;
         }
-        let offset = p - area.origin;
-        let x = offset.x / area.size.width;
-        let y = offset.y / area.size.height;
-        if begin {
-            if self.drag.is_some()
-                || (axis == Axis::Hue && !(0.37..=0.5).contains(&(x - 0.5).hypot(y - 0.5)))
-            {
+        if axis == Axis::Hue {
+            let offset = p - area.center();
+            let radius = (offset.x / area.size.width).hypot(offset.y / area.size.height);
+            if !(0.37..=0.5).contains(&radius) {
                 return false;
             }
-            self.drag = Some((axis, [self.hue, self.saturation, self.value]));
-        } else if !self.drag.is_some_and(|(active, _)| active == axis) {
-            return false;
         }
-        match axis {
-            Axis::Hue => self.hue = ((x - 0.5).atan2(0.5 - y) / TAU).rem_euclid(1.),
+        let drag = ColorDrag {
+            axis,
+            area,
+            before: [self.hue, self.saturation, self.value],
+        };
+        self.drag = Some(drag);
+        self.sample(drag, p);
+        true
+    }
+
+    fn cancel_drag(&mut self) -> bool {
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        [self.hue, self.saturation, self.value] = drag.before;
+        true
+    }
+
+    fn sample(&mut self, drag: ColorDrag, p: Point<Pixels>) {
+        let offset = p - drag.area.origin;
+        let x = offset.x / drag.area.size.width;
+        let y = offset.y / drag.area.size.height;
+        match drag.axis {
+            Axis::Hue => {
+                if p != drag.area.center() {
+                    self.hue = ((x - 0.5).atan2(0.5 - y) / TAU).rem_euclid(1.);
+                }
+            }
             Axis::SaturationValue => {
                 self.saturation = x.clamp(0., 1.);
                 self.value = (1. - y).clamp(0., 1.);
             }
             Axis::Value => self.value = (1. - y).clamp(0., 1.),
         }
-        true
     }
 
     fn adjust(&mut self, axis: Axis, key: &str, shift: bool) -> bool {
@@ -177,28 +205,56 @@ impl EditorView {
         cx.notify();
     }
 
-    fn end_color(
-        &mut self,
-        axis: Axis,
-        p: Point<Pixels>,
-        area: Bounds<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.wheel.sample(axis, p, area, false) {
-            self.wheel.drag = None;
-            self.commit_color(cx);
-            cx.stop_propagation();
+    fn color_drag_handlers(&self, cx: &Context<Self>) -> impl FnOnce(&mut Window) + 'static {
+        let dragging = self.wheel.drag.is_some();
+        let reset = cx.listener(|view, _: &MouseDownEvent, _, cx| {
+            if view.wheel.cancel_drag() {
+                cx.notify();
+            }
+        });
+        let motion = cx.listener(|view, e: &MouseMoveEvent, _, cx| {
+            if let Some(drag) = view.wheel.drag {
+                if e.pressed_button == Some(MouseButton::Left) {
+                    view.wheel.sample(drag, e.position);
+                    cx.stop_propagation();
+                } else {
+                    view.wheel.cancel_drag();
+                }
+                cx.notify();
+            }
+        });
+        let release = cx.listener(|view, e: &MouseUpEvent, _, cx| {
+            if let Some(drag) = view.wheel.drag.take() {
+                view.wheel.sample(drag, e.position);
+                view.commit_color(cx);
+                cx.stop_propagation();
+            }
+        });
+        move |window| {
+            // Div move listeners only run while hovered. Register before the press
+            // so even a drag that leaves the picker before repaint stays on its axis.
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                // A cancelled web pen contact may never produce MouseUp.
+                if phase.capture() && e.button == MouseButton::Left {
+                    reset(e, window, cx);
+                }
+            });
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                if phase.capture() && (dragging || e.pressed_button == Some(MouseButton::Left)) {
+                    motion(e, window, cx);
+                }
+            });
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                if phase.capture() && e.button == MouseButton::Left {
+                    release(e, window, cx);
+                }
+            });
         }
     }
 
     fn color_axis(&self, axis: Axis, cx: &Context<Self>) -> Stateful<Div> {
         let bounds = Rc::new(Cell::new(Bounds::default()));
-        let (measure, press, motion, release) = (
-            bounds.clone(),
-            bounds.clone(),
-            bounds.clone(),
-            bounds.clone(),
-        );
+        let measure = bounds.clone();
         let (id, label) = match axis {
             Axis::Hue => ("color-hue", "색조"),
             Axis::SaturationValue => ("color-saturation-value", "채도와 명도"),
@@ -241,10 +297,7 @@ impl EditorView {
                     return;
                 }
                 let key = e.keystroke.key.as_str();
-                if key == "escape"
-                    && let Some((_, before)) = view.wheel.drag.take()
-                {
-                    [view.wheel.hue, view.wheel.saturation, view.wheel.value] = before;
+                if key == "escape" && view.wheel.cancel_drag() {
                     cx.notify();
                     cx.stop_propagation();
                 } else if view.wheel.drag.is_none()
@@ -257,40 +310,28 @@ impl EditorView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, e: &MouseDownEvent, window, cx| {
-                    if view.wheel.sample(axis, e.position, press.get(), true) {
+                    if view.wheel.begin_drag(axis, e.position, bounds.get()) {
                         window.focus(&view.wheel.focus[axis as usize], cx);
                         cx.notify();
                         cx.stop_propagation();
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(move |view, e: &MouseMoveEvent, _, cx| {
-                if e.pressed_button == Some(MouseButton::Left)
-                    && view.wheel.sample(axis, e.position, motion.get(), false)
-                {
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |view, e: &MouseUpEvent, _, cx| {
-                    view.end_color(axis, e.position, release.get(), cx)
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(move |view, e: &MouseUpEvent, _, cx| {
-                    view.end_color(axis, e.position, bounds.get(), cx)
-                }),
-            )
     }
 
-    pub(crate) fn color_wheel(&mut self, color: [u8; 4], cx: &Context<Self>) -> AnyElement {
+    pub(crate) fn color_wheel(
+        &mut self,
+        color: [u8; 4],
+        edge: f32,
+        cx: &Context<Self>,
+    ) -> (AnyElement, [u8; 4]) {
         self.wheel.sync(color);
         let (h, s, v) = (self.wheel.hue, self.wheel.saturation, self.wheel.value);
+        let drag_handlers = self.color_drag_handlers(cx);
         let sample = canvas(
             |_, _, _| {},
             move |b, (), window, _| {
+                drag_handlers(window);
                 let center = b.center();
                 let radius = b.size.width.min(b.size.height) / 2.;
                 let origin = center - point(radius / 2., radius / 2.);
@@ -340,7 +381,7 @@ impl EditorView {
         .absolute()
         .inset_0()
         .size_full();
-        let edge = px(self.wheel.panel_edge.get());
+        let edge = px(edge);
         let hue = self
             .color_axis(Axis::Hue, cx)
             .absolute()
@@ -370,10 +411,12 @@ impl EditorView {
             .child(square);
         let [r, g, b] = Wheel::rgb(h, s, 1.);
         let top = rgba(u32::from_be_bytes([r, g, b, 255]));
+        let gap = px(6.);
+        let strip_width = px(18.);
         let strip = self
             .color_axis(Axis::Value, cx)
             .relative()
-            .w(px(18.))
+            .w(strip_width)
             .h(edge)
             .flex_shrink_0()
             .border_1()
@@ -394,15 +437,16 @@ impl EditorView {
                     .border_color(black())
                     .bg(white()),
             );
-        div()
+        let wheel = div()
             .flex()
-            .justify_center()
-            .gap(px(6.))
-            .w_full()
+            .gap(gap)
+            .w(edge + gap + strip_width)
             .h(edge)
             .flex_shrink_0()
             .child(self.pen_native(picker))
             .child(self.pen_native(strip))
-            .into_any_element()
+            .into_any_element();
+        let [r, g, b] = Wheel::rgb(h, s, v);
+        (wheel, [r, g, b, color[3]])
     }
 }
