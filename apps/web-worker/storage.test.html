@@ -60,6 +60,15 @@ try {
   const [first] = await recentProjects(primary);
   await complete("second", primary, 7);
   await complete("third", primary, 8);
+  // A tab opened before deployment must still checkpoint and read its draft.
+  const legacy = await wait(indexedDB.open(hostedDb, 1));
+  try {
+    const oldStore = legacy.transaction("hosted", "readwrite").objectStore("hosted");
+    await wait(oldStore.put({ bytes: bytes(9), savedAt: now }, "legacy-draft"));
+    await assertProject("legacy-draft", 9, "An older tab can no longer save after archiving");
+    const draft = await wait(legacy.transaction("hosted").objectStore("hosted").get("unfinished"));
+    assert(draft.bytes[0] === 3, "The previous editor cannot read a new draft after rollback");
+  } finally { legacy.close(); }
   assert(await loadWorkspace(first.slot) === null, "Pruned completed project is still accessible");
   assert(await loadWorkspace("third") === null, "Retired draft key still loads a completed project");
   await removeHostedWorkspace("third");
