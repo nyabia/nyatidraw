@@ -29,7 +29,7 @@ $package = Join-Path $stage $archiveName
 New-Item -ItemType Directory -Path $package -Force | Out-Null
 $executable = Join-Path $package 'nyatidraw'
 Copy-Item -LiteralPath $sourceExecutable -Destination $executable
-chmod +x -- $executable
+chmod 755 $executable
 if ($LASTEXITCODE -ne 0) { throw 'Could not set NyatiDraw executable permissions.' }
 
 foreach ($name in @('LICENSE-MIT', 'LICENSE-APACHE')) {
