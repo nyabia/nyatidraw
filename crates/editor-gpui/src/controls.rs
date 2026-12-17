@@ -173,7 +173,7 @@ pub(super) fn compact_ghost_button(id: impl Into<ElementId>) -> Button {
 }
 
 pub(super) fn icon_face(button: Button) -> Button {
-    button.ghost().rounded_sm().border_0()
+    button.ghost().rounded(px(4.)).border_0()
 }
 
 pub(super) fn separator(vertical_bar: bool) -> Div {
