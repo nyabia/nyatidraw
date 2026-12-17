@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod artwork;
+mod colors;
 mod layers;
 mod reference;
 mod timeline;
@@ -263,6 +264,13 @@ pub(crate) struct PanelState {
     sliders: BTreeMap<&'static str, SliderControl>,
     fields: BTreeMap<&'static str, TextControl>,
     palette: Option<nyatidraw_editor_ui::palette::Palette>,
+    color_mode: colors::ColorMode,
+    pub(super) color_popup: Option<bool>,
+    color_background: bool,
+    pub(super) palette_menu: Option<usize>,
+    palette_press: Option<usize>,
+    palette_down: Option<usize>,
+    palette_hold: Option<Task<()>>,
     group: Option<GroupId>,
     last_active_layer: Option<LayerId>,
     layer_interaction: layers::LayerInteraction,
@@ -276,6 +284,7 @@ pub(crate) struct PanelState {
     failed_preview: bool,
     preset_management: bool,
     brush_options_open: bool,
+    pub(super) brush_property_open: Option<&'static str>,
     confirm_preset: Option<(BrushPresetName, bool)>,
     selection_radius: Option<u8>,
     pub(super) input_error: Option<String>,
@@ -283,6 +292,8 @@ pub(crate) struct PanelState {
     pub(super) expanded_dock: Option<PanelKind>,
     thumbnails: BTreeMap<Thumbnail, (Arc<str>, Arc<RenderImage>)>,
     frames_collapsed: bool,
+    timeline_fps: bool,
+    timeline_default_ms: Option<u32>,
     timeline_play_requested: bool,
     timeline_close_receipt: Option<(u128, bool)>,
     frames_page: usize,
@@ -530,8 +541,7 @@ impl PanelUi<'_, '_> {
         enabled: bool,
     ) -> Button {
         let label = label.into();
-        self.command_button(label.clone(), command, enabled)
-            .label(label)
+        crate::controls::named_button(self.command_button(label.clone(), command, enabled), label)
             .selected(selected)
     }
 
@@ -644,6 +654,17 @@ impl PanelUi<'_, '_> {
         let slider = Slider::new(&control.state)
             .accessibility_label(label)
             .disabled(!enabled);
+        let inline = matches!(
+            control.binding,
+            EditorCommand::Layer(nyatidraw_api::LayerCommand::SetOpacity { .. })
+        );
+        let track = div()
+            .min_w_0()
+            .px(px(8.))
+            .child(self.view.pen_native(slider));
+        if inline {
+            return row().flex_nowrap().child(track.flex_1()).child(display);
+        }
         column()
             .gap_0()
             .child(
@@ -653,7 +674,7 @@ impl PanelUi<'_, '_> {
                     .child(label)
                     .child(display),
             )
-            .child(self.view.pen_native(slider))
+            .child(track)
     }
 
     fn field(
@@ -898,7 +919,7 @@ pub(crate) fn animation(
 }
 
 const PANEL_RAIL_CONTROL: f32 = 32.;
-const NAVIGATOR_LABEL_WIDTH: f32 = 160.;
+const NAVIGATOR_LABEL_WIDTH: f32 = 200.;
 
 fn is_panel_rail(ui: &PanelUi) -> bool {
     ui.horizontal_rail || ui.narrow_rail
@@ -924,451 +945,7 @@ fn panel_icon_button(button: Button, label: &'static str, glyph: IconName) -> Bu
 }
 
 fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
-    const TOUCH: f32 = 44.;
-    const SWATCH: f32 = 40.;
-    const BUTTON_GAP: f32 = 2.;
-    const SLOT_WIDTH: f32 = SWATCH + BUTTON_GAP + TOUCH;
-    const GRID_GAP: f32 = 4.;
-    const PICKER_GAP: f32 = 6.;
-    const PREVIEW_HEIGHT: f32 = 30.;
-    const VALUE_STRIP_WIDTH: f32 = 24.;
-
-    fn contains(node: &DockNode, kind: PanelKind) -> bool {
-        match node {
-            DockNode::Panel(panel) => *panel == kind,
-            DockNode::Tabs { panels, .. } => panels.contains(&kind),
-            DockNode::Split { first, second, .. } => {
-                contains(first, kind) || contains(second, kind)
-            }
-        }
-    }
-
-    fn palette_on_left(mut node: &DockNode) -> bool {
-        while let DockNode::Split {
-            axis,
-            first,
-            second,
-            ..
-        } = node
-        {
-            let color_first = contains(first, PanelKind::Color);
-            let (color_side, other_side) = if color_first {
-                (first, second)
-            } else {
-                (second, first)
-            };
-            if contains(other_side, PanelKind::Canvas) {
-                return *axis != DockAxis::Horizontal || !color_first;
-            }
-            node = color_side;
-        }
-        true
-    }
-
-    let color_chip = |color: [u8; 4], selected: bool| {
-        div()
-            .relative()
-            .size_full()
-            .rounded_sm()
-            .overflow_hidden()
-            .when(color[3] != 255, |d| d.child(checkerboard()))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if selected {
-                        white()
-                    } else {
-                        rgb(0x555555).into()
-                    })
-                    .bg(rgba(u32::from_be_bytes(color))),
-            )
-    };
-    let can_pick = ui
-        .view
-        .host
-        .supports_command(&EditorCommand::Tool(ToolCommand::SetColor(p.brush_color)));
-    let palette = ui.view.panels.palette.get_or_insert_with(|| {
-        nyatidraw_editor_ui::palette::Palette::new(ui.view.host.palette_pins())
-    });
-    palette.observe(&p.recent_colors);
-    let slots = palette.slots;
-    let rail = !quick && is_panel_rail(ui);
-    let full = !quick && !rail;
-    let count = slots.iter().flatten().count();
-    let mut recent = if rail {
-        panel_rail(ui)
-    } else if quick {
-        row()
-            .gap(px(3.))
-            .flex_shrink_0()
-            .flex_nowrap()
-            .h(px(22.))
-            .w(px(237.))
-            .max_w_full()
-    } else {
-        div().flex().items_start().gap(px(GRID_GAP))
-    };
-    let mut focused_slot = None;
-    let mut visible_index = 0;
-    for (index, slot_color) in slots.into_iter().enumerate() {
-        if !quick && slot_color.is_none() {
-            continue;
-        }
-        let slot = div()
-            .id(("palette-slot", index))
-            .when(quick, |d| {
-                d.group("palette-slot").flex_1().min_w_0().h_full()
-            })
-            .when(rail, |d| d.size(px(PANEL_RAIL_CONTROL)).flex_shrink_0())
-            .when(full, |d| {
-                d.flex()
-                    .gap(px(BUTTON_GAP))
-                    .w(px(SLOT_WIDTH))
-                    .h(px(TOUCH))
-                    .flex_shrink_0()
-            })
-            .when(!full, |d| {
-                d.relative()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(0x444444))
-                    .bg(rgb(0x505050))
-            });
-        let Some(entry) = slot_color else {
-            recent = recent.child(slot);
-            continue;
-        };
-        let color = entry.color;
-        let label = format!("#{:08X}", u32::from_be_bytes(color));
-        let focus = full.then(|| {
-            ui.window
-                .use_keyed_state(("palette-control-focus", index), ui.cx, |_, cx| {
-                    [cx.focus_handle(), cx.focus_handle()]
-                })
-        });
-        let focus = focus.as_ref().map(|focus| focus.read(ui.cx));
-        if focus.is_some_and(|handles| handles.iter().any(|h| h.is_focused(ui.window))) {
-            focused_slot = Some(visible_index);
-        }
-        visible_index += 1;
-        let swatch = compact_ghost_button(("recent-color", index))
-            .tooltip(label.clone())
-            .accessibility_label(label)
-            .disabled(!can_pick)
-            .p_0()
-            .when_some(focus, |b, [swatch, _]| b.track_focus(swatch))
-            .when(full, |b| {
-                b.w(px(SWATCH))
-                    .h(px(TOUCH))
-                    .flex_shrink_0()
-                    .child(color_chip(color, color == p.brush_color))
-            })
-            .when(!full, |b| {
-                b.size_full().child(
-                    div()
-                        .size_full()
-                        .rounded_sm()
-                        .when(color == p.brush_color, |d| {
-                            d.border_1().border_color(white())
-                        })
-                        .bg(rgba(u32::from_be_bytes(color))),
-                )
-            })
-            .on_click(ui.cx.listener(move |view, _, window, cx| {
-                window.focus(&view.focus, cx);
-                view.send(EditorCommand::Tool(ToolCommand::SetColor(color)), cx)
-            }));
-        let pinned = entry.pinned;
-        if rail {
-            recent = recent.child(slot.child(swatch).when(pinned, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .right_0()
-                        .top_0()
-                        .rounded_sm()
-                        .bg(rgb(0x343434))
-                        .child(icon(IconName::Pin).size(px(10.))),
-                )
-            }));
-            continue;
-        }
-        let pin_label = if pinned {
-            "색상 고정 해제"
-        } else {
-            "색상 고정"
-        };
-        let pin = compact_button("pin-color")
-            .p_0()
-            .tooltip(pin_label)
-            .when_some(focus, |b, [_, pin]| b.track_focus(pin))
-            .when(full, |b| {
-                b.w(px(TOUCH))
-                    .h(px(TOUCH))
-                    .flex_shrink_0()
-                    .selected(pinned)
-                    .toggled(pinned)
-                    .when(pinned, |button| {
-                        button
-                            .bg(rgb(theme::ACTIVE_PANEL))
-                            .border_color(rgb(theme::ACTIVE_TAB_LINE))
-                    })
-                    .accessibility_label(format!("{pin_label} #{:08X}", u32::from_be_bytes(color)))
-                    .child(icon(IconName::Pin).size(px(20.)))
-            })
-            .when(quick, |b| {
-                b.size_full()
-                    .accessibility_label(pin_label)
-                    .child(icon(IconName::Pin).size(px(10.)))
-            })
-            .on_click(ui.cx.listener(move |v, _, window, cx| {
-                cx.stop_propagation();
-                let Some(mut next) = v.panels.palette.clone() else {
-                    return;
-                };
-                let Some(pins) = next.toggle_pin(index, color) else {
-                    return;
-                };
-                match v.host.save_palette_pins(pins) {
-                    Ok(()) => v.panels.palette = Some(next),
-                    Err(message) => v.notice = Some(message),
-                }
-                window.focus(&v.focus, cx);
-                cx.notify();
-            }));
-        let slot = slot.child(swatch);
-        recent = if quick {
-            recent.child(
-                slot.child(
-                    div()
-                        .absolute()
-                        .occlude()
-                        .right_0()
-                        .top_0()
-                        .size(px(12.))
-                        .when(!pinned, |d| {
-                            d.opacity(0.).group_hover("palette-slot", |s| s.opacity(1.))
-                        })
-                        .child(pin),
-                ),
-            )
-        } else {
-            recent.child(slot.child(pin))
-        };
-    }
-    if quick {
-        let chip = |color: [u8; 4]| {
-            div()
-                .absolute()
-                .size(px(23.))
-                .rounded_sm()
-                .border_1()
-                .border_color(rgb(0x343434))
-                .bg(rgba(u32::from_be_bytes(color)))
-        };
-        let cmd = EditorCommand::Tool(ToolCommand::SwapColors);
-        let based_on = p.revision;
-        let swap = compact_ghost_button("swap-colors")
-            .w(px(39.))
-            .h(px(30.))
-            .p_0()
-            .accessibility_label("전경/배경 색상 교환")
-            .tooltip("전경/배경 색상 교환 (X)")
-            .disabled(!ui.view.host.supports_command(&cmd))
-            .child(
-                div()
-                    .relative()
-                    .w(px(35.))
-                    .h(px(29.))
-                    .child(chip(p.background_color).right_0().bottom_0())
-                    .child(chip(p.brush_color).left_0().top_0())
-                    .child(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .bottom_0()
-                            .text_size(px(10.))
-                            .line_height(px(11.))
-                            .bg(rgb(0x454545))
-                            .text_color(white())
-                            .child("X"),
-                    ),
-            )
-            .on_click(ui.cx.listener(move |v, _, window, cx| {
-                window.focus(&v.focus, cx);
-                v.send_at(based_on, cmd.clone(), cx);
-            }));
-        row().flex_nowrap().child(swap).child(recent)
-    } else if rail {
-        let color = p.brush_color;
-        let label = format!(
-            "전경색 #{:08X} · 전경/배경 색상 교환 (X)",
-            u32::from_be_bytes(color)
-        );
-        let swap = ui
-            .command_button(
-                "color-rail-foreground",
-                EditorCommand::Tool(ToolCommand::SwapColors),
-                true,
-            )
-            .accessibility_label(label.clone())
-            .tooltip(label)
-            .w(px(PANEL_RAIL_CONTROL))
-            .h(px(PANEL_RAIL_CONTROL))
-            .p_0()
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .rounded_sm()
-                    .overflow_hidden()
-                    .child(checkerboard())
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded_sm()
-                            .border_2()
-                            .border_color(rgb(theme::FOREGROUND))
-                            .bg(rgba(u32::from_be_bytes(color))),
-                    ),
-            );
-        panel_rail(ui).child(swap).child(recent)
-    } else {
-        let (width, height) = if ui.view.compact_workspace {
-            ui.view
-                .wheel
-                .panel_size()
-                .map_or((ui.panel_width, ui.panel_height - 88.), |size| {
-                    (size.width - 16., size.height - 16.)
-                })
-        } else {
-            (ui.panel_width, ui.panel_height)
-        };
-        let show_wheel = can_pick && width >= 72.;
-        let edge = |width: f32, height: f32| {
-            (width - VALUE_STRIP_WIDTH)
-                .min(height - PREVIEW_HEIGHT - PICKER_GAP)
-                .clamp(48., 210.)
-                .floor()
-        };
-        let side_edge = edge(width - SLOT_WIDTH - PICKER_GAP, height);
-        let bottom_edge = edge(
-            width,
-            height - if count > 0 { TOUCH + PICKER_GAP } else { 0. },
-        );
-        let side = show_wheel
-            && count > 0
-            && height >= 2. * TOUCH + GRID_GAP
-            && side_edge >= 72.
-            && (side_edge >= 112. || side_edge >= bottom_edge);
-        let edge = if side { side_edge } else { bottom_edge };
-        let (wheel, live_color, picker_width) = if show_wheel {
-            let (wheel, live_color) = ui.view.color_wheel(p.brush_color, edge, ui.cx);
-            (Some(wheel), live_color, edge + VALUE_STRIP_WIDTH)
-        } else {
-            (None, p.brush_color, width.min(210.))
-        };
-        let picker = column()
-            .w(px(picker_width))
-            .flex_shrink_0()
-            .gap(px(PICKER_GAP))
-            .child(
-                div()
-                    .id("current-color")
-                    .role(Role::Group)
-                    .aria_label(format!("현재 색상 #{:08X}", u32::from_be_bytes(live_color)))
-                    .h(px(PREVIEW_HEIGHT))
-                    .w_full()
-                    .child(color_chip(live_color, false)),
-            )
-            .children(wheel);
-        if count == 0 {
-            return column().w_full().items_center().child(picker);
-        }
-
-        let recents = recent
-            .id("recent-colors")
-            .role(Role::Group)
-            .aria_label("최근 색상")
-            .flex_shrink_0();
-        let slots_in_width = |width: f32| ((width + GRID_GAP) / (SLOT_WIDTH + GRID_GAP)) as usize;
-        let rows_in_height = |height: f32| ((height + GRID_GAP) / (TOUCH + GRID_GAP)) as usize;
-        let scroll = |ui: &mut PanelUi, key: &'static str| {
-            let scroll = ui.view.pen_scroll_target(key);
-            let previous = ui.window.use_keyed_state(
-                ("recent-colors-focused-slot", usize::from(side)),
-                ui.cx,
-                |_, _| std::cell::Cell::new(None),
-            );
-            if previous.read(ui.cx).replace(focused_slot) != focused_slot
-                && let Some(index) = focused_slot
-            {
-                scroll.handle().scroll_to_item(index);
-            }
-            scroll
-        };
-        if side {
-            let rows = rows_in_height(height);
-            let columns = count
-                .div_ceil(rows)
-                .min(slots_in_width(width - picker_width - PICKER_GAP));
-            let recents = recents
-                .w(px(columns as f32 * (SLOT_WIDTH + GRID_GAP) - GRID_GAP))
-                .flex_wrap();
-            let recents = if count > columns * rows {
-                let scroll = scroll(ui, "recent-colors-vertical");
-                scroll.vertical(
-                    recents
-                        .h(px(rows as f32 * (TOUCH + GRID_GAP) - GRID_GAP))
-                        .overflow_y_scroll()
-                        .track_scroll(scroll.handle()),
-                )
-            } else {
-                recents.into_any_element()
-            };
-            let layout = div()
-                .flex()
-                .w_full()
-                .items_start()
-                .justify_center()
-                .gap(px(PICKER_GAP));
-            if ui.view.compact_workspace || palette_on_left(p.dock.root()) {
-                layout.child(recents).child(picker)
-            } else {
-                layout.child(picker).child(recents)
-            }
-        } else {
-            let height = height
-                - PREVIEW_HEIGHT
-                - PICKER_GAP
-                - if show_wheel { edge + PICKER_GAP } else { 0. };
-            let recents = recents.w_full();
-            let recents = if count <= slots_in_width(width) * rows_in_height(height) {
-                recents.flex_wrap().justify_center().into_any_element()
-            } else {
-                let scroll = scroll(ui, "recent-colors-horizontal");
-                crate::touch_regions::pen_scroll(
-                    recents
-                        .h(px(TOUCH))
-                        .flex_nowrap()
-                        .overflow_x_scroll()
-                        .track_scroll(scroll.handle()),
-                    &scroll,
-                    crate::PenScrollAxis::Horizontal,
-                )
-            };
-            column()
-                .w_full()
-                .items_center()
-                .gap(px(PICKER_GAP))
-                .child(picker)
-                .child(recents)
-        }
-    }
+    colors::colors(ui, p, quick)
 }
 
 fn history(ui: &PanelUi, p: &UiProjection) -> Div {
@@ -1392,8 +969,7 @@ fn history(ui: &PanelUi, p: &UiProjection) -> Div {
         controls = controls.child(if rail {
             panel_icon_button(button, label, glyph)
         } else {
-            button
-                .label(label)
+            crate::controls::labeled(button, glyph, label)
                 .when(ui.view.compact_workspace, |b| b.min_h(px(36.)))
         });
     }
@@ -1401,7 +977,13 @@ fn history(ui: &PanelUi, p: &UiProjection) -> Div {
         return controls;
     }
     let h = &p.history;
-    let mut panel = column().child(controls);
+    let mut panel = column().gap(px(5.)).child(controls.justify_center()).child(
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(1.))
+            .bg(rgb(theme::ACTION_SEPARATOR)),
+    );
     let touch_target = |b: Button| b.when(ui.view.compact_workspace, |b| b.min_h(px(36.)));
     let name = |op| match op {
         HistoryOperationLabel::Initial => "보관 시작점",
@@ -1435,10 +1017,21 @@ fn history(ui: &PanelUi, p: &UiProjection) -> Div {
         )));
     }
     for (index, entry) in h.entries.iter().enumerate() {
-        let mut line = row().child(name(entry.operation));
-        if index == h.current {
-            line = line.child(ui.heading("현재"));
-        }
+        let glyph = match entry.operation {
+            HistoryOperationLabel::Initial => IconName::Clock,
+            HistoryOperationLabel::Stroke => IconName::PenTool,
+            HistoryOperationLabel::Structural => IconName::Layers,
+        };
+        let line = row()
+            .w_full()
+            .px_1()
+            .py_1()
+            .gap(px(6.))
+            .child(icon(glyph))
+            .child(name(entry.operation))
+            .when(index == h.current, |d| {
+                d.bg(rgb(theme::ACTIVE_PANEL)).child(ui.heading("현재"))
+            });
         panel = panel.child(line);
     }
     panel.when(h.has_older_entries, |d| {
@@ -1501,15 +1094,12 @@ fn navigator_controls(ui: &PanelUi, p: &UiProjection) -> Div {
             glyph,
         ))
     };
-    let actual = touch_target(
-        viewport_button("navigator-actual-pixels", ViewportCommand::ActualPixels)
-            .label("1:1")
-            .accessibility_label("실제 픽셀 (1:1)")
-            .tooltip("실제 픽셀 (1:1)")
-            .when(rail, |b| {
-                b.w(px(PANEL_RAIL_CONTROL)).h(px(PANEL_RAIL_CONTROL)).p_0()
-            }),
-    );
+    let actual_button = viewport_button("navigator-actual-pixels", ViewportCommand::ActualPixels);
+    let actual = touch_target(if rail {
+        panel_icon_button(actual_button, "실제 픽셀 (1:1)", IconName::Focus)
+    } else {
+        crate::controls::labeled(actual_button, IconName::Focus, "1:1").tooltip("실제 픽셀 (1:1)")
+    });
     let fit = icon(
         "navigator-fit",
         "맞춤",
@@ -1553,6 +1143,7 @@ fn navigator_controls(ui: &PanelUi, p: &UiProjection) -> Div {
     .selected(p.viewport.mirrored_horizontal)
     .toggled(p.viewport.mirrored_horizontal);
     controls
+        .when(!rail, |d| d.w_full().justify_center())
         .flex_shrink_0()
         .child(actual)
         .child(fit)

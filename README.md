@@ -9,7 +9,7 @@ Windows x64 설치판의 최신 버전은
 [홈페이지](https://nyabia.github.io/nyatidraw/)에서 설치 파일을 받을 수 있습니다.
 별도의 [웹 실험판](https://nyabia.github.io/nyatidraw/draw/)도 제공합니다.
 기본 래스터 프레임 애니메이션을 지원합니다.
-Linux/macOS 설치판·고급 텍스처/습식 브러시·벡터 기능은 후속 범위입니다.
+Linux x64와 macOS Apple Silicon은 실험용 압축 파일을 제공합니다. Windows가 주 검증 대상입니다.
 
 Windows와 웹에서 기본 브러시는 중심을 덮고 테두리는 부드럽게 칠하는 단단한 원형입니다. 펜·브러시·지우개는 최대 2000px, 연필은 200px까지 고를 수 있습니다. 소프트 브러시는 필압과 불투명도가 최대일 때 중심이 완전히 덮입니다. `R`로 문지르기와 흐리기를 전환하고, `B`로 그리기 도구에 돌아갑니다. 세부 도구에서는 획 모양을 보고 붓을 고릅니다. 크기 빠른 선택은 도구 속성과 캔버스 사이에 있으며 패널 크기에 맞춰 여러 열이나 가로 한 줄로 바뀝니다.
 
@@ -27,7 +27,7 @@ Windows와 웹에서 기본 브러시는 중심을 덮고 테두리는 부드럽
 - 새 버전을 받으면 오른쪽 위 **저장 후 업데이트 및 재시작**으로 적용하고 현재 그림을 다시 엽니다.
   다운로드 실패 시 기존 앱은 계속 사용할 수 있습니다.
 
-[0.1.35 변경 기록](docs/releases/0.1.35.md): 레이어 목록을 스크롤해도 관리 버튼이 남습니다. 색상 선택기를 벗어나서도 색을 조절할 수 있습니다. 웹판에 모바일 빠른 도구와 연동 사이트의 최근 프로젝트를 추가했습니다. 이전 버전의 변경 사항은 [버전별 기록](docs/releases/)에 있습니다.
+[0.1.36 변경 기록](docs/releases/0.1.36.md)에서 Outlink, 색상·레이어 패널, 타임라인 FPS, 웹 저장 표시 변경을 확인할 수 있습니다. 이전 버전의 변경 사항은 [버전별 기록](docs/releases/)에 있습니다.
 
 애니메이션의 레이어와 프레임을 한 타임라인에서 선택해 편집합니다. [레이어별 애니메이션 사용법](site-docs/src/content/docs/guide/start.md#레이어별-애니메이션)
 
@@ -65,12 +65,18 @@ Web Locks를 지원하는 최신 브라우저가 필요합니다. 데스크톱 �
 
 ## 개발
 
-Windows와 웹 모두 GPUI 편집기 하나만 빌드합니다. Windows에서는 저장소의 Rust 도구 모음과 Visual Studio C++ 빌드 도구를 사용합니다.
+데스크톱과 웹은 같은 GPUI 편집기를 사용합니다. Windows에서는 저장소의 Rust 도구 모음과 Visual Studio C++ 빌드 도구를 사용합니다.
 
 ```powershell
 cargo run --locked -p nyatidraw-desktop
 ./tools/build-dev.ps1
 ```
+
+저장소 루트에서 `cargo run --locked`를 실행하면 편집기가 열립니다. 터미널에서 프로젝트 검사, PNG 내보내기 또는 스프라이트 시트 출력을 하려면 `cargo run --locked -p nyatidraw-cli -- --help`로 명령을 확인하세요. 예를 들어 `cargo run --locked -p nyatidraw-cli -- validate sketch.ntdr`로 저장한 파일을 검사할 수 있습니다. 전체 검사는 `cargo test --workspace`로 실행합니다.
+
+Linux에서도 같은 편집기 실행 명령을 사용합니다. Rust 외에 C/C++ 빌드 도구, pkg-config, GPUI용 그래픽·글꼴·입력 라이브러리, Vulkan 드라이버가 필요합니다. 현재 Linux는 마우스 드로잉과 파일 저장을 확인한 실험 단계입니다. 전용 펜 입력과 시스템 클립보드 교환은 지원하지 않습니다. macOS 실행 경로는 실기 검증 전입니다.
+
+데스크톱 오른쪽 위의 **Outlink**로 같은 네트워크의 태블릿에서 이어 그릴 수 있습니다. 터미널에서는 `nyatidraw outlink sketch.png --no-project`로 PNG만 저장합니다. [연결과 인증서 설정](site-docs/src/content/docs/guide/save.md)을 확인하세요. 개발 중에는 먼저 `pwsh -File tools/build-web.ps1`을 실행한 뒤 데스크톱을 빌드해야 웹 편집기가 포함됩니다.
 
 웹판은 동일한 Rust 뷰를 WebAssembly로 컴파일합니다. LLVM Clang을 준비한 뒤 실행합니다.
 

@@ -1,9 +1,9 @@
+#[cfg(windows)]
 mod backdrop;
 mod close;
 
 use std::{
     cell::{Cell, RefCell},
-    os::windows::process::CommandExt as _,
     path::Path,
     process::{Command, Stdio},
     rc::Rc,
@@ -11,9 +11,13 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncApp, Bounds, Entity, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, px, size,
+    AnyElement, App, AppContext as _, AsyncApp, Bounds, Entity, IntoElement as _, Styled as _,
+    StyledImage as _, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
+};
+#[cfg(windows)]
+use gpui_kit::{
+    InteractiveElement as _, ParentElement as _, Pixels, StatefulInteractiveElement as _, canvas,
+    div,
 };
 use nyatidraw_api::{
     CanvasSpec, EditCommand, EditorCommand, LayerId, ProjectCommand, Revision, TransformCommand,
@@ -21,7 +25,11 @@ use nyatidraw_api::{
 };
 use nyatidraw_editor_gpui::{EditorHost, EditorView, FileAction, PenScroll};
 use nyatidraw_editor_ui::layout_store::PanelHeights;
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+#[cfg(windows)]
 use windows::Win32::{Foundation::HWND, System::Threading::DETACHED_PROCESS};
 
 use crate::{
@@ -38,6 +46,7 @@ pub(crate) fn launch() -> Result<(), String> {
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         let live_ink = LiveInkBridge::with_capacity(512, LayerId(1));
+        #[cfg(windows)]
         crate::updates::initialize(live_ink.clone());
         let legacy_heights = live_ink.enable_layout_persistence();
         let display_id = pointer_display(cx);
@@ -56,7 +65,7 @@ pub(crate) fn launch() -> Result<(), String> {
         };
         let mut startup_error = None;
         let opened = cx.open_window(options, |window, cx| {
-            let host = WindowsHost::new(window, cx, live_ink, legacy_heights);
+            let host = DesktopHost::new(window, cx, live_ink, legacy_heights);
             let content: gpui_kit::AnyView = match host {
                 Ok(host) => Rc::new(host).start(window, cx).into(),
                 Err(reason) => {
@@ -81,6 +90,12 @@ pub(crate) fn launch() -> Result<(), String> {
     error.take().map_or(Ok(()), Err)
 }
 
+#[cfg(unix)]
+fn pointer_display(_: &App) -> Option<gpui_kit::DisplayId> {
+    None
+}
+
+#[cfg(windows)]
 fn pointer_display(cx: &App) -> Option<gpui_kit::DisplayId> {
     use windows::Win32::{
         Foundation::POINT,
@@ -103,13 +118,18 @@ fn pointer_display(cx: &App) -> Option<gpui_kit::DisplayId> {
         .then_some(id)
 }
 
-struct WindowsHost {
+struct DesktopHost {
     ink: LiveInkBridge,
     canvas: DesktopCanvasHandle,
+    #[cfg(windows)]
     _raw_mouse: Option<nyatidraw_input_platform::WindowsRawMouseRegistration>,
+    #[cfg(windows)]
     geometry: Rc<Cell<Option<[f64; 5]>>>,
+    #[cfg(windows)]
     visible: Rc<Cell<bool>>,
+    #[cfg(windows)]
     backdrop: Rc<RefCell<backdrop::Backdrop>>,
+    link: RefCell<Option<Arc<crate::outlink::Link>>>,
     close: RefCell<Option<close::CloseScreen>>,
     dialog: rfd::AsyncFileDialog,
     dialog_open: Rc<Cell<bool>>,
@@ -187,42 +207,56 @@ impl NavigatorImages {
     }
 }
 
-impl WindowsHost {
+impl DesktopHost {
     fn new(
         window: &Window,
         cx: &App,
         ink: LiveInkBridge,
         legacy_heights: Option<PanelHeights>,
     ) -> Result<Self, String> {
-        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)
-            .map_err(|e| e.to_string())?
-            .as_raw()
-        else {
-            return Err("GPUI did not supply a Win32 window".into());
+        #[cfg(windows)]
+        let (canvas, raw_mouse) = {
+            let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)
+                .map_err(|e| e.to_string())?
+                .as_raw()
+            else {
+                return Err("GPUI did not supply a Win32 window".into());
+            };
+            let parent = HWND(handle.hwnd.get() as *mut _);
+            let raw_mouse =
+                nyatidraw_input_platform::WindowsRawMouseRegistration::install_if_absent(
+                    handle.hwnd.get().cast_unsigned(),
+                )
+                .unwrap_or_else(|reason| {
+                    eprintln!(
+                        "desktop-input event=raw-mouse-registration-unavailable reason={reason}"
+                    );
+                    None
+                });
+            let canvas = DesktopCanvasHandle::create(parent, &ink)?;
+            (canvas, raw_mouse)
         };
-        let parent = HWND(handle.hwnd.get() as *mut _);
-        let raw_mouse = nyatidraw_input_platform::WindowsRawMouseRegistration::install_if_absent(
-            handle.hwnd.get().cast_unsigned(),
-        )
-        .unwrap_or_else(|reason| {
-            eprintln!("desktop-input event=raw-mouse-registration-unavailable reason={reason}");
-            None
-        });
-        let canvas = DesktopCanvasHandle::create(parent, &ink)?;
+        #[cfg(unix)]
+        let canvas = DesktopCanvasHandle::create(&ink)?;
         let notify_ink = ink.clone();
         let (palette, pins) = PalettePreferences::open(Arc::new(move || notify_ink.notify_ui()));
         Ok(Self {
             legacy_heights: Cell::new(legacy_heights),
             ink,
             canvas,
+            #[cfg(windows)]
             _raw_mouse: raw_mouse,
+            #[cfg(windows)]
             geometry: Rc::default(),
+            #[cfg(windows)]
             visible: Rc::new(Cell::new(true)),
+            #[cfg(windows)]
             backdrop: Rc::default(),
             close: RefCell::default(),
             dialog: rfd::AsyncFileDialog::new().set_parent(window),
             dialog_open: Rc::default(),
             app: cx.to_async(),
+            link: RefCell::default(),
             navigator: RefCell::default(),
             palette,
             pins: Cell::new(pins),
@@ -244,7 +278,10 @@ impl WindowsHost {
             }
         })
         .detach();
+        #[cfg(windows)]
         self.canvas.start_render_worker();
+        #[cfg(unix)]
+        self.canvas.install_close_handler(window, cx);
         println!("desktop-shell event=gpui-editor-ready");
         editor
     }
@@ -354,9 +391,10 @@ fn launch_drawing(path: &Path, new_canvas: Option<CanvasSpec>) -> Result<(), Str
     let executable = std::env::current_exe()
         .map_err(|error| format!("NyatiDraw 실행 파일을 찾지 못했습니다: {error}"))?;
     let mut command = Command::new(executable);
+    #[cfg(windows)]
+    command.creation_flags(DETACHED_PROCESS.0);
     command
         .arg(path)
-        .creation_flags(DETACHED_PROCESS.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -440,7 +478,35 @@ fn send(ink: &LiveInkBridge, command: EditorCommand) -> Result<(), String> {
         .map_err(|_| "캔버스가 처리 중입니다. 잠시 후 다시 시도하세요.".into())
 }
 
-impl EditorHost for WindowsHost {
+impl EditorHost for DesktopHost {
+    fn supports_outlink(&self) -> bool {
+        true
+    }
+
+    fn start_outlink(&self) -> Result<(), String> {
+        if self.dialog_open.get() {
+            return Err("파일 선택을 먼저 마쳐주세요.".into());
+        }
+        let link = Arc::new(crate::outlink::Link::default());
+        self.canvas.outlink(link.clone())?;
+        *self.link.borrow_mut() = Some(link);
+        Ok(())
+    }
+
+    fn finish_outlink(&self) -> Result<(), String> {
+        if let Some(link) = self.link.borrow().as_ref() {
+            link.stop();
+        }
+        Ok(())
+    }
+
+    fn outlink_view(&self) -> Option<nyatidraw_editor_gpui::OutlinkView> {
+        if !self.ink.is_saving_as() {
+            self.link.borrow_mut().take();
+        }
+        self.link.borrow().as_ref().map(|link| link.view())
+    }
+    #[cfg(windows)]
     fn update_control(&self) -> Option<AnyElement> {
         use crate::updates::Status;
         use gpui_kit::component::{Disableable, Sizable, button::Button};
@@ -535,7 +601,11 @@ impl EditorHost for WindowsHost {
         native.checkerboard = appearance.checkerboard;
         native.solid_rgb = appearance.solid_rgb;
         self.ink.set_workspace_appearance(native);
+        #[cfg(windows)]
         self.backdrop.borrow_mut().invalidate();
+    }
+    fn menus_over_live_canvas(&self) -> bool {
+        cfg!(unix)
     }
     fn canvas_edge_limit(&self) -> Option<u32> {
         Some(wgpu::Limits::default().max_texture_dimension_2d)
@@ -626,6 +696,16 @@ impl EditorHost for WindowsHost {
 
     fn supports_command(&self, command: &EditorCommand) -> bool {
         use nyatidraw_api::HistoryCommand;
+        #[cfg(unix)]
+        {
+            use nyatidraw_api::EditCommand::{CopySelection, CutSelection, PasteSelection};
+            if matches!(
+                command,
+                EditorCommand::Edit(CopySelection | CutSelection | PasteSelection)
+            ) {
+                return false;
+            }
+        }
         let EditorCommand::History(command @ (HistoryCommand::Undo | HistoryCommand::Redo)) =
             command
         else {
@@ -650,9 +730,14 @@ impl EditorHost for WindowsHost {
     }
 
     fn close_screen(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        #[cfg(unix)]
+        if self.ink.close_status() == CloseStatus::Ready {
+            window.defer(cx, |window, _| window.remove_window());
+        }
         self.render_close_screen(window, cx)
     }
 
+    #[cfg(windows)]
     fn canvas(&self, _: &mut Window, _: &mut App) -> AnyElement {
         let control = self.canvas.clone();
         let geometry = self.geometry.clone();
@@ -684,9 +769,8 @@ impl EditorHost for WindowsHost {
                     if !visible.get() {
                         return backdrop
                             .borrow_mut()
-                            .prepaint(bounds, &control, &ink, window, cx);
+                            .prepaint(bounds, &control, &ink, true, window, cx);
                     }
-                    backdrop.borrow_mut().clear(window, cx);
                     let rect = [
                         f64::from(f32::from(bounds.origin.x)),
                         f64::from(f32::from(bounds.origin.y)),
@@ -697,7 +781,9 @@ impl EditorHost for WindowsHost {
                     if geometry.replace(Some(rect)) != Some(rect) {
                         control.set_geometry(rect[0], rect[1], rect[2], rect[3], rect[4]);
                     }
-                    None
+                    backdrop
+                        .borrow_mut()
+                        .prepaint(bounds, &control, &ink, false, window, cx)
                 },
                 backdrop::paint,
             )
@@ -707,6 +793,7 @@ impl EditorHost for WindowsHost {
         .into_any_element()
     }
 
+    #[cfg(windows)]
     fn document_canvas_visible(&self, visible: bool) {
         if self.visible.replace(visible) && !visible {
             self.geometry.set(None);
@@ -714,10 +801,12 @@ impl EditorHost for WindowsHost {
         }
     }
 
+    #[cfg(windows)]
     fn document_canvas_dock_drag(&self, active: bool) {
         self.canvas.set_dock_drag(active);
     }
 
+    #[cfg(windows)]
     #[allow(clippy::cast_possible_truncation)]
     fn protected_touch_bounds(&self, window: &Window, bounds: &[Bounds<Pixels>]) {
         let scale = f64::from(window.scale_factor());
@@ -731,6 +820,19 @@ impl EditorHost for WindowsHost {
             })
             .collect();
         self.canvas.set_protected_touch_bounds(physical);
+    }
+
+    #[cfg(unix)]
+    fn canvas(&self, window: &mut Window, cx: &mut App) -> AnyElement {
+        self.canvas.element(window, cx)
+    }
+    #[cfg(unix)]
+    fn can_file(&self, action: FileAction) -> bool {
+        action != FileAction::CopyPng
+    }
+    #[cfg(unix)]
+    fn document_canvas_visible(&self, visible: bool) {
+        self.canvas.set_visible(visible);
     }
 
     fn navigator_quad(&self) -> Option<[[i32; 2]; 4]> {

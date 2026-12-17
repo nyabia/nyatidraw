@@ -17,10 +17,11 @@ use crate::{
     adapter::WebUiBackend,
     browser,
     model_state::StateOwner,
-    runtime::{Editor, EditorState, RecoveryStatus},
+    runtime::{Editor, EditorState},
 };
 
 pub use crate::browser::{can_start_standalone, host_toolbar_active, install_host_toolbar};
+pub use crate::runtime::RecoveryStatus;
 pub use crate::runtime::{EditorModal, download_recovery_file};
 
 pub struct BrowserEditor {
@@ -200,6 +201,12 @@ impl BrowserEditor {
     pub fn create_document(&self, canvas: CanvasSpec) -> Result<(), String> {
         self.adapter.editor.create_document(canvas)
     }
+    pub fn recent_projects_enabled(&self) -> bool {
+        crate::browser::recent_projects_enabled()
+    }
+    pub fn open_recent_project(&self) {
+        self.adapter.editor.open_recent_project();
+    }
     pub fn open(&self) {
         self.adapter.editor.open();
     }
@@ -238,6 +245,15 @@ impl BrowserEditor {
     }
     pub fn hosted(&self) -> bool {
         browser::is_hosted()
+    }
+    pub fn recovery_status(&self) -> RecoveryStatus {
+        *self.adapter.editor.recovery_status.peek()
+    }
+    pub fn outlink_session(&self) -> bool {
+        browser::is_outlink()
+    }
+    pub fn finish_outlink(&self) {
+        self.adapter.editor.finish_outlink();
     }
     pub fn recovery_description(&self) -> &'static str {
         if browser::recovery_requested() {

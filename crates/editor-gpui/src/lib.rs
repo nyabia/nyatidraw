@@ -5,6 +5,7 @@ mod compact_workspace;
 mod controls;
 mod dialog;
 mod dock;
+mod outlink;
 mod panels;
 mod pen_scroll;
 mod preferences;
@@ -38,7 +39,44 @@ pub enum FileAction {
     ExportSpriteSheet,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrowserSaveStatus {
+    Idle,
+    Pending,
+    Saving,
+    Saved,
+    Failed,
+    Disconnected,
+}
+
+#[derive(Clone, Default)]
+pub struct OutlinkView {
+    pub url: String,
+    pub connected: bool,
+    pub revision: u64,
+    pub image: Option<std::sync::Arc<Image>>,
+    pub warning: Option<String>,
+}
+
 pub trait EditorHost {
+    fn browser_save_status(&self) -> Option<BrowserSaveStatus> {
+        None
+    }
+    fn outlink_session(&self) -> bool {
+        false
+    }
+    fn finish_outlink(&self) -> Result<(), String> {
+        Err("Outlink를 사용할 수 없습니다.".into())
+    }
+    fn start_outlink(&self) -> Result<(), String> {
+        Err("Outlink를 사용할 수 없습니다.".into())
+    }
+    fn supports_outlink(&self) -> bool {
+        false
+    }
+    fn outlink_view(&self) -> Option<OutlinkView> {
+        None
+    }
     fn brush_preview(&self, _snapshot: &UiProjection) -> Result<std::sync::Arc<str>, String> {
         Err("획 미리보기를 사용할 수 없습니다.".into())
     }
@@ -49,6 +87,10 @@ pub trait EditorHost {
         Default::default()
     }
     fn request_frame_thumbnails(&self, _frames: &[FrameId]) {}
+    fn supports_recent_project_picker(&self) -> bool {
+        false
+    }
+    fn open_recent_project_picker(&self) {}
     fn recent_projects(&self) -> Vec<String> {
         Vec::new()
     }
@@ -100,9 +142,6 @@ pub trait EditorHost {
     }
     fn panel_visible(&self, _key: &str) -> bool {
         true
-    }
-    fn supports_compact_workspace(&self) -> bool {
-        false
     }
     fn take_legacy_panel_heights(&self) -> Option<nyatidraw_editor_ui::layout_store::PanelHeights> {
         None
@@ -210,7 +249,8 @@ impl EditorView {
     }
 
     fn blocking_overlay(&self) -> bool {
-        self.page.is_some()
+        self.outlink_locked()
+            || self.page.is_some()
             || self.settings.is_some()
             || self.recent_menu_open()
             || self.layer_menu_open()
@@ -225,6 +265,9 @@ impl EditorView {
     }
 
     fn send_at(&mut self, based_on: Revision, command: EditorCommand, cx: &mut Context<Self>) {
+        if self.outlink_locked() {
+            return;
+        }
         if matches!(command, EditorCommand::Dock(_)) {
             self.panels.expanded_dock = None;
         }
@@ -269,6 +312,15 @@ impl EditorView {
     }
 
     fn file(&mut self, action: FileAction, cx: &mut Context<Self>) {
+        if self.outlink_locked()
+            || (self.host.outlink_session()
+                && matches!(
+                    action,
+                    FileAction::Open | FileAction::New(_) | FileAction::SaveAs
+                ))
+        {
+            return;
+        }
         self.menu = None;
         if !self.host.can_file(action) {
             self.notice = Some("현재 이 작업을 실행할 수 없습니다.".into());
@@ -285,6 +337,15 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.outlink_locked()
+            || (self.host.outlink_session()
+                && matches!(
+                    action,
+                    FileAction::Open | FileAction::New(_) | FileAction::SaveAs
+                ))
+        {
+            return;
+        }
         if let FileAction::New(canvas) = action {
             if self.host.can_file(action) {
                 self.menu = None;
@@ -316,6 +377,7 @@ impl EditorView {
         &mut self,
         kind: PanelKind,
         top_row: bool,
+        vertical: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -325,7 +387,10 @@ impl EditorView {
             .items_center()
             .gap_1()
             .when(top_row, |d| d.flex_shrink_0().whitespace_nowrap())
-            .when(!top_row, |d| d.flex_wrap());
+            .when(!top_row && !vertical, |d| d.flex_wrap())
+            .when(vertical, |d| {
+                d.flex_col().flex_nowrap().w_full().gap(px(3.))
+            });
         match kind {
             PanelKind::CanvasActions => {
                 bar = bar
@@ -383,6 +448,7 @@ impl EditorView {
                     .render(angle, enabled, window, cx);
                 bar = bar
                     .child(format!("{}%", snap.viewport.zoom_ppm / 10_000))
+                    .child(controls::separator(!vertical))
                     .child(self.pen_native(rotation))
                     .child(self.command_button(
                         "0°",
@@ -424,6 +490,11 @@ impl EditorView {
             ("저장", FileAction::Save),
             ("PNG 복사", FileAction::CopyPng),
         ] {
+            if self.host.outlink_session()
+                && matches!(action, FileAction::Open | FileAction::New(_))
+            {
+                continue;
+            }
             let enabled = self.host.can_file(action);
             let button = action_control(label, enabled);
             bar = bar.child(button.when(enabled, |b| {
@@ -432,6 +503,7 @@ impl EditorView {
         }
         let s = self.projection.clone();
         bar = bar
+            .child(controls::separator(true))
             .child(self.command_button(
                 "실행 취소",
                 EditorCommand::History(HistoryCommand::Undo),
@@ -448,7 +520,7 @@ impl EditorView {
             if !self.visible(kind) {
                 continue;
             }
-            let content = self.toolbar(kind, true, window, cx);
+            let content = self.toolbar(kind, true, false, window, cx);
             bar = bar.child(self.top_toolbar_target(kind, content, cx));
         }
         if !s.animation.frames.is_empty() {
@@ -513,6 +585,7 @@ impl EditorView {
                     .flex_shrink_0()
                     .on_click(cx.listener(|v, _, w, cx| v.toggle_work_menu(w, cx))),
             )
+            .child(controls::separator(true))
             .child(touch_regions::pen_scroll(
                 div()
                     .id(scroll_id)
@@ -546,10 +619,18 @@ impl EditorView {
                         .child(label),
                 )
             })
+            .children(self.browser_save_control(cx))
+            .when(self.host.supports_outlink(), |bar| {
+                bar.child(self.start_outlink_button(cx))
+            })
             .children(self.host.update_control())
     }
 
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.outlink_locked() {
+            cx.stop_propagation();
+            return;
+        }
         let key = e.keystroke.key.as_str();
         if self.handle_layer_key(e, window, cx) {
             return;
@@ -708,6 +789,13 @@ impl Focusable for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(screen) = self.outlink_screen(window, cx) {
+            self.touch_regions
+                .borrow_mut()
+                .clear_quick(self.host.as_ref());
+            self.host.document_canvas_visible(false);
+            return self.pen_frame(screen);
+        }
         if let Some(screen) = self.host.close_screen(window, cx) {
             self.touch_regions
                 .borrow_mut()
@@ -738,6 +826,9 @@ impl Render for EditorView {
         self.poll_dock_resize();
         self.poll_page_result(window, cx);
         let (projection, rejected) = self.host.view_update();
+        if self.projection.drawing_tool != projection.drawing_tool {
+            self.panels.brush_property_open = None;
+        }
         self.projection = Rc::new(projection);
         if let Some(reason) = rejected {
             panels::cancel_pending_preview(self);
@@ -749,8 +840,7 @@ impl Render for EditorView {
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
         let height = f32::from(viewport.height);
-        self.compact_workspace = self.host.supports_compact_workspace()
-            && (width < 680. || (width < 1100. && height < 520.));
+        self.compact_workspace = width < 680. || (width < 1100. && height < 520.);
         if !self.compact_workspace {
             self.compact_page = compact_workspace::Page::Canvas;
         }
@@ -813,7 +903,11 @@ impl Render for EditorView {
             && self.page.is_none()
             && self.settings.is_none()
             && !recent_open
-            && (!self.layer_menu_open() || self.host.menus_over_live_canvas());
+            && ((!self.layer_menu_open()
+                && self.panels.color_popup.is_none()
+                && self.panels.palette_menu.is_none()
+                && self.panels.brush_property_open.is_none())
+                || self.host.menus_over_live_canvas());
         self.host.document_canvas_visible(show_canvas);
         self.host
             .document_canvas_dock_drag(cx.has_active_drag() || menu_open);

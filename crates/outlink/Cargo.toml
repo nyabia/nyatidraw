@@ -1,0 +1,18 @@
+[package]
+name = "nyatidraw-outlink"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rcgen = { version = "=0.13.2", features = ["pem"] }
+rustls = { version = "=0.23.43", default-features = false, features = ["std", "ring", "tls12"] }
+ring = "=0.17.14"
+subtle = "=2.6.1"
+qrcode = { version = "=0.14.1", default-features = false }
+png.workspace = true
+httparse = "=1.10.1"
+time = "=0.3.55"
+
+[lints]
+workspace = true

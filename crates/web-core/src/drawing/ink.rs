@@ -100,6 +100,8 @@ impl WebDocument {
     #[must_use]
     pub fn supports_gpu_ink(&self) -> bool {
         !self.brush_settings().mode.is_wet()
+            && (self.tool != crate::WebTool::SoftBrush
+                || self.brush_blend_mode() == nyatidraw_api::LayerBlendMode::Normal)
             && self.raster_target() == RasterEditTarget::Image(self.active_layer())
     }
 

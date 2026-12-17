@@ -14,6 +14,16 @@ extern "C" {
     pub fn background_turn(delay_ms: f64) -> Promise;
     #[wasm_bindgen(js_name = bindCanvas)]
     pub fn bind_canvas(canvas: &HtmlCanvasElement, callback: &Function) -> Function;
+    #[wasm_bindgen(js_name = isOutlink)]
+    pub fn is_outlink() -> bool;
+    #[wasm_bindgen(js_name = outlinkProject)]
+    pub fn outlink_project() -> Promise;
+    #[wasm_bindgen(js_name = outlinkPreview)]
+    pub fn outlink_preview() -> Promise;
+    #[wasm_bindgen(js_name = outlinkStatus)]
+    pub fn outlink_status() -> Promise;
+    #[wasm_bindgen(js_name = outlinkWrite)]
+    pub fn outlink_write(ntdr: &Uint8Array, png: &Uint8Array, finish: bool) -> Promise;
     #[wasm_bindgen(js_name = isHosted)]
     pub fn is_hosted() -> bool;
     #[wasm_bindgen(js_name = embedPrefersHistory)]
@@ -47,8 +57,8 @@ extern "C" {
     ) -> Promise;
     #[wasm_bindgen(js_name = recentProjectsEnabled)]
     pub fn recent_projects_enabled() -> bool;
-    #[wasm_bindgen(js_name = openedRecentProject)]
-    pub fn opened_recent_project() -> bool;
+    #[wasm_bindgen(js_name = openRecentProject)]
+    pub fn open_recent_project() -> Promise;
     #[wasm_bindgen(js_name = setFinalCheckpoint)]
     pub fn set_final_checkpoint(saved: bool);
     #[wasm_bindgen(js_name = recoveryRequested)]

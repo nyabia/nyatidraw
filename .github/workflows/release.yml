@@ -9,24 +9,20 @@ concurrency:
   group: windows-release
   cancel-in-progress: false
 jobs:
-  package:
+  validate:
     if: github.repository == 'nyabia/nyatidraw'
     runs-on: windows-2022
-    timeout-minutes: 60
-    permissions:
-      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     defaults:
       run:
         shell: pwsh
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Resolve release version
+        id: version
         run: |
           if ($env:GITHUB_REF_TYPE -ne 'tag') { throw 'Release requires an existing version tag; select a tag for manual execution.' }
           if ($env:GITHUB_REF_NAME -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Expected a vMAJOR.MINOR.PATCH release tag.' }
@@ -34,33 +30,60 @@ jobs:
           if (!(Test-Path -LiteralPath "docs/releases/$version.md" -PathType Leaf)) { throw 'Missing release notes.' }
           $workspaceVersion = (Select-String '^version = "([^"]+)"$' Cargo.toml).Matches.Groups[1].Value
           if ($version -ne $workspaceVersion) { throw "Tag and workspace version differ: $version / $workspaceVersion" }
-          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
-      - name: Install pinned Rust
-        run: |
-          $version = (Select-String '^channel = "([^"]+)"' rust-toolchain.toml).Matches.Groups[1].Value
-          rustup toolchain install $version --profile minimal --component clippy,rustfmt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+          "version=$version" >> $env:GITHUB_OUTPUT
+  package:
+    needs: validate
+    uses: ./.github/workflows/desktop-build.yml
+    with:
+      release_version: ${{ needs.validate.outputs.version }}
+
+  publish:
+    needs: [validate, package]
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          save-if: false
-      - name: Verify source
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-windows-x64
+          path: target/release-assets
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: target/release-assets
+      - name: Verify Windows checksums and include native archives
         run: |
-          cargo fmt --all -- --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --workspace --all-features --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build
-        run: |
-          ./tools/build-dev.ps1
-      - name: Package installer and update feed
-        run: ./tools/package-release.ps1 -Version $env:RELEASE_VERSION
+          $output = "target/release-assets"
+          $manifest = Join-Path $output 'SHA256SUMS.txt'
+          foreach ($line in (Get-Content -LiteralPath $manifest)) {
+            if ($line -cnotmatch '^([a-f0-9]{64})  ([^\x2F\x5C]+)$') { throw 'Invalid Windows checksum manifest.' }
+            $expected = $Matches[1]
+            $file = Join-Path $output $Matches[2]
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw "Checksum mismatch: $file" }
+          }
+          foreach ($platform in @('linux-x64', 'macos-arm64')) {
+            $archive = Join-Path $output "NyatiDraw-$env:RELEASE_VERSION-$platform-experimental.tar.gz"
+            if (!(Test-Path -LiteralPath $archive -PathType Leaf)) { throw "Missing native archive: $archive" }
+          }
+          Get-ChildItem -LiteralPath $output -File |
+            Where-Object Name -ne 'SHA256SUMS.txt' |
+            Sort-Object Name |
+            ForEach-Object { '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name } |
+            Set-Content -LiteralPath $manifest -Encoding utf8NoBOM
       - name: Upload assets and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $files = Get-ChildItem "target/releases/$env:RELEASE_VERSION" -File | ForEach-Object FullName
+          $files = Get-ChildItem "target/release-assets" -File | ForEach-Object FullName
           if (-not $files) { throw 'No release assets were produced.' }
           $notesFile = "docs/releases/$env:RELEASE_VERSION.md"
           # Keep partially uploaded assets private. Never create a missing tag or overwrite an existing release.

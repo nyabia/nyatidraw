@@ -93,27 +93,32 @@ impl Reference {
 pub(super) fn tabs(ui: &PanelUi) -> Div {
     let rail = is_panel_rail(ui);
     let icon_faces = rail || ui.panel_width < NAVIGATOR_LABEL_WIDTH;
-    let tabs = if rail { panel_rail(ui) } else { row() };
+    let tabs = if rail {
+        panel_rail(ui)
+    } else {
+        row().flex_nowrap().w_full().justify_center()
+    };
+    let tabs = crate::controls::switch_track(tabs);
     tabs.flex_shrink_0().children(
         [
             ("navigator-tab", "내비게이터", IconName::Frame, false),
             ("reference-tab", "참조 이미지", IconName::SquareDashed, true),
         ]
         .map(|(id, label, glyph, show)| {
-            let button = compact_ghost_button(id)
-                .selected(ui.view.panels.reference.show == show)
-                .on_click(ui.cx.listener(move |v, _, window, cx| {
-                    v.panels.reference.show = show;
-                    v.panels.reference.cancel_contact();
-                    window.focus(&v.focus, cx);
-                    cx.notify();
-                }));
+            let button = compact_button(id).on_click(ui.cx.listener(move |v, _, window, cx| {
+                v.panels.reference.show = show;
+                v.panels.reference.cancel_contact();
+                window.focus(&v.focus, cx);
+                cx.notify();
+            }));
             let button = if icon_faces {
                 panel_icon_button(button, label, glyph)
             } else {
-                button.label(label)
+                crate::controls::labeled(button, glyph, label)
             };
-            button.when(ui.view.compact_workspace, |b| b.min_h(px(36.)))
+            crate::controls::segment(button, ui.view.panels.reference.show == show)
+                .when(!rail, |b| b.flex_1().min_w_0())
+                .when(ui.view.compact_workspace, |b| b.min_h(px(36.)))
         }),
     )
 }
@@ -135,7 +140,7 @@ fn open_button(ui: &PanelUi, icon_face: bool) -> Button {
                 b.tooltip(error.clone()).border_color(ui.cx.theme().danger)
             })
     } else {
-        button.label(label)
+        crate::controls::labeled(button, IconName::FolderOpen, label)
     }
 }
 
@@ -154,7 +159,7 @@ fn remove_button(ui: &PanelUi, icon_face: bool) -> Button {
     if icon_face {
         panel_icon_button(button, "참조 이미지 닫기", IconName::X)
     } else {
-        button.label("닫기")
+        crate::controls::labeled(button, IconName::X, "닫기")
     }
 }
 
@@ -306,14 +311,18 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let picker = if icon_faces {
         panel_icon_button(picker, "색 채취", IconName::Pipette)
     } else {
-        picker.label("색 채취")
+        crate::controls::labeled(picker, IconName::Pipette, "색 채취")
     };
     let touch_target = |b: Button| {
         b.when(ui.view.compact_workspace, |b| {
             b.min_h(px(36.)).min_w(px(36.))
         })
     };
-    let mut controls = row().flex_shrink_0().child(touch_target(picker));
+    let mut controls = row()
+        .w_full()
+        .justify_center()
+        .flex_shrink_0()
+        .child(touch_target(picker));
     for (id, label, factor, glyph) in [
         ("reference-fit", "맞춤", 0., IconName::Maximize),
         ("reference-zoom-out", "축소", 0.8, IconName::Minus),
@@ -332,7 +341,7 @@ pub(super) fn panel(ui: &mut PanelUi, p: &UiProjection) -> Div {
         controls = controls.child(touch_target(if icon_faces {
             panel_icon_button(button, label, glyph)
         } else {
-            button.label(label)
+            crate::controls::labeled(button, glyph, label)
         }));
     }
     controls = controls

@@ -111,7 +111,7 @@ SDK와 편집기 간 메시지는 `{channel:"nyatidraw",version:1,session,type,.
 
 - 검증된 `ready.supportsRecovery === true`일 때만 `init` 최상위에 `recoveryKey`를 전달한다. 키는 URL·로그·PNG에 넣지 않는다. 키를 생략하면 항상 새 그림으로 시작한다.
 - NyatiLake처럼 프로토콜을 직접 구현하는 호스트는 `ready.supportsRecentProjects === true`일 때 `init`에 `recoveryKey`와 별개의 `recentKey`를 함께 보낼 수 있다. 같은 형식의 무작위 키를 호스트의 계정·편집기·액션별로 한 번 발급해 다음 작업에도 재사용한다. URL이나 로그인 정보로 만들지 않는다.
-- 미완료 작업이 없고 최근 작업이 있으면 편집기에서 새 그림 또는 최근 프로젝트의 복사본을 고른다. `choosing-project`부터 `project-chosen`까지 호스트는 초기화 제한 시간을 멈춘다. `initialized` 전에는 완료 명령을 보내지 않는다.
+- 미완료 작업이 없으면 바로 새 그림을 연다. 최근 프로젝트의 복사본은 사용자가 메뉴에서 요청할 때만 선택한다. `initialized` 전에는 완료 명령을 보내지 않는다.
 - `recentKey`를 받은 경우에만 마지막 작업 저장과 첨부 성공 확인을 모두 마친 프로젝트를 브라우저에 최대 두 개, 마지막 저장 후 30일간 보관한다. 공간이 부족하면 이전 완료본부터 줄인다. 첨부 성공이 브라우저 저장 성공까지 보장하지 않는다. 작업 바이트는 호스트로 전달하지 않는다.
 - 검증된 `ready.supportsCanvasBackground === true`일 때만 `init.config.canvas.background`를 전달한다. 이전 편집기에는 SDK가 이 옵션을 보내지 않는다.
 - `ready.supportsWebP === true`이면 `init.config.exportFormat: "webp"`로 무손실 WebP(단일 VP8L 청크)를 요청할 수 있다. 생략하면 PNG다. SDK에서 WebP를 명시했는데 편집기가 지원하지 않으면 `ready`가 거부된다. 인코더 오류도 PNG로 대체하지 않는다. `complete.filename`은 새 편집기에서 제공하며 SDK는 검증한 형식으로 파일명을 만든다. PNG 복사·다운로드와 NTDR 작업 파일은 이 옵션의 영향을 받지 않는다.

@@ -1,0 +1,139 @@
+name: Build desktop editions
+on:
+  workflow_call:
+    inputs:
+      release_version:
+        description: Validated version tag, or empty for an ordinary CI build
+        type: string
+        default: ''
+permissions:
+  contents: read
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CC_wasm32_unknown_unknown: clang
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchains
+        run: |
+          $version = (Select-String '^channel = "([^"]+)"' rust-toolchain.toml).Matches.Groups[1].Value
+          rustup toolchain install $version --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install nightly-2026-06-09 --profile minimal --target wasm32-unknown-unknown
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: desktop-web-bundle
+          cache-on-failure: false
+      - name: Install matching Worker bindings tool
+        run: ./tools/setup-worker-ci.ps1
+      - name: Build embedded web editor
+        run: ./tools/build-web.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-web-bundle
+          path: target/gpui-web/release/public/
+          if-no-files-found: error
+          retention-days: 1
+
+  desktop:
+    needs: web
+    name: Desktop (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows-x64
+          - runner: ubuntu-24.04
+            platform: linux-x64
+          - runner: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config clang libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libx11-dev libdbus-1-dev libvulkan-dev
+      - name: Install pinned Rust
+        run: |
+          $version = (Select-String '^channel = "([^"]+)"' rust-toolchain.toml).Matches.Groups[1].Value
+          rustup toolchain install $version --profile minimal --component clippy,rustfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: ${{ matrix.platform }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-web-bundle
+          path: target/gpui-web/release/public
+      - name: Set embedded web editor path
+        run: |
+          $bundle = (Resolve-Path -LiteralPath target/gpui-web/release/public).Path
+          if (!(Test-Path -LiteralPath (Join-Path $bundle 'index.html') -PathType Leaf)) { throw 'Web bundle is missing index.html.' }
+          "NYATIDRAW_WEB_BUNDLE=$bundle" >> $env:GITHUB_ENV
+      - name: Formatting
+        if: runner.os == 'Windows'
+        run: cargo fmt --all -- --check
+      - name: Core artwork, input and recovery tests
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --all-features --locked
+      - name: Clippy
+        if: runner.os == 'Windows'
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Build desktop release app
+        run: ./tools/build-dev.ps1
+      - name: Package Windows installer and update feed
+        if: runner.os == 'Windows' && inputs.release_version != ''
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: ./tools/package-release.ps1 -Version $env:RELEASE_VERSION
+      - name: Package experimental native archive
+        if: runner.os != 'Windows'
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: ./tools/package-native.ps1 -Version $env:RELEASE_VERSION
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os == 'Windows' && inputs.release_version == ''
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: target/release/nyatidraw-gpui-desktop.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os == 'Windows' && inputs.release_version != ''
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            target/releases/${{ inputs.release_version }}/*
+            !target/releases/${{ inputs.release_version }}/stage/**
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os != 'Windows'
+        with:
+          name: native-${{ matrix.platform }}
+          path: target/native-packages/*.tar.gz
+          if-no-files-found: error

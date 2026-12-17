@@ -2,6 +2,11 @@
 
 현재의 우선순위 기준은 [제품 원칙](../../PRODUCT.md), 배포판에서 가능한 동작은 [README](../../README.md)와 [버전별 변경 기록](../releases/)을 따른다. 아래는 alpha.14 작업에서 정한 범위와 당시 검증 결과다.
 
+## 드로잉 후속 검토
+
+- [ ] 보정 기능은 보류한다. 현재 색조·채도·명도 및 밝기·대비로 해결하기 어려운 그림을 먼저 모은 후 [Krita의 보정 필터](https://docs.krita.org/en/reference_manual/filters/adjust.html)를 참고해 레벨과 곡선의 우선순위를 정한다.
+- [ ] [Outlink](../decisions/ADR-0069-outlink.md)로 iPad Safari에서 QR 연결, Apple Pencil 입력, PC PNG 수신을 확인한다.
+
 ## 모바일·태블릿 후속 TODO
 
 - [ ] 선이 짧은 직선으로 꺾여 보이는 경우를 재현한다. 입력 표본·병합 이벤트 간격, 보정 후 좌표와 실제 그려진 획을 대조한 뒤 보정 변경 여부를 정한다.

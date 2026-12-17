@@ -11,7 +11,7 @@ fn check_mark(checked: bool) -> Div {
         .border_color(rgb(if checked {
             theme::ACTIVE_TAB_LINE
         } else {
-            theme::DIALOG_BUTTON_BORDER
+            theme::FIELD_BORDER
         }))
         .bg(rgb(if checked {
             theme::ACTIVE_PANEL
@@ -560,7 +560,7 @@ pub(super) fn popup(
         .rounded_md()
         .overflow_hidden()
         .border_1()
-        .border_color(rgb(theme::DIALOG_BUTTON_BORDER))
+        .border_color(rgb(theme::FIELD_BORDER))
         .bg(rgb(theme::DIALOG_SURFACE))
         .when(viewport.height > px(88.), |popup| {
             popup.child(

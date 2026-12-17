@@ -118,6 +118,10 @@ impl ProjectionState {
         self.current.edit_settings = settings;
     }
 
+    pub fn stage_brush_blend_mode(&mut self, mode: nyatidraw_api::LayerBlendMode) {
+        self.current.brush_blend_mode = mode;
+    }
+
     pub fn stage_brush_settings(&mut self, settings: nyatidraw_api::BrushSettings) {
         self.current.brush_settings = settings;
     }

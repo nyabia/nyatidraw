@@ -20,13 +20,7 @@ const MAX_BYTES: usize = 4096;
 pub(crate) fn settings_path() -> Option<PathBuf> {
     std::env::var_os("NAYATI_LAYOUT_PATH")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("LOCALAPPDATA").map(|base| {
-                PathBuf::from(base)
-                    .join("NyatiDraw")
-                    .join("workspace.layout")
-            })
-        })
+        .or_else(|| application_data().map(|base| base.join("NyatiDraw").join("workspace.layout")))
 }
 
 fn read_heights(path: &Path) -> std::io::Result<Option<[u16; 12]>> {
@@ -311,6 +305,7 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+#[cfg(windows)]
 fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows::{
@@ -336,6 +331,28 @@ fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     .map_err(std::io::Error::other)
 }
 
+#[cfg(unix)]
+pub(crate) fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+pub(crate) fn application_data() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn application_data() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join("Library/Application Support"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn application_data() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

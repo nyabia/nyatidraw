@@ -539,6 +539,7 @@ pub enum ToolCommand {
     SelectSmudge,
     SelectPencilTemplate(PencilTemplate),
     SelectBrushMode(BrushMode),
+    SetBrushBlendMode(LayerBlendMode),
     SelectInkPen,
     SelectEraserTip {
         soft: bool,
@@ -562,6 +563,7 @@ pub enum ToolCommand {
     SetHardnessU16(u16),
     SetSmoothing(u8),
     SetColor([u8; 4]),
+    SetBackgroundColor([u8; 4]),
     SwapColors,
     SetEditSource(EditSource),
     SetEditTolerance(u8),
@@ -912,6 +914,7 @@ pub struct UiProjection {
     pub recent_brush_sizes: Vec<u16>,
     pub brush_opacity_u16: u16,
     pub brush_settings: BrushSettings,
+    pub brush_blend_mode: LayerBlendMode,
     pub brush_presets: Vec<crate::NamedBrushPreset>,
     pub brush_presets_writable: bool,
     /// Straight sRGB8 UI color; alpha is linear. Convert before artwork commands.
@@ -961,6 +964,7 @@ impl UiProjection {
             recent_brush_sizes: Vec::new(),
             brush_opacity_u16: u16::MAX,
             brush_settings: BrushSettings::for_tool(DrawingTool::Pen),
+            brush_blend_mode: LayerBlendMode::Normal,
             brush_presets: Vec::new(),
             brush_presets_writable: true,
             brush_color: [0, 0, 0, 255],

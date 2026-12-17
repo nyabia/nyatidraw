@@ -18,7 +18,11 @@ pub(super) const COMPACT_SHEET: u32 = 0x4b4d51;
 pub(super) const COMPACT_COLOR_BORDER: u32 = 0xcccccc;
 pub(super) const DIALOG_SURFACE: u32 = 0x393939;
 pub(super) const DIALOG_SCRIM: u32 = 0x000000a8;
-pub(super) const DIALOG_BUTTON_BORDER: u32 = 0x989898;
+pub(super) const FIELD_BORDER: u32 = 0x939393;
 pub(super) const DIALOG_CHOICE_BORDER: u32 = ACTIVE_TAB_LINE;
 pub(super) const PREFERENCE_SELECTED: u32 = 0x576a74;
 pub(super) const NOTICE_SURFACE: u32 = 0x502d2d;
+
+pub(super) const ACTION_SEPARATOR: u32 = 0x858585;
+pub(super) const SWITCH_TRACK: u32 = 0x333333;
+pub(super) const SWITCH_THUMB: u32 = 0x486f84;

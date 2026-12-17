@@ -17,7 +17,6 @@ pub(super) struct LayerInteraction {
     rename: Option<LayerRename>,
     correction: Option<LayerId>,
     settings: Option<LayerSettings>,
-    short_panel: Option<bool>,
 }
 
 struct LayerSettings {
@@ -115,6 +114,8 @@ fn target_button_with_focus(
         ),
     };
     let active = p.raster_target == Some(target);
+    let rail = is_panel_rail(ui);
+    let node = layer.id;
     let disabled_mask = matches!(target, RasterEditTarget::Mask { .. })
         && layer.mask.is_some_and(|mask| !mask.enabled);
     compact_ghost_button(label)
@@ -139,6 +140,14 @@ fn target_button_with_focus(
             move |v, _, window, cx| {
                 cx.stop_propagation();
                 window.focus(&focus, cx);
+                if rail && active && v.panels.group.is_none() {
+                    v.panels.layer_interaction.settings = Some(LayerSettings {
+                        node,
+                        anchored: false,
+                    });
+                    cx.notify();
+                    return;
+                }
                 if !active {
                     v.send_at(revision, command.clone(), cx);
                     if v.notice.is_some() {
@@ -364,12 +373,7 @@ fn reorder(
 }
 
 fn action_face(button: Button) -> Button {
-    use gpui_kit::component::button::ButtonVariants;
-    button
-        .secondary()
-        .outline()
-        .h(px(26.))
-        .border_color(rgb(theme::DIALOG_BUTTON_BORDER))
+    crate::controls::icon_face(button).h(px(26.))
 }
 
 fn short_header_button(
@@ -423,7 +427,7 @@ fn layer_settings(ui: &mut PanelUi, p: &UiProjection, layer: &LayerProjection) -
         .p_0()
         .when(open, |popover| {
             let viewport = ui.window.viewport_size();
-            let width = px(ui.panel_width).min((viewport.width - px(16.)).max(px(1.)));
+            let width = px(ui.panel_width.max(260.)).min((viewport.width - px(16.)).max(px(1.)));
             let controls = style_controls(ui, p, layer).flex_shrink_0();
             let scroll = ui.view.pen_scroll_target("layer-settings-scroll");
             let surface = div()
@@ -440,53 +444,6 @@ fn layer_settings(ui: &mut PanelUi, p: &UiProjection, layer: &LayerProjection) -
                     .measure_menu_surface(ui.view.pen_native(scroll.vertical(surface))),
             )
         })
-}
-
-fn layer_controls(
-    ui: &mut PanelUi,
-    p: &UiProjection,
-    selected: Option<LayerTreeNodeId>,
-    short: bool,
-) -> Div {
-    let compact = ui.view.compact_workspace;
-    let layer = p.layers.iter().find(|l| Some(l.id) == selected);
-    let actions = [
-        ("레이어 추가", IconName::Plus, LayerCommand::AddRaster),
-        ("그룹 추가", IconName::Folder, LayerCommand::AddGroup),
-        (
-            "흰 배경",
-            IconName::Square,
-            LayerCommand::AddWhiteBackground,
-        ),
-    ];
-    let enabled = !busy(p);
-    let icon_faces = short && ui.panel_width < 260.;
-    let mut add = row()
-        .when(icon_faces, |r| r.justify_between())
-        .children(actions.map(|(label, glyph, cmd)| {
-            let command = EditorCommand::Layer(cmd);
-            if icon_faces {
-                short_header_button(
-                    ui.command_button(label, command, enabled),
-                    glyph,
-                    label,
-                    compact,
-                )
-            } else {
-                action_face(ui.button(label, command, false, enabled))
-                    .flex_grow(1.)
-                    .when(compact, |button| button.min_h(px(36.)))
-            }
-        }));
-    let style = if short {
-        if let Some(layer) = layer {
-            add = add.child(layer_settings(ui, p, layer));
-        }
-        None
-    } else {
-        layer.map(|layer| style_controls(ui, p, layer))
-    };
-    column().gap_1().flex_shrink_0().child(add).children(style)
 }
 
 pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
@@ -511,49 +468,26 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let selected = selected_layer(ui.view, p);
     let rail = is_panel_rail(ui);
     let inline = ui.panel_width >= LAYER_INLINE_WIDTH;
-    let min_inline_height = px(if ui.panel_width < 240. { 420. } else { 340. });
-    let short = ui
-        .view
-        .panels
-        .layer_interaction
-        .short_panel
-        .unwrap_or(px(ui.panel_height) < min_inline_height);
+    let layer = p.layers.iter().find(|l| Some(l.id) == selected);
     let panel = if rail {
-        panel_rail(ui).child(
-            panel_icon_button(
-                ui.command_button(
-                    "add-layer-rail",
-                    EditorCommand::Layer(LayerCommand::AddRaster),
-                    enabled,
-                ),
-                "레이어 추가",
-                IconName::Plus,
+        panel_rail(ui)
+            .child(
+                panel_icon_button(
+                    ui.command_button(
+                        "add-layer-rail",
+                        EditorCommand::Layer(LayerCommand::AddRaster),
+                        enabled,
+                    ),
+                    "레이어 추가",
+                    IconName::Plus,
+                )
+                .flex_shrink_0(),
             )
-            .flex_shrink_0(),
-        )
+            .children(layer.map(|layer| layer_settings(ui, p, layer)))
     } else {
-        let view = ui.cx.weak_entity();
         column()
             .gap_1()
-            .child(layer_controls(ui, p, selected, short))
-            .child(
-                canvas(
-                    move |bounds, window, cx| {
-                        let measured = bounds.size.height < min_inline_height;
-                        if short != measured {
-                            window.defer(cx, move |_, cx| {
-                                let _ = view.update(cx, |view, cx| {
-                                    view.panels.layer_interaction.short_panel = Some(measured);
-                                    cx.notify();
-                                });
-                            });
-                        }
-                    },
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            )
+            .children(layer.map(|l| style_controls(ui, p, l)))
     }
     .relative()
     .size_full()
@@ -585,15 +519,7 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
             match id {
                 LayerTreeNodeId::Group(group) => {
                     let collapsed = hidden_below.is_some();
-                    let label = format!(
-                        "{} · {}",
-                        layer.name,
-                        if collapsed {
-                            "그룹 펼치기"
-                        } else {
-                            "그룹 접기"
-                        },
-                    );
+                    let label = layer.name.clone();
                     let tile = compact_ghost_button(format!("layer-rail-{id:?}"))
                         .w(px(LAYER_RAIL_TILE))
                         .h(px(LAYER_RAIL_TILE))
@@ -602,6 +528,29 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                         .accessibility_label(label.clone())
                         .tooltip(label)
                         .child(icon(IconName::Folder).size(px(16.)))
+                        .on_click(ui.cx.listener(move |v, _, window, cx| {
+                            window.focus(&v.focus, cx);
+                            if v.panels.group == Some(group) {
+                                v.panels.layer_interaction.settings = Some(LayerSettings {
+                                    node: id,
+                                    anchored: false,
+                                });
+                            } else {
+                                v.panels.group = Some(group);
+                            }
+                            cx.notify();
+                        }));
+                    let expand_label = if collapsed {
+                        "그룹 펼치기"
+                    } else {
+                        "그룹 접기"
+                    };
+                    let expand = compact_ghost_button(format!("layer-rail-expand-{id:?}"))
+                        .w(px(LAYER_RAIL_TILE))
+                        .h(px(18.))
+                        .p_0()
+                        .accessibility_label(expand_label)
+                        .tooltip(expand_label)
                         .child(icon(if collapsed {
                             IconName::ChevronRight
                         } else {
@@ -614,7 +563,7 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
                             }
                             cx.notify();
                         }));
-                    list = list.child(tile);
+                    list = list.child(panel_rail(ui).child(tile).child(expand));
                 }
                 LayerTreeNodeId::Raster(layer_id) => {
                     let focus = ui.view.focus.clone();
@@ -980,11 +929,16 @@ fn style_controls(ui: &mut PanelUi, p: &UiProjection, l: &LayerProjection) -> Di
     let revision = p.revision;
     let enabled = !busy(p);
     let blend = compact_button("blend-mode")
+        .flex_1()
+        .min_w_0()
+        .p_0()
         .child(
             row()
+                .gap_0()
                 .flex_nowrap()
-                .child(name)
-                .child(icon(IconName::ChevronDown)),
+                .min_w_0()
+                .child(div().min_w_0().truncate().child(name))
+                .child(icon(IconName::ChevronDown).size(px(12.))),
         )
         .accessibility_label("합성 모드")
         .disabled(!enabled)
@@ -1010,8 +964,54 @@ fn style_controls(ui: &mut PanelUi, p: &UiProjection, l: &LayerProjection) -> Di
             }
             menu
         });
+    let header = row()
+        .flex_nowrap()
+        .gap(px(2.))
+        .child(div().flex_1().min_w_0().flex().child(blend))
+        .child(appearance::editing_buttons(ui, p, l))
+        .child(
+            action_face(ui.command_button(
+                "white-background",
+                EditorCommand::Layer(LayerCommand::AddWhiteBackground),
+                enabled,
+            ))
+            .w(px(24.))
+            .p_0()
+            .flex_shrink_0()
+            .tooltip("흰 배경")
+            .accessibility_label("흰 배경")
+            .child(appearance::white_background_icon()),
+        )
+        .child(
+            short_header_button(
+                ui.command_button(
+                    "add-layer",
+                    EditorCommand::Layer(LayerCommand::AddRaster),
+                    enabled,
+                ),
+                IconName::Plus,
+                "레이어 추가",
+                false,
+            )
+            .w(px(24.)),
+        )
+        .child(
+            short_header_button(
+                ui.command_button(
+                    "add-group",
+                    EditorCommand::Layer(LayerCommand::AddGroup),
+                    enabled,
+                ),
+                IconName::FolderPlus,
+                "그룹 추가",
+                false,
+            )
+            .w(px(24.)),
+        );
     column()
         .gap_1()
+        .child(header)
+        .child(appearance::style_actions(ui, p, l))
         .child(ui.number_slider(
             "레이어 불투명도",
             NumberTarget::Layer(id),
@@ -1025,24 +1025,6 @@ fn style_controls(ui: &mut PanelUi, p: &UiProjection, l: &LayerProjection) -> Di
                 })
             },
         ))
-        .child(
-            row()
-                .gap(px(8.))
-                .child(blend)
-                .child(appearance::editing_buttons(ui, p, l))
-                .when(matches!(id, LayerTreeNodeId::Group(_)), |d| {
-                    d.child(
-                        action_face(compact_button("return-to-raster"))
-                            .label("그리는 레이어 설정")
-                            .on_click(ui.cx.listener(|v, _, window, cx| {
-                                v.panels.group = None;
-                                window.focus(&v.focus, cx);
-                                cx.notify();
-                            })),
-                    )
-                }),
-        )
-        .child(appearance::style_actions(ui, p, l))
 }
 
 pub(super) fn selected_layer(view: &EditorView, p: &UiProjection) -> Option<LayerTreeNodeId> {

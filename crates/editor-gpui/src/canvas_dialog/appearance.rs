@@ -92,7 +92,7 @@ impl EditorView {
             .items_center()
             .justify_center()
             .border_1()
-            .border_color(rgb(crate::theme::DIALOG_BUTTON_BORDER));
+            .border_color(rgb(crate::theme::FIELD_BORDER));
         let swatch = if busy || appearance.checkerboard {
             swatch.opacity(0.38).child(
                 div()

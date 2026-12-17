@@ -62,6 +62,47 @@ fn frame_edits_preserve_inactive_artwork_and_metadata_or_fail_without_mutation()
     )
     .unwrap();
     let second = copied.active_frame.unwrap();
+    let bulk = prepare_animation_edit(
+        AnimationCommand::SetAllDurations { duration_ms: 83 },
+        &copied.tree,
+        &copied.tiles,
+        copied.timeline.as_ref(),
+        Some(second),
+        copied.active_layer,
+        canvas,
+        1,
+    )
+    .unwrap();
+    assert!(bulk.artwork_changed);
+    assert_eq!(bulk.tree, copied.tree);
+    assert_eq!(bulk.tiles, copied.tiles);
+    assert_eq!(bulk.active_frame, Some(second));
+    assert!(
+        bulk.timeline
+            .as_ref()
+            .unwrap()
+            .frames()
+            .iter()
+            .all(|frame| frame.duration_ms == 83)
+    );
+    let timed = prepare_animation_edit(
+        AnimationCommand::InsertTimed {
+            after: second,
+            duplicate: false,
+            duration_ms: 42,
+        },
+        &bulk.tree,
+        &bulk.tiles,
+        bulk.timeline.as_ref(),
+        Some(second),
+        bulk.active_layer,
+        canvas,
+        1,
+    )
+    .unwrap();
+    assert_eq!(timed.timeline.as_ref().unwrap().frames()[2].duration_ms, 42);
+    assert_eq!(timed.timeline.as_ref().unwrap().frames()[1].duration_ms, 83);
+
     let second_tree =
         active_edit_tree(&copied.tree, copied.timeline.as_ref(), Some(second)).unwrap();
     let copy_layers = raster_layer_ids(&second_tree);
@@ -140,6 +181,12 @@ fn frame_edits_preserve_inactive_artwork_and_metadata_or_fail_without_mutation()
         AnimationCommand::SetDuration {
             frame: first,
             duration_ms: 60_001,
+        },
+        AnimationCommand::SetAllDurations { duration_ms: 0 },
+        AnimationCommand::InsertTimed {
+            after: second,
+            duplicate: true,
+            duration_ms: 60001,
         },
         AnimationCommand::Select(FrameId(u128::MAX)),
         AnimationCommand::Move {

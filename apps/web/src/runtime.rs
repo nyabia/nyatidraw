@@ -24,8 +24,7 @@ mod ink;
 mod recovery_status;
 pub use recovery_status::RecoveryStatus;
 
-const RECOVERY_QUIET_MS: f64 = 600.0;
-const RECOVERY_MAX_WAIT_MS: f64 = 3000.0;
+const RECOVERY_QUIET_MS: f64 = 3000.0;
 const PREVIEW_DELAY_MS: f64 = 200.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +62,26 @@ pub async fn download_recovery_file() -> Result<(), String> {
     };
     browser::download_bytes(&bytes, filename, "application/octet-stream");
     Ok(())
+}
+
+async fn load_outlink_project() -> Result<WebProject, String> {
+    let bytes = JsFuture::from(browser::outlink_project())
+        .await
+        .map_err(|e| browser::error_text(&e))?;
+    let bytes = Uint8Array::new(&bytes);
+    if bytes.length() == 0 {
+        let preview = JsFuture::from(browser::outlink_preview())
+            .await
+            .map_err(|e| browser::error_text(&e))?;
+        let preview = Uint8Array::new(&preview);
+        if preview.length() == 0 {
+            Ok(WebProject::from_document(WebDocument::default()))
+        } else {
+            Ok(WebProject::from_document(decode_png(&preview.to_vec())?))
+        }
+    } else {
+        WebProject::decode_ntdr(&bytes.to_vec())
+    }
 }
 
 fn hosted_project(config: &Array) -> Result<WebProject, String> {
@@ -198,7 +217,6 @@ pub struct Runtime {
     save_running: bool,
     save_pending: bool,
     save_not_before: f64,
-    save_due_by: f64,
     recovery_enabled: bool,
     recovery_checkpoint: Option<RecoveryCheckpoint>,
     download_pending: bool,
@@ -320,17 +338,18 @@ impl Editor {
         if failed {
             self.set_recovery_status(RecoveryStatus::Failed);
         } else if restored {
-            if browser::opened_recent_project() {
-                self.persist_recovery(RecoveryTrigger::Document);
-            } else {
-                self.set_recovery_status(RecoveryStatus::Saved);
-            }
+            self.set_recovery_status(RecoveryStatus::Saved);
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "initialize the editor and recover a connected project before binding input"
+    )]
     pub async fn initialize(&self) -> Result<(), String> {
         let hosted = browser::is_hosted();
-        if !hosted && !browser::can_start_standalone() {
+        let outlink = browser::is_outlink();
+        if !hosted && !outlink && !browser::can_start_standalone() {
             return Err("이 페이지는 호스트 연결 없이 프레임에서 열 수 없습니다.".into());
         }
         let config = if hosted {
@@ -362,7 +381,9 @@ impl Editor {
             Err(error) => return Err(error),
         };
         let restored = recovered.is_some();
-        let mut document = if let Some(project) = recovered {
+        let mut document = if outlink {
+            load_outlink_project().await?
+        } else if let Some(project) = recovered {
             project
         } else if let Some(config) = config.as_ref() {
             hosted_project(config)?
@@ -401,14 +422,19 @@ impl Editor {
         runtime.fit();
         *self.runtime.peek().borrow_mut() = Some(runtime);
         self.bind_canvas_input(&canvas, selected_tool);
-        self.resume_checkpoint(recovery_error.is_some(), restored);
+        self.resume_checkpoint(recovery_error.is_some(), restored || outlink);
         self.ready.set(true);
-        self.report(match (hosted, restored) {
-            (true, true) => "작업 복구 완료 · 완료를 눌러 PNG를 전달하세요",
-            (true, false) => "호스트 연결됨 · 완료를 눌러 PNG를 전달하세요",
-            (false, true) => "작업 복구 완료 · 이 브라우저에 저장됨",
-            (false, false) => "바로 그리세요 · 파일 없이 자동 복구 · PNG 복사로 붙여넣기",
-        });
+        if outlink {
+            self.watch_outlink();
+            self.report("Outlink 연결됨");
+        } else {
+            self.report(match (hosted, restored) {
+                (true, true) => "작업 복구 완료 · 완료를 눌러 PNG를 전달하세요",
+                (true, false) => "호스트 연결됨 · 완료를 눌러 PNG를 전달하세요",
+                (false, true) => "작업 복구 완료",
+                (false, false) => "바로 그리세요 · 파일 없이 자동 복구 · PNG 복사로 붙여넣기",
+            });
+        }
         self.refresh();
         self.redraw();
         if let Some(notice) = import_notice {
@@ -1043,7 +1069,7 @@ impl Editor {
                     runtime.recent_colors.truncate(10);
                 }
                 browser::set_unsaved(true);
-                if runtime.recovery_enabled && !runtime.worker_failed {
+                if browser::is_outlink() || (runtime.recovery_enabled && !runtime.worker_failed) {
                     self.set_recovery_status(RecoveryStatus::Pending);
                 }
             }
@@ -1203,6 +1229,10 @@ impl Editor {
 
     #[allow(clippy::too_many_lines)]
     fn persist_recovery(&self, trigger: RecoveryTrigger) {
+        if browser::is_outlink() {
+            self.queue_outlink(false, false);
+            return;
+        }
         let hosted = browser::is_hosted();
         if trigger != RecoveryTrigger::Complete
             && (*self.integration_busy.peek() || *self.integration_closed.peek())
@@ -1227,14 +1257,11 @@ impl Editor {
                 self.warn(error);
             }
             let now = browser::monotonic_now();
-            if !runtime.save_pending {
-                runtime.save_due_by = now + RECOVERY_MAX_WAIT_MS;
-            }
             let immediate = runtime.download_pending || trigger == RecoveryTrigger::Complete;
             runtime.save_not_before = if immediate {
                 now
             } else {
-                (now + RECOVERY_QUIET_MS).min(runtime.save_due_by)
+                now + RECOVERY_QUIET_MS
             };
             runtime.save_generation += 1;
             if trigger == RecoveryTrigger::Complete {
@@ -1355,7 +1382,174 @@ impl Editor {
         });
     }
 
+    fn watch_outlink(&self) {
+        let editor = self.clone();
+        spawn_local(async move {
+            while !*editor.integration_closed.peek() {
+                let _ = JsFuture::from(browser::background_turn(2000.0)).await;
+                if *editor.integration_closed.peek() {
+                    return;
+                }
+                if *editor.integration_busy.peek() {
+                    continue;
+                }
+                let connected = JsFuture::from(browser::outlink_status())
+                    .await
+                    .ok()
+                    .and_then(|value| value.as_bool())
+                    == Some(true);
+                if !connected
+                    && !*editor.integration_closed.peek()
+                    && !*editor.integration_busy.peek()
+                {
+                    editor.integration_closed.set(true);
+                    editor.warn("Outlink 연결이 종료되었습니다.");
+                    editor.set_recovery_status(RecoveryStatus::Disconnected);
+                    return;
+                }
+            }
+        });
+    }
+
+    pub fn finish_outlink(&self) {
+        self.queue_outlink(true, true);
+    }
+
+    fn queue_outlink(&self, immediate: bool, finish: bool) {
+        if *self.integration_closed.peek() || (finish && *self.integration_busy.peek()) {
+            return;
+        }
+        let cell = self.runtime.peek().clone();
+        {
+            let mut borrow = cell.borrow_mut();
+            let Some(runtime) = borrow.as_mut() else {
+                return;
+            };
+            if immediate
+                && (runtime.document.is_drawing()
+                    || runtime.gesture.is_some()
+                    || runtime.has_edit_draft())
+            {
+                drop(borrow);
+                self.warn("진행 중인 편집을 확정하거나 취소한 뒤 저장해주세요.");
+                return;
+            }
+            if finish {
+                self.integration_busy.set(true);
+                runtime.completion_generation = Some(runtime.save_generation + 1);
+            }
+            browser::set_unsaved(true);
+            runtime.save_generation += 1;
+            runtime.save_pending = true;
+            runtime.save_not_before =
+                browser::monotonic_now() + if immediate { 0.0 } else { RECOVERY_QUIET_MS };
+            self.set_recovery_status(RecoveryStatus::Pending);
+            if runtime.save_running {
+                return;
+            }
+            runtime.save_running = true;
+        }
+        let editor = self.clone();
+        spawn_local(async move {
+            editor.flush_outlink().await;
+        });
+    }
+    async fn flush_outlink(&self) {
+        let editor = self;
+        let cell = self.runtime.peek().clone();
+        loop {
+            let delay = cell.borrow().as_ref().map_or(0.0, |r| {
+                (r.save_not_before - browser::monotonic_now()).max(0.0)
+            });
+            let _ = JsFuture::from(browser::background_turn(delay)).await;
+            if *editor.integration_closed.peek() {
+                return;
+            }
+            let prepared = {
+                let mut borrow = cell.borrow_mut();
+                let Some(runtime) = borrow.as_mut() else {
+                    return;
+                };
+                if browser::monotonic_now() < runtime.save_not_before {
+                    continue;
+                }
+                if runtime.document.is_drawing()
+                    || runtime.gesture.is_some()
+                    || runtime.has_edit_draft()
+                {
+                    runtime.save_running = false;
+                    return;
+                }
+                runtime.save_pending = false;
+                let generation = runtime.save_generation;
+                let finish = runtime.completion_generation.is_some();
+                runtime.document.encode_ntdr().and_then(|ntdr| {
+                    encode_png(&runtime.document).map(|png| (generation, finish, ntdr, png))
+                })
+            };
+            editor.set_recovery_status(RecoveryStatus::Saving);
+            let result = match prepared {
+                Ok((generation, finish, ntdr, png)) => JsFuture::from(browser::outlink_write(
+                    &Uint8Array::from(ntdr.as_slice()),
+                    &Uint8Array::from(png.as_slice()),
+                    finish,
+                ))
+                .await
+                .map(|_| (generation, finish))
+                .map_err(|error| browser::error_text(&error)),
+                Err(error) => Err(error),
+            };
+            let mut borrow = cell.borrow_mut();
+            let Some(runtime) = borrow.as_mut() else {
+                return;
+            };
+            match result {
+                Ok((generation, finish)) => {
+                    let pending = runtime.save_pending;
+                    let current =
+                        generation == runtime.save_generation && !runtime.document.is_drawing();
+                    runtime.save_running = pending;
+                    drop(borrow);
+                    if finish {
+                        editor.integration_busy.set(false);
+                        editor.integration_closed.set(true);
+                        browser::set_unsaved(false);
+                        editor.set_recovery_status(RecoveryStatus::Disconnected);
+                        editor.report("Outlink 저장 및 연결 종료 완료");
+                        return;
+                    }
+                    if pending {
+                        continue;
+                    }
+                    if !*editor.integration_closed.peek() {
+                        if current {
+                            browser::set_unsaved(false);
+                            editor.set_recovery_status(RecoveryStatus::Saved);
+                        } else {
+                            editor.set_recovery_status(RecoveryStatus::Pending);
+                        }
+                    }
+                }
+                Err(error) => {
+                    runtime.save_running = false;
+                    runtime.completion_generation = None;
+                    drop(borrow);
+                    editor.integration_busy.set(false);
+                    if !*editor.integration_closed.peek() {
+                        editor.set_recovery_status(RecoveryStatus::Failed);
+                        editor.warn(format!("Outlink 저장 실패: {error}"));
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     pub fn download_project(&self) {
+        if browser::is_outlink() {
+            self.queue_outlink(true, false);
+            return;
+        }
         let hosted = browser::is_hosted();
         let Some((draft, use_worker)) = self.read(|runtime| {
             (
@@ -1718,10 +1912,37 @@ impl Editor {
     }
 
     pub fn create_document(&self, canvas: CanvasSpec) -> Result<(), String> {
+        if browser::is_outlink() {
+            return Err("Outlink 연결에서는 현재 그림만 편집할 수 있습니다.".into());
+        }
         self.replace(WebProject::new(canvas)?)
     }
 
+    pub fn open_recent_project(&self) {
+        if self.modal.peek().is_some() || !browser::recent_projects_enabled() {
+            return;
+        }
+        let editor = self.clone();
+        browser::set_modal_open(true);
+        spawn_local(async move {
+            let result = JsFuture::from(browser::open_recent_project()).await;
+            browser::set_modal_open(false);
+            match result {
+                Ok(bytes) if bytes.is_null() => {}
+                Ok(bytes) => match WebProject::decode_ntdr(&Uint8Array::new(&bytes).to_vec()) {
+                    Ok(document) => editor.stage_replacement(document),
+                    Err(error) => editor.warn(error),
+                },
+                Err(error) => editor.warn(browser::error_text(&error)),
+            }
+        });
+    }
+
     pub fn open(&self) {
+        if browser::is_outlink() {
+            self.warn("Outlink 연결에서는 현재 그림만 편집할 수 있습니다.");
+            return;
+        }
         if self.modal.peek().is_some() {
             return;
         }
@@ -1930,7 +2151,6 @@ impl Runtime {
             save_running: false,
             save_pending: false,
             save_not_before: 0.0,
-            save_due_by: 0.0,
             recovery_enabled: false,
             recovery_checkpoint: None,
             download_pending: false,

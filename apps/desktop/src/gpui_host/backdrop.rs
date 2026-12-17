@@ -6,17 +6,27 @@ use crate::{
     desktop_canvas::DesktopCanvasHandle, live_ink::LiveInkBridge, render_host::BackdropRequest,
 };
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Viewport {
     size: [u32; 2],
     scale: f32,
     epoch: u64,
+    revision: nyatidraw_api::Revision,
+    view: nyatidraw_api::ViewportProjection,
+    edit: nyatidraw_api::EditProjection,
+    frame: Option<nyatidraw_api::FrameId>,
+    onion_skin: bool,
+    input_serial: u64,
+    appearance: crate::workspace_appearance::WorkspaceAppearance,
 }
 
 #[derive(Default)]
 pub(super) struct Backdrop {
-    requested: Option<Viewport>,
-    pending: Option<async_channel::Receiver<Result<image::Frame, String>>>,
+    requested: Option<(Viewport, bool)>,
+    pending: Option<(
+        Viewport,
+        async_channel::Receiver<Result<image::Frame, String>>,
+    )>,
     displayed: Option<(Viewport, Arc<RenderImage>)>,
 }
 
@@ -43,6 +53,7 @@ impl Backdrop {
         bounds: Bounds<Pixels>,
         canvas: &DesktopCanvasHandle,
         ink: &LiveInkBridge,
+        hidden: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<(Size<Pixels>, Arc<RenderImage>)> {
@@ -52,10 +63,24 @@ impl Backdrop {
         if size_px.contains(&0) {
             return None;
         }
+        let projection = ink.protocol_snapshot().0;
+        let (input_serial, input_busy) = ink.backdrop_input_state();
+        let stable = !input_busy
+            && !projection.edit.busy
+            && projection.edit.transform.is_none()
+            && projection.edit.color_adjustment.is_none()
+            && !projection.animation.playing;
         let viewport = Viewport {
             size: size_px,
             scale,
             epoch: ink.project_epoch(),
+            revision: projection.revision,
+            view: projection.viewport,
+            edit: projection.edit,
+            frame: projection.animation.active_frame,
+            onion_skin: projection.animation.onion_skin,
+            input_serial,
+            appearance: ink.workspace_appearance(),
         };
         if self
             .displayed
@@ -64,38 +89,63 @@ impl Backdrop {
         {
             self.clear(window, cx);
         }
-        if self.requested != Some(viewport) {
-            let (reply, receiver) = async_channel::bounded(1);
-            self.requested = Some(viewport);
-            self.pending = Some(receiver);
-            canvas.request_backdrop(BackdropRequest {
-                size: size_px,
-                scale: f64::from(scale),
-                epoch: viewport.epoch,
-                reply,
-            });
-        }
-        if let Some(receiver) = &self.pending {
+        if let Some((captured, receiver)) = &self.pending {
+            let captured = captured.clone();
             match receiver.try_recv() {
                 Ok(Ok(frame)) => {
                     self.pending = None;
-                    let image = Arc::new(RenderImage::new([frame]));
-                    if let Some((_, previous)) = self.displayed.replace((viewport, image)) {
-                        cx.drop_image(previous, Some(window));
+                    if captured == viewport {
+                        let image = Arc::new(RenderImage::new([frame]));
+                        if let Some((_, previous)) = self.displayed.replace((captured, image)) {
+                            cx.drop_image(previous, Some(window));
+                        }
                     }
                 }
                 Ok(Err(error)) => {
                     self.pending = None;
-                    ink.publish_activation_notice(error);
+                    if hidden {
+                        ink.publish_activation_notice(error);
+                    }
                 }
                 Err(async_channel::TryRecvError::Closed) => self.pending = None,
                 Err(async_channel::TryRecvError::Empty) => {}
             }
         }
-        self.displayed.as_ref().map(|(view, image)| {
-            let [w, h] = view.size.map(|v| px(v as f32 / view.scale));
-            (size(w, h), image.clone())
-        })
+        if !hidden && !stable {
+            self.invalidate();
+            return None;
+        }
+        let reusable = stable
+            && self
+                .displayed
+                .as_ref()
+                .is_some_and(|(captured, _)| *captured == viewport);
+        if reusable {
+            self.pending = None;
+            self.requested = Some((viewport.clone(), hidden));
+        } else if self.requested.as_ref() != Some(&(viewport.clone(), hidden)) {
+            let (reply, receiver) = async_channel::bounded(1);
+            self.requested = Some((viewport.clone(), hidden));
+            self.pending = Some((viewport.clone(), receiver));
+            canvas.request_backdrop(BackdropRequest {
+                size: size_px,
+                scale: f64::from(scale),
+                epoch: viewport.epoch,
+                urgent: hidden,
+                input_serial,
+                reply,
+            });
+        }
+        if !hidden {
+            return None;
+        }
+        self.displayed
+            .as_ref()
+            .filter(|(view, _)| *view == viewport && !input_busy)
+            .map(|(view, image)| {
+                let [w, h] = view.size.map(|v| px(v as f32 / view.scale));
+                (size(w, h), image.clone())
+            })
     }
 }
 

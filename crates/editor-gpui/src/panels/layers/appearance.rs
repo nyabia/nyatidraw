@@ -1,5 +1,4 @@
 use super::*;
-use std::fmt::Write as _;
 
 pub(super) const BLEND_MODES: [(&str, LayerBlendMode); 5] = [
     ("일반", LayerBlendMode::Normal),
@@ -16,38 +15,55 @@ pub(super) fn blend_name(mode: LayerBlendMode) -> &'static str {
         .map_or("일반", |(name, _)| *name)
 }
 
-pub(super) fn layer_status(
-    p: &UiProjection,
-    layer: &LayerProjection,
-    selected_group: bool,
-) -> String {
+const CLIPPING_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h13v6H5zM5 14h13v6H5z"/><path d="M2 7v10h6m-3-3 3 3-3 3"/></g></svg>"#;
+const ALPHA_LOCK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10V7a4 4 0 0 1 8 0v3"/><rect x="2" y="10" width="12" height="11" rx="2"/><path d="M8 15v2M21 14c-5-5-9 8-3 7 4-1 3-9 4-9l-1 9h2"/></g></svg>"#;
+const LIGHTHOUSE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m8 7 4-4 4 4H8ZM9 7v4h6V7M9 11 7 21h10l-2-10M6 21h12M9 15h6M8 18h8M2 7l4 1M2 12l4-2M22 7l-4 1M22 12l-4-2"/></g></svg>"#;
+const WHITE_BACKGROUND_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" fill-rule="evenodd" d="M3 3h18v18H3zM11 7h2v4h4v2h-4v4h-2v-4H7v-2h4z"/></svg>"#;
+
+fn custom_icon(data: &'static [u8]) -> Svg {
+    svg()
+        .data(data)
+        .size(px(16.))
+        .text_color(rgb(theme::FOREGROUND))
+}
+
+pub(super) fn white_background_icon() -> Svg {
+    custom_icon(WHITE_BACKGROUND_ICON).text_color(white())
+}
+
+fn style_icon(label: &str) -> AnyElement {
+    match label {
+        "클리핑" => custom_icon(CLIPPING_ICON).into_any_element(),
+        "잠금" => icon(IconName::Lock).size_4().into_any_element(),
+        "알파 잠금" => custom_icon(ALPHA_LOCK_ICON).into_any_element(),
+        "참조" => custom_icon(LIGHTHOUSE_ICON).into_any_element(),
+        "색상화" => icon(IconName::Palette).size_4().into_any_element(),
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn layer_status(p: &UiProjection, layer: &LayerProjection, selected_group: bool) -> Div {
     let opacity = artwork::percent(layer.opacity_u16);
-    let mut status = match layer.id {
+    let status = match layer.id {
         LayerTreeNodeId::Group(_) if selected_group => format!("그룹 설정 · {opacity}%"),
         LayerTreeNodeId::Group(_) => format!("그룹 · {opacity}%"),
         LayerTreeNodeId::Raster(_) => format!("{opacity}%"),
     };
-    for (on, name) in [
-        (p.solo_node == Some(layer.id), "단독"),
-        (layer.locked, "잠금"),
-        (layer.reference, "참조"),
-        (layer.alpha_locked, "알파 잠금"),
-        (layer.clip_to_below, "클리핑"),
-        (
-            layer.color_effect.is_some_and(|effect| effect.enabled),
-            "색상화",
-        ),
-        (
-            layer.blend_mode != LayerBlendMode::Normal,
-            blend_name(layer.blend_mode),
-        ),
-        (layer.mask.is_some_and(|mask| !mask.enabled), "마스크 꺼짐"),
-    ] {
-        if on {
-            let _ = write!(status, " · {name}");
-        }
-    }
-    status
+    row()
+        .gap(px(2.))
+        .child(status)
+        .children(
+            style_toggles(layer)
+                .filter(|(_, _, checked)| *checked)
+                .map(|(label, _, _)| style_icon(label)),
+        )
+        .when(p.solo_node == Some(layer.id), |d| d.child("단독"))
+        .when(layer.blend_mode != LayerBlendMode::Normal, |d| {
+            d.child(blend_name(layer.blend_mode))
+        })
+        .when(layer.mask.is_some_and(|mask| !mask.enabled), |d| {
+            d.child("마스크 꺼짐")
+        })
 }
 
 pub(super) fn style_toggles(
@@ -137,66 +153,48 @@ pub(super) fn editing_buttons(ui: &PanelUi, p: &UiProjection, layer: &LayerProje
             |command| ui.command_button(label, EditorCommand::Layer(command), enabled),
         );
         action_face(button)
-            .w(px(28.))
+            .w(px(24.))
+            .flex_shrink_0()
             .p_0()
             .tooltip(label)
             .accessibility_label(label)
-            .child(symbol)
+            .child(icon(symbol))
     };
     row()
         .flex_nowrap()
-        .gap(px(3.))
-        .child(
-            action_face(ui.command_button("복제", EditorCommand::Layer(duplicate), enabled))
-                .w(px(28.))
-                .p_0()
-                .tooltip("복제")
-                .accessibility_label("복제")
-                .child(icon(IconName::Copy)),
-        )
-        .child(command(up, "위로 이동", "↑"))
-        .child(command(down, "아래로 이동", "↓"))
+        .gap(px(2.))
+        .child(command(up, "위로 이동", IconName::ArrowUp))
+        .child(command(down, "아래로 이동", IconName::ArrowDown))
+        .child(crate::controls::separator(true))
+        .child(command(Some(duplicate), "복제", IconName::Copy))
 }
 
 pub(super) fn style_actions(ui: &mut PanelUi, p: &UiProjection, layer: &LayerProjection) -> Div {
     let enabled = !busy(p);
-    let count = style_toggles(layer).count();
-    let max_columns = (((ui.panel_width + 4.) / 76.) as usize).clamp(1, count);
-    let columns = count.div_ceil(count.div_ceil(max_columns));
-    let mut toggles = style_toggles(layer).peekable();
-    let mut grid = column().gap_1().id("layer-style-toggles");
-    while toggles.peek().is_some() {
-        grid = grid.child(
-            row()
-                .flex_nowrap()
-                .children(
-                    toggles
-                        .by_ref()
-                        .take(columns)
-                        .map(|(label, command, checked)| {
-                            let command = EditorCommand::Layer(command);
-                            let available = enabled && ui.view.host.supports_command(&command);
-                            action_face(ui.command_button(label, command, enabled))
-                                .flex_1()
-                                .min_w_0()
-                                .rounded(px(5.))
-                                .border_color(rgb(0x747474))
-                                .label(label)
-                                .tooltip(label)
-                                .accessibility_label(label)
-                                .selected(checked)
-                                .toggled(checked)
-                                .when(checked, |b| {
-                                    b.bg(rgb(theme::ACTIVE_PANEL))
-                                        .border_color(rgb(theme::ACTIVE_TAB_LINE))
-                                        .text_color(rgb(theme::FOREGROUND))
-                                })
-                                .when(ui.view.compact_workspace, |b| b.min_h(px(36.)))
-                                .when(!available, |b| b.opacity(0.52))
-                        }),
-                ),
-        );
-    }
+    let grid = row()
+        .flex_nowrap()
+        .gap(px(2.))
+        .children(style_toggles(layer).map(|(label, command, checked)| {
+            let command = EditorCommand::Layer(command);
+            let available = enabled && ui.view.host.supports_command(&command);
+            action_face(ui.command_button(label, command, enabled))
+                .flex_1()
+                .min_w_0()
+                .p_0()
+                .rounded(px(5.))
+                .border_color(rgb(0x747474))
+                .child(style_icon(label))
+                .tooltip(label)
+                .accessibility_label(label)
+                .selected(checked)
+                .toggled(checked)
+                .when(checked, |b| {
+                    b.bg(rgb(theme::ACTIVE_PANEL))
+                        .border_color(rgb(theme::ACTIVE_TAB_LINE))
+                        .text_color(rgb(theme::FOREGROUND))
+                })
+                .when(!available, |b| b.opacity(0.52))
+        }));
     let mut display = column().gap_1().child(grid);
     if let (LayerTreeNodeId::Raster(id), Some(effect)) = (layer.id, layer.color_effect)
         && effect.enabled

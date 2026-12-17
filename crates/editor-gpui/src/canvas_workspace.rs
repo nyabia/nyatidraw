@@ -142,6 +142,10 @@ impl EditorView {
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         window.focus(&focus, cx)
                     })
+                    .when(
+                        self.show_quick_tools() && !self.host.menus_over_live_canvas(),
+                        |canvas| canvas.pl(px(60.)),
+                    )
                     .child(self.host.canvas(window, cx))
                     .when(self.show_quick_tools(), |canvas| {
                         canvas.child(self.quick_tools(cx))

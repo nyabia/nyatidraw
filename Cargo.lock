@@ -4157,18 +4157,18 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-api"
-version = "0.1.35"
+version = "0.1.36"
 
 [[package]]
 name = "nyatidraw-brush"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-input",
 ]
 
 [[package]]
 name = "nyatidraw-cli"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4185,15 +4185,17 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-desktop"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
  "embed-resource",
  "gpui-kit",
  "image",
+ "libc",
  "nyatidraw-api",
  "nyatidraw-brush",
+ "nyatidraw-cli",
  "nyatidraw-document",
  "nyatidraw-editor",
  "nyatidraw-editor-gpui",
@@ -4201,6 +4203,7 @@ dependencies = [
  "nyatidraw-input",
  "nyatidraw-input-platform",
  "nyatidraw-input-queue",
+ "nyatidraw-outlink",
  "nyatidraw-paint-cpu",
  "nyatidraw-paint-gpu",
  "nyatidraw-png-io",
@@ -4218,18 +4221,18 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-diagnostics"
-version = "0.1.35"
+version = "0.1.36"
 
 [[package]]
 name = "nyatidraw-document"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-api",
 ]
 
 [[package]]
 name = "nyatidraw-editor"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4245,7 +4248,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-editor-gpui"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "base64 0.22.1",
  "gpui-kit",
@@ -4261,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-editor-ui"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4273,7 +4276,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-gpui-web"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "base64 0.22.1",
  "gpui-kit",
@@ -4288,7 +4291,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-history"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4297,11 +4300,11 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-input"
-version = "0.1.35"
+version = "0.1.36"
 
 [[package]]
 name = "nyatidraw-input-platform"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-input",
  "windows 0.62.2",
@@ -4309,14 +4312,28 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-input-queue"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-input",
 ]
 
 [[package]]
+name = "nyatidraw-outlink"
+version = "0.1.36"
+dependencies = [
+ "httparse",
+ "png",
+ "qrcode",
+ "rcgen",
+ "ring",
+ "rustls",
+ "subtle",
+ "time",
+]
+
+[[package]]
 name = "nyatidraw-paint-cpu"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4327,7 +4344,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-paint-gpu"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4342,7 +4359,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-png-io"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-tiles",
@@ -4351,7 +4368,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-project"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4365,7 +4382,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-project-redb"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "blake3",
  "nyatidraw-api",
@@ -4386,7 +4403,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-project-web"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "blake3",
  "nyatidraw-api",
@@ -4401,7 +4418,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-stroke"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4412,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-tiles"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "blake3",
  "nyatidraw-api",
@@ -4420,7 +4437,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-web"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
@@ -4443,7 +4460,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-web-core"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "blake3",
  "nyatidraw-api",
@@ -4457,7 +4474,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-web-worker"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "image-webp",
  "nyatidraw-api",
@@ -4984,6 +5001,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pem"
+version = "3.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
+dependencies = [
+ "base64 0.22.1",
+ "serde_core",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5284,6 +5311,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5570,6 +5603,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna",
+]
+
+[[package]]
 name = "read-fonts"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5740,9 +5786,13 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "percent-encoding",
+ "pollster",
  "raw-window-handle",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "web-sys",
  "windows-sys 0.61.2",
 ]
@@ -6172,7 +6222,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -8878,6 +8928,15 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
+]
 
 [[package]]
 name = "yazi"

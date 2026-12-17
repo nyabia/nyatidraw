@@ -3,12 +3,12 @@ use nyatidraw_editor_ui::preview::{
     LayerThumbnailFrame, NavigatorFrame, layer_thumbnail_frame, mask_thumbnail_frame,
     navigator_frame,
 };
-use nyatidraw_paint_cpu::{render_page_preview_rgba8, render_raster_page_preview_rgba8};
+use nyatidraw_paint_cpu::{render_cropped_raster_preview_rgba8, render_page_preview_rgba8};
 use nyatidraw_web_core::{LayerId, WebDocument};
 
 pub fn layer_thumbnail(document: &WebDocument, layer: LayerId) -> Option<LayerThumbnailFrame> {
-    let image =
-        render_raster_page_preview_rgba8(document.snapshot(), layer, document.canvas(), 50, 56)
+    let (image, region) =
+        render_cropped_raster_preview_rgba8(document.snapshot(), layer, document.canvas(), 50, 56)
             .ok()?;
     let mut frame = layer_thumbnail_frame(layer, &image).ok()?;
     if let Some(mask) = document
@@ -22,6 +22,7 @@ pub fn layer_thumbnail(document: &WebDocument, layer: LayerId) -> Option<LayerTh
             document.snapshot(),
             document.canvas(),
             [frame.width, frame.height],
+            region,
         )
         .ok()
         .map(std::sync::Arc::new);

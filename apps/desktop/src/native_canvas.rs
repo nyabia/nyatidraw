@@ -68,7 +68,7 @@ use nyatidraw_input::{
     PenButtons, Point, PointerPhase, StrokePath, StylusSample, ViewportTransform,
 };
 use nyatidraw_paint_cpu::{
-    flatten_layer_tree_rgba8, render_page_preview_rgba8, render_raster_page_preview_rgba8,
+    flatten_layer_tree_rgba8, render_cropped_raster_preview_rgba8, render_page_preview_rgba8,
 };
 use nyatidraw_paint_gpu::{
     CompositeRenderError, GpuCompositeScene, GpuRoundDabPainter, LayerUploadError,
@@ -225,6 +225,7 @@ struct DrawingConfig {
     size_tenths: u16,
     opacity_u16: u16,
     brush_settings: BrushSettings,
+    brush_blend_mode: nyatidraw_api::LayerBlendMode,
     remembered: [RememberedBrush; 6],
     last_painting_slot: usize,
     color: [u8; 4],
@@ -261,6 +262,7 @@ impl DrawingConfig {
     fn stage_projection(&self, projection: &mut ProjectionState) {
         projection.stage_pencil_template(self.pencil_template);
         projection.stage_brush_settings(self.brush_settings);
+        projection.stage_brush_blend_mode(self.brush_blend_mode);
         projection.stage_drawing_controls(
             self.tool,
             self.size_tenths,
@@ -279,6 +281,7 @@ impl DrawingConfig {
             size_tenths: projection.brush_size_tenths,
             opacity_u16: projection.brush_opacity_u16,
             brush_settings: projection.brush_settings,
+            brush_blend_mode: projection.brush_blend_mode,
             remembered: [
                 RememberedBrush::for_tool(DrawingTool::Pencil),
                 RememberedBrush::for_tool(DrawingTool::Pen),
@@ -612,7 +615,15 @@ fn absolute_activation_path(path: PathBuf) -> PathBuf {
     }
 }
 
-type SaveAsWorker = (JoinHandle<()>, Receiver<Result<PathBuf, String>>);
+enum TransferOutcome {
+    Copy(PathBuf),
+    Resume(Arc<LockedProjectFile>, Option<String>),
+}
+type SaveAsWorker = (
+    JoinHandle<()>,
+    Receiver<Result<TransferOutcome, String>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
 
 pub(crate) struct SharedGpuCanvas {
     live_ink: LiveInkBridge,
@@ -666,6 +677,7 @@ impl SharedGpuCanvas {
                 crate::sketchbook::reserve_new_drawing,
             )?;
             self.project_file = Some(Arc::new(file));
+            #[cfg(windows)]
             crate::updates::set_project_path(self.project_location.path().into());
             drawing
         };
@@ -719,7 +731,8 @@ impl SharedGpuCanvas {
         if let Some(worker) = self.close_worker.take() {
             let _ = worker.join();
         }
-        if let Some((worker, _)) = self.save_as_worker.take() {
+        if let Some((worker, _, stop)) = self.save_as_worker.take() {
+            stop.store(true, std::sync::atomic::Ordering::Release);
             let _ = worker.join();
             self.live_ink.finish_save_as();
         }
@@ -829,11 +842,13 @@ impl SharedGpuCanvas {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        path: PathBuf,
+        transfer: crate::outlink::Transfer,
         size: [u32; 2],
         scale: f64,
     ) -> Result<(), String> {
-        crate::save_as::validate_target(&path)?;
+        if let crate::outlink::Transfer::SaveAs(path) = &transfer {
+            crate::save_as::validate_target(path)?;
+        }
         if self.save_as_worker.is_some() || self.live_ink.workspace_failed() {
             return Err("저장 중이거나 원본 저장에 실패했습니다".into());
         }
@@ -867,15 +882,34 @@ impl SharedGpuCanvas {
         );
         let live_ink = self.live_ink.clone();
         let (sent, received) = sync_channel(1);
+        let project_path = self.project_location.path().to_owned();
+        let export = self.project_location.export_path();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let interrupted = stop.clone();
         let worker = thread::Builder::new()
-            .name("nyatidraw-save-as".into())
+            .name("nyatidraw-transfer".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     drop(state); // Joins artwork, durable writer, and independent PNG work.
                     if live_ink.workspace_failed() {
                         Err("원본 프로젝트 저장에 실패해 다른 이름으로 저장을 중단했습니다".into())
                     } else {
-                        crate::save_as::copy_closed_project(&source, &path).map(|()| path)
+                        match transfer {
+                            crate::outlink::Transfer::SaveAs(path) => {
+                                crate::save_as::copy_closed_project(&source, &path)
+                                    .map(|()| TransferOutcome::Copy(path))
+                            }
+                            crate::outlink::Transfer::Outlink(link) => {
+                                let (owner, warning) = link.host(
+                                    project_path,
+                                    export,
+                                    source,
+                                    &live_ink,
+                                    &interrupted,
+                                )?;
+                                Ok(TransferOutcome::Resume(owner, warning))
+                            }
+                        }
                     }
                 }))
                 .unwrap_or_else(|_| {
@@ -906,12 +940,12 @@ impl SharedGpuCanvas {
                 return Err(format!("저장 작업 시작 실패: {error}"));
             }
         };
-        self.save_as_worker = Some((worker, received));
+        self.save_as_worker = Some((worker, received, stop));
         Ok(())
     }
 
     pub(crate) fn poll_save_as(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let Some((_, received)) = &self.save_as_worker else {
+        let Some((_, received, _)) = &self.save_as_worker else {
             return;
         };
         let result = match received.try_recv() {
@@ -921,7 +955,8 @@ impl SharedGpuCanvas {
                 Err("저장 작업이 예기치 않게 종료됐습니다".into())
             }
         };
-        if let Some((worker, _)) = self.save_as_worker.take() {
+        if let Some((worker, _, stop)) = self.save_as_worker.take() {
+            stop.store(true, std::sync::atomic::Ordering::Release);
             let _ = worker.join();
         }
         // The source export has finished by this join. Keep its failure if
@@ -936,6 +971,25 @@ impl SharedGpuCanvas {
             return;
         }
         self.live_ink.reset_for_project_activation();
+        let result = match result {
+            Ok(TransferOutcome::Resume(owner, warning)) => {
+                self.project_file = Some(owner);
+                match self.open_current(device, queue) {
+                    Ok(canvas) => self.state = CanvasState::Active(Box::new(canvas)),
+                    Err(error) => {
+                        self.state = CanvasState::Failed;
+                        self.live_ink.publish_workspace_error(error);
+                    }
+                }
+                self.live_ink.finish_save_as();
+                if let Some(message) = warning {
+                    self.live_ink.publish_activation_notice(message);
+                }
+                return;
+            }
+            Ok(TransferOutcome::Copy(path)) => Ok(path),
+            Err(error) => Err(error),
+        };
         let target = result.and_then(|path| {
             let target = ProjectLocation::Explicit {
                 path,
@@ -972,6 +1026,7 @@ impl SharedGpuCanvas {
                 .restore_export_failure_after_reopen(previous_export);
             failure
         };
+        #[cfg(windows)]
         if let ProjectLocation::Explicit { path, .. } = &self.project_location {
             crate::updates::set_project_path(path.clone());
         }
@@ -996,6 +1051,18 @@ impl SharedGpuCanvas {
         };
         self.mask_render_trace_authorized()
             .then_some([canvas.canvas_spec.width_px, canvas.canvas_spec.height_px])
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn read_display(&self) -> Result<nyatidraw_paint_gpu::Rgba8Readback, String> {
+        let CanvasState::Active(canvas) = &self.state else {
+            return Err("캔버스가 준비되지 않았습니다.".into());
+        };
+        canvas
+            .scene
+            .readback_display()
+            .map_err(|e| format!("캔버스 읽기 실패: {e:?}"))?
+            .ok_or_else(|| "표시할 그림이 없습니다.".into())
     }
 
     pub(crate) fn overlay_viewport(
@@ -2643,7 +2710,12 @@ impl ActiveCanvas {
                 // A pending eyedropper result must not overwrite a newer color
                 // command. Serialize color mutations with the artwork worker.
                 if (self.artwork_job.is_some() || self.stroke.live_ink.temporary_pick_pending())
-                    && matches!(command, ToolCommand::SetColor(_) | ToolCommand::SwapColors)
+                    && matches!(
+                        command,
+                        ToolCommand::SetColor(_)
+                            | ToolCommand::SetBackgroundColor(_)
+                            | ToolCommand::SwapColors
+                    )
                 {
                     return Err(CommandRejectReason::CommandQueueBusy);
                 }
@@ -2768,10 +2840,16 @@ impl ActiveCanvas {
                         ToolCommand::SetHardnessU16(hardness) => {
                             self.drawing.brush_settings.hardness_u16 = hardness;
                         }
+                        ToolCommand::SetBrushBlendMode(mode) => {
+                            self.drawing.brush_blend_mode = mode;
+                        }
                         ToolCommand::SetSmoothing(strength) => {
                             self.drawing.brush_settings.smoothing = strength.min(100);
                         }
                         ToolCommand::SetColor(color) if color[3] > 0 => self.drawing.color = color,
+                        ToolCommand::SetBackgroundColor(color) if color[3] > 0 => {
+                            self.drawing.background_color = color;
+                        }
                         ToolCommand::SwapColors => {
                             std::mem::swap(
                                 &mut self.drawing.color,
@@ -2824,7 +2902,8 @@ impl ActiveCanvas {
                         | ToolCommand::SetSizeTenths(_)
                         | ToolCommand::AdjustSizeSteps { .. }
                         | ToolCommand::SetOpacityU16(_)
-                        | ToolCommand::SetColor(_) => {
+                        | ToolCommand::SetColor(_)
+                        | ToolCommand::SetBackgroundColor(_) => {
                             return Err(CommandRejectReason::UnsupportedCommand);
                         }
                     }
@@ -4805,13 +4884,17 @@ impl StrokePipeline {
                             continue 'input;
                         }
                         let eraser = drawing.tool == DrawingTool::Eraser || sample.eraser;
-                        let wet_mode = wet::mode(&drawing).filter(|_| !eraser);
+                        let wet_mode = wet::mode(&drawing).filter(|mode| {
+                            !(eraser
+                                || self.selected_mask.is_some()
+                                    && matches!(mode, wet::Mode::Blend(..)))
+                        });
                         if wet_mode.is_some()
                             && (self.selected_mask.is_some()
                                 || admitted.begin_layer.is_some_and(|id| id != active_layer))
                         {
                             self.live_ink.publish_activation_notice(
-                                "문지르기와 흐리기는 현재 레이어의 이미지 대상을 선택한 뒤 사용하세요.".into(),
+                                "이 브러시 모드는 현재 레이어의 이미지 대상을 선택한 뒤 사용하세요.".into(),
                             );
                             self.awaiting_clean_begin = true;
                             continue 'input;
@@ -4983,7 +5066,7 @@ impl StrokePipeline {
                                 continue 'input;
                             }
                             let record = self.evaluator.end(active.token, &mut self.scratch_dabs);
-                            if matches!(active.wet_work, Some((BrushMode::Smudge, _))) {
+                            if matches!(active.wet_work, Some((wet::Mode::Smudge, _))) {
                                 self.scratch_dabs
                                     .push(nyatidraw_brush::dab_for(&active.brush.preset, sample));
                             }
@@ -5318,7 +5401,7 @@ impl StrokePipeline {
             return;
         }
         let recorded = self.evaluator.end(active.token, &mut self.scratch_dabs);
-        if matches!(active.wet_work, Some((BrushMode::Smudge, _))) {
+        if matches!(active.wet_work, Some((wet::Mode::Smudge, _))) {
             self.scratch_dabs.push(nyatidraw_brush::dab_for(
                 &active.brush.preset,
                 *active.samples.last().expect("sealed stroke"),
@@ -5511,7 +5594,7 @@ impl Drop for ActiveCanvas {
 
 struct LiveStroke {
     mouse_grid_view: Option<ViewportTransform>,
-    wet_work: Option<(BrushMode, nyatidraw_paint_cpu::wet::WetBudget)>,
+    wet_work: Option<(wet::Mode, nyatidraw_paint_cpu::wet::WetBudget)>,
     mask_work: nyatidraw_paint_cpu::MaskStrokeBudget,
     mask: Option<nyatidraw_document::LayerMask>,
     alpha_locked: bool,
@@ -5530,7 +5613,7 @@ struct LiveStroke {
 
 enum GpuStrokeOp {
     Replace {
-        wet: Option<(BrushMode, u64)>,
+        wet: Option<(wet::Mode, u64)>,
         mask: Option<nyatidraw_document::LayerMask>,
         mask_color: StrokeColor,
         mask_selection: Option<Arc<nyatidraw_paint_cpu::SelectionMask>>,
@@ -5588,7 +5671,7 @@ impl LiveStroke {
 
 struct ClosedStrokeRequest {
     mouse_grid_view: Option<ViewportTransform>,
-    wet: Option<BrushMode>,
+    wet: Option<wet::Mode>,
     mask: Option<nyatidraw_document::LayerMask>,
     alpha_locked: bool,
     selection: Option<Arc<nyatidraw_paint_cpu::SelectionMask>>,
@@ -5679,6 +5762,10 @@ struct MaterializationBootstrap {
 
 use nyatidraw_editor::layer_edit::LayerPixelChange;
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep closed strokes inline in the bounded writer queue"
+)]
 enum WorkerRequest {
     MovePreview(artwork_move::Request),
     FrameThumbnail {
@@ -7434,7 +7521,7 @@ fn publish_layer_thumbnail_frames(
         .into_iter()
         .take(MAX_LAYER_THUMBNAILS)
         .filter_map(|layer| {
-            render_raster_page_preview_rgba8(
+            render_cropped_raster_preview_rgba8(
                 tiles,
                 layer,
                 canvas,
@@ -7442,7 +7529,7 @@ fn publish_layer_thumbnail_frames(
                 LAYER_THUMBNAIL_MAX_HEIGHT,
             )
             .map_err(|error| format!("layer-thumbnail-render:{error:?}"))
-            .and_then(|surface| {
+            .and_then(|(surface, region)| {
                 let mut frame = layer_thumbnail_frame(layer, &surface)?;
                 if let Some(mask) = tree.raster(layer).and_then(|node| node.mask) {
                     frame.mask = Some(Arc::new(crate::preview::mask_thumbnail_frame(
@@ -7451,6 +7538,7 @@ fn publish_layer_thumbnail_frames(
                         tiles,
                         canvas,
                         [frame.width, frame.height],
+                        region,
                     )?));
                 }
                 Ok(frame)
@@ -7606,6 +7694,9 @@ fn export_probe_boundary(path: &std::path::Path, stage: &str) {
     }
 }
 
+#[cfg(unix)]
+use crate::layout_store::replace_file;
+#[cfg(windows)]
 fn replace_file(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows::{
@@ -7974,6 +8065,14 @@ mod tests {
             let db = ProjectDb::open(&path).unwrap();
             let mut session =
                 HeadlessStrokeSession::from_reopened(db.load_reopened().unwrap().unwrap());
+            let blended = session.tiles().root();
+            let undo_blend = session.prepare_undo_cursor().unwrap();
+            let before_blend = db.load_cursor_tiles(undo_blend.target()).unwrap();
+            assert_ne!(before_blend.root(), blended);
+            db.persist_history_cursor(undo_blend.target()).unwrap();
+            session
+                .accept_history_cursor_move(undo_blend, before_blend)
+                .unwrap();
             let blurred = session.tiles().root();
             let right = TileKey::from_pixel(LIVE_LAYER, 128, 128, 16);
             let undo = session.prepare_undo_cursor().unwrap();
@@ -8015,10 +8114,14 @@ mod tests {
             (None, 123.5, 123.5),
             (Some(BrushMode::Smudge), 123.5, 134.5),
             (Some(BrushMode::Blur), 134.5, 134.5),
+            (Some(BrushMode::Coloring), 134.5, 134.5),
         ] {
             if let Some(mode) = mode {
                 drawing.select_tool(DrawingTool::Brush);
                 drawing.brush_settings.mode = mode;
+                if mode == BrushMode::Coloring {
+                    drawing.brush_blend_mode = nyatidraw_api::LayerBlendMode::Multiply;
+                }
                 drawing.color = [0, 255, 0, 255];
                 drawing.size_tenths = 120;
             } else {
@@ -10306,4 +10409,34 @@ mod hidden_command_acceptance {
         }
         std::fs::remove_file(path).unwrap();
     }
+}
+
+pub(crate) fn display_frame(
+    mut frame: nyatidraw_paint_gpu::Rgba8Readback,
+    encode_srgb: bool,
+) -> image::Frame {
+    // The native present shader samples an opaque linear RGBA8 viewport;
+    // sRGB surfaces encode RGB on write. GPUI wants those display bytes in BGRA.
+    if encode_srgb {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        static ENCODE: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| {
+            std::array::from_fn(|i| {
+                (nyatidraw_tiles::color::linear_to_srgb(f64::from(i as u8) / 255.) * 255.).round()
+                    as u8
+            })
+        });
+        let encode = &*ENCODE;
+        for pixel in frame.pixels.chunks_exact_mut(4) {
+            let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(|c| encode[usize::from(c)]);
+            pixel[..3].copy_from_slice(&[b, g, r]);
+        }
+    } else {
+        for pixel in frame.pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    }
+    image::Frame::new(
+        image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
+            .expect("GPU readback supplies tightly packed four-channel pixels"),
+    )
 }

@@ -219,14 +219,25 @@ pub fn render_raster_page_preview_rgba8(
         }));
     }
 
+    render_layer_region(snapshot, layer, canvas, [0, 0], max_width, max_height)
+}
+
+fn render_layer_region(
+    snapshot: &TileSnapshot,
+    layer: nyatidraw_api::LayerId,
+    canvas: nyatidraw_api::CanvasSpec,
+    [x, y]: [u32; 2],
+    max_width: u32,
+    max_height: u32,
+) -> Result<FlattenedRgba8, CpuCompositeError> {
     let (width, height) = preview_dimensions(canvas, max_width, max_height);
     let byte_len = usize::try_from(u64::from(width) * u64::from(height) * 4)
         .map_err(|_| CpuCompositeError::InvalidCanvas)?;
     let mut pixels = vec![0; byte_len];
     for output_y in 0..height {
-        let source_y = preview_source_coordinate(output_y, height, canvas.height_px);
+        let source_y = y + preview_source_coordinate(output_y, height, canvas.height_px);
         for output_x in 0..width {
-            let source_x = preview_source_coordinate(output_x, width, canvas.width_px);
+            let source_x = x + preview_source_coordinate(output_x, width, canvas.width_px);
             let offset =
                 usize::try_from((u64::from(output_y) * u64::from(width) + u64::from(output_x)) * 4)
                     .map_err(|_| CpuCompositeError::InvalidCanvas)?;
@@ -241,6 +252,79 @@ pub fn render_raster_page_preview_rgba8(
         height,
         pixels,
     })
+}
+
+/// Renders a layer thumbnail from its nontransparent bounds inside the page.
+/// Returns the source rectangle as x, y, width, height for aligned mask previews.
+///
+/// # Errors
+/// Returns an error for invalid canvas dimensions or unsupported tile mip levels.
+pub fn render_cropped_raster_preview_rgba8(
+    snapshot: &TileSnapshot,
+    layer: nyatidraw_api::LayerId,
+    canvas: nyatidraw_api::CanvasSpec,
+    max_width: u32,
+    max_height: u32,
+) -> Result<(FlattenedRgba8, [u32; 4]), CpuCompositeError> {
+    canvas
+        .validate()
+        .map_err(|_| CpuCompositeError::InvalidCanvas)?;
+    if max_width == 0 || max_height == 0 {
+        return Err(CpuCompositeError::InvalidCanvas);
+    }
+    let mut bounds: Option<[u32; 4]> = None;
+    let edge = nyatidraw_tiles::TILE_EDGE;
+    let origin = |tile: i32| u32::try_from(tile).ok()?.checked_mul(edge);
+    for (key, tile) in snapshot.iter() {
+        if key.mip != 0 {
+            return Err(CpuCompositeError::Flatten(FlattenError::UnsupportedMip {
+                mip: key.mip,
+            }));
+        }
+        if key.layer != layer {
+            continue;
+        }
+        let Some(x) = origin(key.x).filter(|&x| x < canvas.width_px) else {
+            continue;
+        };
+        let Some(y) = origin(key.y).filter(|&y| y < canvas.height_px) else {
+            continue;
+        };
+        let row_bytes = (canvas.width_px - x).min(edge) as usize * 4;
+        for (row, y) in tile
+            .pixels()
+            .chunks_exact(edge as usize * 4)
+            .zip(y..canvas.height_px)
+        {
+            let mut pixels = row[..row_bytes].chunks_exact(4);
+            let Some(first) = pixels.clone().position(|p| p[3] != 0) else {
+                continue;
+            };
+            let last = pixels.rposition(|p| p[3] != 0).unwrap_or(first);
+            let left = x + u32::try_from(first).map_err(|_| CpuCompositeError::InvalidCanvas)?;
+            let right = x + u32::try_from(last).map_err(|_| CpuCompositeError::InvalidCanvas)? + 1;
+            bounds = Some(match bounds {
+                Some([min_x, min_y, max_x, max_y]) => [
+                    min_x.min(left),
+                    min_y.min(y),
+                    max_x.max(right),
+                    max_y.max(y + 1),
+                ],
+                None => [left, y, right, y + 1],
+            });
+        }
+    }
+    let [x, y, right, bottom] = bounds.unwrap_or([0, 0, canvas.width_px, canvas.height_px]);
+    let region = [x, y, right - x, bottom - y];
+    let size = nyatidraw_api::CanvasSpec {
+        width_px: region[2],
+        height_px: region[3],
+        ..canvas
+    };
+    Ok((
+        render_layer_region(snapshot, layer, size, [x, y], max_width, max_height)?,
+        region,
+    ))
 }
 
 fn preview_dimensions(

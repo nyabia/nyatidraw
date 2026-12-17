@@ -16,6 +16,7 @@ use super::{ProjectDatabase, ProjectDb, ProjectOpenError};
 pub struct LockedProjectFile {
     path: PathBuf,
     backend: Arc<FileBackend>,
+    identity: Handle,
 }
 
 // redb closes each database session; the file lock must instead survive until
@@ -100,7 +101,23 @@ impl LockedProjectFile {
         Ok(Some(Self {
             path: path.into(),
             backend: Arc::new(backend),
+            identity,
         }))
+    }
+
+    /// Reserves a placeholder without initializing it before the first save.
+    /// # Errors
+    /// Rejects a changed, nonempty or locked destination.
+    pub fn reserve_empty(path: &Path) -> Result<Self, ProjectOpenError> {
+        if let Some(owner) = Self::acquire(path, false, None)?
+            && owner.empty()?
+        {
+            return Ok(owner);
+        }
+        Err(io_error(
+            path,
+            &io::Error::other("placeholder changed before import"),
+        ))
     }
 
     pub(super) fn empty(&self) -> Result<bool, ProjectOpenError> {
@@ -140,6 +157,25 @@ impl LockedProjectFile {
         let db = self.database()?;
         db.validate_existing()?;
         Ok(db)
+    }
+
+    /// Publishes a validated sibling while retaining its lock across the rename.
+    /// # Errors
+    /// Refuses a live writer, changed target or unexpected existing file.
+    pub fn publish_closed(&mut self, target: &Path, previous: Option<&Self>) -> io::Result<()> {
+        self.require_closed()?;
+        if let Some(old) = previous {
+            old.require_closed()?;
+            if old.path != target || Handle::from_file(File::open(target)?)? != old.identity {
+                return Err(io::Error::other("project path changed during editing"));
+            }
+            std::fs::rename(&self.path, target)?;
+        } else {
+            std::fs::hard_link(&self.path, target)?;
+            let _ = std::fs::remove_file(&self.path);
+        }
+        target.clone_into(&mut self.path);
+        Ok(())
     }
 
     /// Streams a fully closed redb image through the original locked handle.

@@ -33,11 +33,10 @@ fn recent_label(path: &str, recent: &[String]) -> String {
 }
 
 fn menu_button(label: &'static str, enabled: bool) -> Button {
-    controls::compact_ghost_button(label)
+    controls::named_button(controls::compact_button(label), label)
         .disabled(!enabled)
         .accessibility_label(label)
         .flex_shrink_0()
-        .label(label)
 }
 
 impl EditorView {
@@ -72,6 +71,14 @@ impl EditorView {
                 ("다른 이름으로 저장", FileAction::SaveAs),
                 ("레이어로 가져오기", FileAction::ImportLayer),
             ]
+            .into_iter()
+            .filter(|(_, action)| {
+                !(self.host.outlink_session()
+                    && matches!(
+                        action,
+                        FileAction::Open | FileAction::New(_) | FileAction::SaveAs
+                    ))
+            })
             .map(|(label, action)| self.menu_file(label, action, cx)),
         );
         let output = commands()
@@ -85,6 +92,17 @@ impl EditorView {
             )
             .child(self.menu_file("스프라이트 시트", FileAction::ExportSpriteSheet, cx));
         body = body.child(output);
+        if self.host.supports_recent_project_picker() {
+            let enabled = self.host.can_file(FileAction::Open);
+            body = body.child(
+                menu_button("최근 프로젝트", enabled).when(enabled, |button| {
+                    button.on_click(cx.listener(|v, _, w, cx| {
+                        v.close_work_menu(w, cx);
+                        v.host.open_recent_project_picker();
+                    }))
+                }),
+            );
+        }
         if !menu.recent.is_empty() {
             let recent = menu.recent.clone();
             let view = cx.weak_entity();

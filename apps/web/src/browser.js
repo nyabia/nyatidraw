@@ -2,6 +2,61 @@ let unsaved = false;
 const query = new URLSearchParams(location.search);
 const embeddedMode = query.get("nyatiMode");
 const hosted = embeddedMode === "embed" || embeddedMode === "popup";
+const outlink = query.get("outlink") === "1";
+const outlinkToken = outlink ? new URLSearchParams(location.hash.slice(1)).get("token") : null;
+const outlinkClient = outlink ? crypto.randomUUID() : null;
+let outlinkSequence = 0n;
+if (outlink && location.hash) history.replaceState(null, "", location.pathname + location.search);
+
+export function isOutlink() { return outlink; }
+
+async function outlinkRequest(path, options = {}) {
+  if (!outlink || !outlinkToken || !/^[a-f0-9]{32,128}$/i.test(outlinkToken)) {
+    throw new Error("Outlink 연결 주소를 다시 열어주세요.");
+  }
+  const response = await fetch("/outlink/" + path, {
+    ...options,
+    cache: "no-store", credentials: "omit",
+    headers: { ...options.headers, Authorization: "Bearer " + outlinkToken, "X-Outlink-Client": outlinkClient },
+  });
+  if (!response.ok) {
+    const error = new Error("Outlink 요청 실패 (" + response.status + ")");
+    error.status = response.status;
+    throw error;
+  }
+  return response;
+}
+
+export async function outlinkProject() {
+  const response = await outlinkRequest("project");
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+export async function outlinkPreview() {
+  const response = await outlinkRequest("preview");
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+export async function outlinkStatus() {
+  try {
+    await outlinkRequest("status");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function outlinkWrite(ntdr, png, finish) {
+  const prefix = new Uint8Array(16);
+  const lengths = new DataView(prefix.buffer);
+  lengths.setBigUint64(0, BigInt(ntdr.length), true);
+  lengths.setBigUint64(8, BigInt(png.length), true);
+  const sequence = String(++outlinkSequence);
+  await outlinkRequest(finish ? "finish" : "update", {
+    method: "POST", headers: { "X-Outlink-Sequence": sequence }, body: new Blob([prefix, ntdr, png], { type: "application/octet-stream" }),
+  });
+}
+
 const framed = window.parent !== window;
 let integration;
 let embedUi = {};
@@ -85,7 +140,7 @@ function validateIntegrationConfig(config) {
 }
 export function isHosted() { return hosted; }
 export function embedPrefersHistory() { return embeddedMode === "embed" && embedUi.layers === false && embedUi.history !== false; }
-export function canStartStandalone() { return !query.has("nyatiMode") && !framed; }
+export function canStartStandalone() { return !outlink && !query.has("nyatiMode") && !framed; }
 export function recoveryRequested() { return canStartStandalone() || integration?.recoverySlot !== undefined; }
 export function beginIntegration() {
   return new Promise((resolve, reject) => {
@@ -274,7 +329,6 @@ async function recoveryStorage() {
   return import(new URL(`./worker/${assets.storage}`, document.baseURI).href);
 }
 export function recentProjectsEnabled() { return integration?.library !== undefined; }
-export function openedRecentProject() { return integration?.openedRecent === true; }
 export function setFinalCheckpoint(saved) {
   integration.finalCheckpoint = saved ? recoveryId : undefined;
 }
@@ -292,7 +346,7 @@ async function chooseRecentProject(projects) {
     item.append(button);
     list.append(item);
   }
-  sendIntegration("choosing-project");
+  dialog.returnValue = "";
   try {
     return await new Promise(resolve => {
       dialog.onclick = event => {
@@ -305,7 +359,6 @@ async function chooseRecentProject(projects) {
   } finally {
     dialog.onclick = dialog.onclose = null;
     list.replaceChildren();
-    sendIntegration("project-chosen");
   }
 }
 export async function loadWorkspace() {
@@ -313,15 +366,17 @@ export async function loadWorkspace() {
     throw new Error("복구 작업 공간에 접근할 수 없습니다.");
   }
   const storage = await recoveryStorage();
-  const draft = await storage.loadWorkspace(integration?.recoverySlot ?? null);
-  if (draft !== null || !recentProjectsEnabled()) return draft;
+  return storage.loadWorkspace(integration?.recoverySlot ?? null);
+}
+export async function openRecentProject() {
+  if (!recentProjectsEnabled() || !workspaceClaimed) return null;
+  const storage = await recoveryStorage();
   const projects = await storage.recentProjects(integration.library);
-  if (!projects.length) return null;
+  if (!projects.length) throw new Error("최근 프로젝트가 없습니다.");
   const project = await chooseRecentProject(projects);
   if (!project) return null;
   const bytes = await storage.loadWorkspace(project.slot);
   if (!bytes) throw new Error("최근 프로젝트가 만료되었거나 삭제되었습니다.");
-  integration.openedRecent = true;
   return bytes;
 }
 async function retireHostedRecovery() {

@@ -13,8 +13,8 @@ use gpui_kit::{
 };
 use nyatidraw_api::{CanvasSpec, EditorCommand, FrameId, Revision, UiProjection};
 use nyatidraw_editor_gpui::{
-    CanvasDialog, CanvasDialogAction, EditorHost, EditorView, FileAction, PenScroll,
-    PenScrollResult,
+    BrowserSaveStatus, CanvasDialog, CanvasDialogAction, EditorHost, EditorView, FileAction,
+    PenScroll, PenScrollResult,
 };
 use nyatidraw_editor_ui::{
     preview::{FrameThumbnailSnapshot, LayerThumbnailSnapshot},
@@ -22,8 +22,8 @@ use nyatidraw_editor_ui::{
 };
 use nyatidraw_input::{CanvasInputMode, PressurePreset};
 use nyatidraw_web::host::{
-    BrowserEditor, EditorModal, MAX_CANVAS_EDGE, can_start_standalone, download_recovery_file,
-    host_toolbar_active, install_host_toolbar,
+    BrowserEditor, EditorModal, MAX_CANVAS_EDGE, RecoveryStatus, can_start_standalone,
+    download_recovery_file, host_toolbar_active, install_host_toolbar,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -113,6 +113,23 @@ fn panel_edges(bounds: &[Bounds<Pixels>]) -> Vec<f32> {
 }
 
 impl EditorHost for WebHost {
+    fn browser_save_status(&self) -> Option<BrowserSaveStatus> {
+        Some(match self.editor.recovery_status() {
+            RecoveryStatus::Idle => BrowserSaveStatus::Idle,
+            RecoveryStatus::Pending => BrowserSaveStatus::Pending,
+            RecoveryStatus::Saving => BrowserSaveStatus::Saving,
+            RecoveryStatus::Saved => BrowserSaveStatus::Saved,
+            RecoveryStatus::Failed => BrowserSaveStatus::Failed,
+            RecoveryStatus::Disconnected => BrowserSaveStatus::Disconnected,
+        })
+    }
+    fn outlink_session(&self) -> bool {
+        self.editor.outlink_session()
+    }
+    fn finish_outlink(&self) -> Result<(), String> {
+        self.editor.finish_outlink();
+        Ok(())
+    }
     fn transform_scale_mode(&self) -> nyatidraw_api::TransformScaleMode {
         self.editor.transform_scale_mode()
     }
@@ -164,6 +181,12 @@ impl EditorHost for WebHost {
     }
     fn take_legacy_panel_heights(&self) -> Option<nyatidraw_editor_ui::layout_store::PanelHeights> {
         self.editor.take_legacy_panel_heights()
+    }
+    fn supports_recent_project_picker(&self) -> bool {
+        self.editor.recent_projects_enabled()
+    }
+    fn open_recent_project_picker(&self) {
+        self.editor.open_recent_project();
     }
     fn can_file(&self, _: FileAction) -> bool {
         self.editor.ready() && !self.editor.busy() && self.editor.modal().is_none()
@@ -233,9 +256,6 @@ impl EditorHost for WebHost {
     fn panel_visible(&self, key: &str) -> bool {
         panel_visible(key)
     }
-    fn supports_compact_workspace(&self) -> bool {
-        true
-    }
     fn document_canvas_visible(&self, visible: bool) {
         show_canvas(visible);
     }
@@ -302,6 +322,14 @@ impl EditorHost for WebHost {
         if !self.editor.ready() || self.editor.busy() || self.editor.modal().is_some() {
             return Err("작업을 준비하거나 확인을 기다리는 중입니다.".to_owned());
         }
+        if self.editor.outlink_session()
+            && matches!(
+                action,
+                FileAction::New(_) | FileAction::Open | FileAction::SaveAs
+            )
+        {
+            return Err("Outlink 연결에서는 현재 그림만 편집할 수 있습니다.".into());
+        }
         match action {
             FileAction::New(canvas) => self.editor.create_document(canvas)?,
             FileAction::Open => self.editor.open(),
@@ -344,7 +372,7 @@ fn schedule_refresh() {
                 editor.busy(),
                 editor.hosted() && !host_toolbar_active(),
             );
-            display_recovery(editor.recovery_description(), editor.recovery_available());
+            display_recovery("", editor.recovery_available());
             if let Some(picker) = editor.picker() {
                 let [x, y] = picker.cursor_css;
                 let image = picker

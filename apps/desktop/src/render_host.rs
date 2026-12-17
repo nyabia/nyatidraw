@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -57,35 +57,17 @@ pub(crate) struct BackdropRequest {
     pub size: [u32; 2],
     pub scale: f64,
     pub epoch: u64,
+    pub urgent: bool,
+    pub input_serial: u64,
     pub reply: async_channel::Sender<Result<image::Frame, String>>,
 }
 
 impl BackdropRequest {
     fn capture(&self, renderer: &mut CanvasSurfaceRenderer) -> Result<image::Frame, String> {
-        let mut frame = renderer.canvas.overlay_viewport(self.size, self.scale)?;
-        // The native present shader samples an opaque linear RGBA8 viewport;
-        // sRGB surfaces encode RGB on write. GPUI wants those display bytes in BGRA.
-        if renderer.config.format.is_srgb() {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            static ENCODE: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| {
-                std::array::from_fn(|i| {
-                    (nyatidraw_tiles::color::linear_to_srgb(f64::from(i as u8) / 255.) * 255.)
-                        .round() as u8
-                })
-            });
-            let encode = &*ENCODE;
-            for pixel in frame.pixels.chunks_exact_mut(4) {
-                let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(|c| encode[usize::from(c)]);
-                pixel[..3].copy_from_slice(&[b, g, r]);
-            }
-        } else {
-            for pixel in frame.pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-        }
-        Ok(image::Frame::new(
-            image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
-                .expect("GPU readback supplies tightly packed four-channel pixels"),
+        let frame = renderer.canvas.overlay_viewport(self.size, self.scale)?;
+        Ok(crate::native_canvas::display_frame(
+            frame,
+            renderer.config.format.is_srgb(),
         ))
     }
 }
@@ -283,12 +265,18 @@ impl RenderHost {
     }
 }
 
-fn wait_for_batch(inner: &Inner, renderer: &CanvasSurfaceRenderer, closing: bool) -> Pending {
+fn wait_for_batch(
+    inner: &Inner,
+    renderer: &CanvasSurfaceRenderer,
+    closing: bool,
+    prefetch: bool,
+) -> Pending {
     let mut pending = inner
         .pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     while !pending.wake
+        && !prefetch
         && !closing
         && !inner.live_ink.is_saving_as()
         && !renderer.canvas.has_pending_artwork()
@@ -299,9 +287,18 @@ fn wait_for_batch(inner: &Inner, renderer: &CanvasSurfaceRenderer, closing: bool
             .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
     if !pending.wake {
+        let delay = if prefetch
+            && !closing
+            && !inner.live_ink.is_saving_as()
+            && !renderer.canvas.has_pending_artwork()
+        {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(20)
+        };
         pending = inner
             .changed
-            .wait_timeout(pending, Duration::from_millis(20))
+            .wait_timeout(pending, delay)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
     }
@@ -309,27 +306,40 @@ fn wait_for_batch(inner: &Inner, renderer: &CanvasSurfaceRenderer, closing: bool
     pending.take_batch()
 }
 
-fn run(inner: &Inner) {
+fn create_renderer(inner: &Inner) -> Option<CanvasSurfaceRenderer> {
     use windows::Win32::Foundation::HWND;
-    println!(
-        "desktop-render event=worker-started thread={:?} hwnd-owner=different-thread",
-        thread::current().id()
-    );
     let hwnd = HWND(inner.child as *mut std::ffi::c_void);
-    let mut renderer = match CanvasSurfaceRenderer::new(hwnd, inner.live_ink.clone()) {
-        Ok(renderer) => renderer,
+    match CanvasSurfaceRenderer::new(hwnd, inner.live_ink.clone()) {
+        Ok(renderer) => Some(renderer),
         Err(error) => {
             inner.live_ink.publish_workspace_error(error);
             inner.live_ink.publish_close_status(CloseStatus::Failed {
                 project_saved: false,
                 project_path: String::new(),
             });
-            return;
+            None
         }
+    }
+}
+
+fn run(inner: &Inner) {
+    let Some(mut renderer) = create_renderer(inner) else {
+        return;
     };
+    println!(
+        "desktop-render event=worker-started thread={:?} hwnd-owner=different-thread",
+        thread::current().id()
+    );
+    render_loop(inner, &mut renderer);
+    drop(renderer);
+}
+
+fn render_loop(inner: &Inner, renderer: &mut CanvasSurfaceRenderer) {
     let mut closing = false;
+    let mut deferred_backdrop: Option<BackdropRequest> = None;
+    let mut last_prefetch: Option<Instant> = None;
     loop {
-        let work = wait_for_batch(inner, &renderer, closing);
+        let work = wait_for_batch(inner, renderer, closing, deferred_backdrop.is_some());
         let _frame_batch = crate::performance::FrameBatch::begin(
             work.retire || work.controls.close || work.controls.reopen || work.controls.save_as,
         );
@@ -369,6 +379,7 @@ fn run(inner: &Inner) {
             closing = true;
         }
         if closing {
+            deferred_backdrop = None;
             renderer.canvas.poll_close();
             if work.wake
                 && let Err(error) = renderer.present_retained_frame()
@@ -376,18 +387,48 @@ fn run(inner: &Inner) {
                 inner.live_ink.publish_workspace_error(error);
             }
         } else {
-            if let Some(request) = work.backdrop
-                && !work.geometry.visible
-                && request.epoch == inner.live_ink.project_epoch()
-                && !request.reply.is_closed()
-            {
+            if work.backdrop.is_some() {
+                deferred_backdrop = work.backdrop;
+            }
+            if deferred_backdrop.as_ref().is_some_and(|request| {
+                request.epoch != inner.live_ink.project_epoch()
+                    || request.reply.is_closed()
+                    || (!request.urgent
+                        && (!work.geometry.visible
+                            || request.input_serial != inner.live_ink.backdrop_input_state().0))
+            }) {
+                deferred_backdrop = None;
+            }
+            let capture_ready = deferred_backdrop.as_ref().is_some_and(|request| {
+                if request.urgent {
+                    !work.geometry.visible
+                } else {
+                    !work.wake
+                        && work.geometry.visible
+                        && !renderer.canvas.has_pending_artwork()
+                        && !inner.live_ink.is_saving_as()
+                        && !inner.live_ink.backdrop_input_state().1
+                        && last_prefetch.is_none_or(|last| last.elapsed() >= Duration::from_secs(3))
+                }
+            });
+            if capture_ready && let Some(request) = deferred_backdrop.take() {
                 renderer
                     .canvas
                     .poll_save_as(&renderer.device, &renderer.queue);
-                let result = request.capture(&mut renderer);
+                let result = request.capture(renderer);
+                if !request.urgent {
+                    last_prefetch = Some(Instant::now());
+                }
                 if request.reply.try_send(result).is_ok() {
                     inner.live_ink.notify_ui();
                 }
+                continue;
+            }
+            if !work.wake
+                && deferred_backdrop.is_some()
+                && !renderer.canvas.has_pending_artwork()
+                && !inner.live_ink.is_saving_as()
+            {
                 continue;
             }
             if let Err(error) = renderer.render() {
@@ -395,6 +436,4 @@ fn run(inner: &Inner) {
             }
         }
     }
-    // Explicit retirement ordering is part of the raw surface safety contract.
-    drop(renderer);
 }

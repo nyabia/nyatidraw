@@ -312,6 +312,14 @@ impl DesktopCanvasHandle {
     pub(crate) fn save_as(&self, path: std::path::PathBuf) -> Result<(), String> {
         crate::save_as::validate_target(&path)?;
         self.live_ink.queue_save_as(path)?;
+        self.signal_transfer()
+    }
+    pub(crate) fn outlink(&self, link: std::sync::Arc<crate::outlink::Link>) -> Result<(), String> {
+        self.live_ink
+            .queue_transfer(crate::outlink::Transfer::Outlink(link))?;
+        self.signal_transfer()
+    }
+    fn signal_transfer(&self) -> Result<(), String> {
         // SAFETY: posts a payload-free wakeup to the owned child window.
         if let Err(error) =
             unsafe { PostMessageW(Some(self.hwnd), WM_NAYATI_SAVE_AS, WPARAM(0), LPARAM(0)) }
@@ -1751,7 +1759,7 @@ impl CanvasSurfaceRenderer {
         let composition = composition_surface::CompositionSurface::new(parent)?;
         let surface = composition.create_surface(&instance)?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+            power_preference: wgpu::PowerPreference::None,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
@@ -1876,7 +1884,7 @@ impl CanvasSurfaceRenderer {
         Ok(())
     }
 
-    pub(crate) fn save_as(&mut self, path: std::path::PathBuf) -> Result<(), String> {
+    pub(crate) fn save_as(&mut self, path: crate::outlink::Transfer) -> Result<(), String> {
         self.mask_present_trace.stop();
         self.canvas.save_as(
             &self.device,

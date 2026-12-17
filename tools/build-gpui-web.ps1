@@ -70,7 +70,12 @@ try {
     $wasmName = "editor-$wasmHash.wasm"
     Move-Item -LiteralPath $wasmPath -Destination (Join-Path $staging $wasmName)
     $js = Join-Path $pkg 'editor.js'
-    [IO.File]::WriteAllText($js, [IO.File]::ReadAllText($js).Replace('editor_bg.wasm', "../$wasmName"))
+    $bindingsSource = [IO.File]::ReadAllText($js).Replace('editor_bg.wasm', "../$wasmName")
+    # GPUI 0.10 requests a discrete GPU for its own surface. Scope this override to our WASM module.
+    $adapterCall = 'arg0.requestAdapter(arg1)'
+    if (!$bindingsSource.Contains($adapterCall)) { throw 'Check the WebGPU binding after changing wasm-bindgen.' }
+    $adapterPolicy = [IO.File]::ReadAllText((Join-Path $app 'adapter.js'))
+    [IO.File]::WriteAllText($js, $bindingsSource.Replace($adapterCall, 'editorAdapter(arg0, arg1)') + "`n" + $adapterPolicy)
     $hashes = Get-ChildItem -LiteralPath $pkg -File -Recurse | Sort-Object FullName | Get-FileHash -Algorithm SHA256
     $bundleHash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($hashes.Hash -join '')))
     $bindingsDir = 'pkg-' + [Convert]::ToHexString($bundleHash).ToLowerInvariant().Substring(0, 20)

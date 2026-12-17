@@ -142,8 +142,8 @@ fn settings_path() -> Option<PathBuf> {
                 .map(|path| PathBuf::from(path).with_extension("colors"))
         })
         .or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|base| PathBuf::from(base).join("NyatiDraw").join("palette.colors"))
+            crate::layout_store::application_data()
+                .map(|base| base.join("NyatiDraw").join("palette.colors"))
         })
 }
 

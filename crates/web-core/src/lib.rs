@@ -279,6 +279,7 @@ pub struct WebDocument {
     redo: Vec<Artwork>,
     tool: WebTool,
     settings: [BrushSettings; WebTool::ALL.len()],
+    brush_blend_mode: LayerBlendMode,
     foreground: [u8; 4],
     background: [u8; 4],
     evaluator: RoundBrushEvaluator,
@@ -339,6 +340,7 @@ impl WebDocument {
             redo: Vec::new(),
             tool: WebTool::default(),
             settings: WebTool::ALL.map(BrushSettings::for_tool),
+            brush_blend_mode: LayerBlendMode::Normal,
             foreground: [0, 0, 0, 255],
             background: [255; 4],
             evaluator: RoundBrushEvaluator::default(),
@@ -438,6 +440,26 @@ impl WebDocument {
     #[must_use]
     pub fn redo_len(&self) -> usize {
         self.redo.len()
+    }
+
+    #[must_use]
+    pub const fn brush_blend_mode(&self) -> LayerBlendMode {
+        self.brush_blend_mode
+    }
+
+    /// Sets the transient image brush blend mode.
+    /// # Errors
+    /// Rejects changes while drawing or with a different tool or mask target.
+    pub fn set_brush_blend_mode(&mut self, mode: LayerBlendMode) -> Result<(), WebError> {
+        self.require_idle()?;
+        if self.tool != WebTool::SoftBrush
+            || self.brush_settings().mode.is_wet()
+            || self.raster_target() != nyatidraw_api::RasterEditTarget::Image(self.active_layer())
+        {
+            return Err(WebError::InvalidBrush);
+        }
+        self.brush_blend_mode = mode;
+        Ok(())
     }
 
     /// # Errors

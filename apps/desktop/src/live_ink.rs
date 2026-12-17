@@ -184,7 +184,7 @@ struct LiveInkInner {
     project_epoch: AtomicU64,
     canvas_client_css_origin: Mutex<Option<[f64; 2]>>,
     activation_notice: Mutex<Option<String>>,
-    save_as_path: Mutex<Option<std::path::PathBuf>>,
+    transfer: Mutex<Option<crate::outlink::Transfer>>,
     saving_as: AtomicBool,
     redraw_notifier: Mutex<Option<Notifier>>,
     ui_notifier: Mutex<Option<Notifier>>,
@@ -457,7 +457,7 @@ impl LiveInkBridge {
                 project_epoch: AtomicU64::new(0),
                 canvas_client_css_origin: Mutex::new(None),
                 activation_notice: Mutex::new(None),
-                save_as_path: Mutex::new(None),
+                transfer: Mutex::new(None),
                 saving_as: AtomicBool::new(false),
                 redraw_notifier: Mutex::new(None),
                 ui_notifier: Mutex::new(None),
@@ -890,6 +890,16 @@ impl LiveInkBridge {
             protocol.projection.drawing_tool,
             Pencil | Pen | Brush | Eraser
         ) && protocol.projection.brush_settings.smoothing == 0
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn backdrop_input_state(&self) -> (u64, bool) {
+        let raw = self.raw_input();
+        let stats = raw.queue.stats();
+        (
+            stats.enqueued.saturating_add(stats.rejected_transitions),
+            raw.admitted_active || !raw.queue.is_empty() || !raw.pending_transitions.is_empty(),
+        )
     }
 
     pub(crate) fn protocol_snapshot(&self) -> (UiProjection, Option<EventEnvelope>) {
@@ -1421,6 +1431,10 @@ impl LiveInkBridge {
     }
 
     pub(crate) fn queue_save_as(&self, path: std::path::PathBuf) -> Result<(), String> {
+        self.queue_transfer(crate::outlink::Transfer::SaveAs(path))
+    }
+
+    pub(crate) fn queue_transfer(&self, path: crate::outlink::Transfer) -> Result<(), String> {
         if self.protocol_snapshot().0.edit.transform.is_some() {
             return Err("변형을 확정하거나 취소한 뒤 저장하세요.".into());
         }
@@ -1438,7 +1452,7 @@ impl LiveInkBridge {
         }
         *self
             .inner
-            .save_as_path
+            .transfer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
         drop(commands);
@@ -1447,9 +1461,9 @@ impl LiveInkBridge {
         Ok(())
     }
 
-    pub(crate) fn take_save_as(&self) -> Option<std::path::PathBuf> {
+    pub(crate) fn take_save_as(&self) -> Option<crate::outlink::Transfer> {
         self.inner
-            .save_as_path
+            .transfer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()

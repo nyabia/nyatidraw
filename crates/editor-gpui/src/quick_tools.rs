@@ -44,8 +44,7 @@ pub(super) const TOOLS: [(ToolCommand, &str, IconName, &str, &str); 5] = [
 
 impl EditorView {
     pub(super) fn show_quick_tools(&self) -> bool {
-        self.host.supports_compact_workspace()
-            && self.enabled_panel(PanelKind::Tools)
+        self.enabled_panel(PanelKind::Tools)
             && (self.compact_workspace || !self.dock_tools_visible(self.projection.dock.root()))
     }
 

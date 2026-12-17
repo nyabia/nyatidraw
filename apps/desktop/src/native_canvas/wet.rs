@@ -5,9 +5,35 @@ use super::{
 };
 use nyatidraw_paint_cpu::{SelectionMask, wet::WetStroke};
 
-pub(super) fn mode(drawing: &DrawingConfig) -> Option<BrushMode> {
-    let mode = drawing.brush_settings.mode;
-    (drawing.tool == DrawingTool::Brush && mode.is_wet()).then_some(mode)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Smudge,
+    Blur,
+    Blend(nyatidraw_api::LayerBlendMode, [u8; 4]),
+}
+
+impl Mode {
+    fn stroke(self) -> WetStroke {
+        match self {
+            Self::Blend(mode, color) => WetStroke::blend(mode, color),
+            Self::Smudge => WetStroke::new(BrushMode::Smudge).expect("smudge"),
+            Self::Blur => WetStroke::new(BrushMode::Blur).expect("blur"),
+        }
+    }
+}
+
+pub(super) fn mode(drawing: &DrawingConfig) -> Option<Mode> {
+    if drawing.tool != DrawingTool::Brush {
+        return None;
+    }
+    match drawing.brush_settings.mode {
+        BrushMode::Smudge => Some(Mode::Smudge),
+        BrushMode::Blur => Some(Mode::Blur),
+        _ if drawing.brush_blend_mode != nyatidraw_api::LayerBlendMode::Normal => Some(
+            Mode::Blend(drawing.brush_blend_mode, drawing.stroke_color().0),
+        ),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -34,7 +60,7 @@ impl Preview {
         layer: LayerId,
         alpha_locked: bool,
         selection: Option<Arc<SelectionMask>>,
-        mode: BrushMode,
+        mode: Mode,
     ) -> Self {
         Self {
             generation,
@@ -42,7 +68,7 @@ impl Preview {
             layer,
             alpha_locked,
             selection,
-            stroke: WetStroke::new(mode).expect("captured wet mode"),
+            stroke: mode.stroke(),
             waiting: Vec::new(),
             edits: BTreeMap::new(),
         }
@@ -147,7 +173,7 @@ impl ActiveCanvas {
 }
 
 pub(super) fn commit_stroke(
-    mode: BrushMode,
+    mode: Mode,
     request: &ClosedStrokeRequest,
     editable: &LayerTree,
     session: &mut HeadlessStrokeSession,
@@ -169,15 +195,15 @@ pub(super) fn commit_stroke(
     )
     .map_err(|error| format!("획 재생 실패: {error:?}"))?;
     // A short drag can end before a wide brush has emitted its second dab.
-    if mode == BrushMode::Smudge {
+    if mode == Mode::Smudge {
         dabs.push(nyatidraw_brush::dab_for(
             &request.brush.preset,
             *request.samples.last().expect("validated replay"),
         ));
     }
     let mut edits = BTreeMap::new();
-    let dirty = WetStroke::new(mode)
-        .ok_or("지원하지 않는 브러시입니다.")?
+    let dirty = mode
+        .stroke()
         .paint(
             request.layer,
             &dabs,

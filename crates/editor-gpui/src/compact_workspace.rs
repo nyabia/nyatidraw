@@ -95,6 +95,13 @@ impl EditorView {
             .min_h_0()
             .flex()
             .flex_col()
+            .children(self.browser_save_control(cx).map(|control| {
+                div()
+                    .flex()
+                    .justify_end()
+                    .bg(rgb(theme::COMPACT_TOOLBAR))
+                    .child(control)
+            }))
             .child(body)
             .child(bar)
     }
@@ -203,6 +210,11 @@ impl EditorView {
             ("레이어로 가져오기", FileAction::ImportLayer),
             ("스프라이트 시트", FileAction::ExportSpriteSheet),
         ] {
+            if self.host.outlink_session()
+                && matches!(action, FileAction::Open | FileAction::New(_))
+            {
+                continue;
+            }
             let enabled = self.host.can_file(action);
             files = files.child(control(label, enabled).min_h(px(44.)).px_2().when(
                 enabled,
@@ -213,8 +225,21 @@ impl EditorView {
                 },
             ));
         }
+        if self.host.supports_recent_project_picker() {
+            let enabled = self.host.can_file(FileAction::Open);
+            files = files.child(
+                control("최근 프로젝트", enabled)
+                    .min_h(px(44.))
+                    .px_2()
+                    .when(enabled, |button| {
+                        button.on_click(cx.listener(|view, _, _, _| {
+                            view.host.open_recent_project_picker();
+                        }))
+                    }),
+            );
+        }
         menu = menu
-            .child(self.toolbar(PanelKind::Viewport, false, window, cx))
+            .child(self.toolbar(PanelKind::Viewport, false, false, window, cx))
             .child(
                 div().child(
                     self.command_button(
@@ -226,8 +251,11 @@ impl EditorView {
                     .min_h(px(44.)),
                 ),
             )
-            .child(self.toolbar(PanelKind::CanvasActions, false, window, cx))
-            .child(files);
+            .child(self.toolbar(PanelKind::CanvasActions, false, false, window, cx))
+            .child(files)
+            .when(self.host.supports_outlink(), |menu| {
+                menu.child(self.start_outlink_button(cx))
+            });
         menu.child(
             div()
                 .flex()

@@ -495,6 +495,9 @@ impl WebUiBackend {
                 }
                 Ok(())
             }
+            ToolCommand::SetBrushBlendMode(mode) => self
+                .editor
+                .try_preferences(|document| document.set_brush_blend_mode(mode)),
             ToolCommand::SelectBrushMode(mode) => {
                 if self
                     .active_brush_mode()
@@ -669,6 +672,13 @@ impl WebUiBackend {
                     return Err(nyatidraw_web_core::WebError::InvalidBrush);
                 }
                 document.set_foreground(color);
+                Ok(())
+            }),
+            ToolCommand::SetBackgroundColor(color) => self.editor.try_preferences(|document| {
+                if color[3] == 0 {
+                    return Err(nyatidraw_web_core::WebError::InvalidBrush);
+                }
+                document.set_background(color);
                 Ok(())
             }),
             ToolCommand::SwapColors => self.editor.try_preferences(|document| {
@@ -849,6 +859,7 @@ impl WebUiBackend {
             projection.drawing_tool = runtime.selected_tool;
             projection.brush_size_tenths = ratio_u16(settings.size_px * 10.0);
             projection.brush_opacity_u16 = ratio_u16(settings.opacity * 65535.0);
+            projection.brush_blend_mode = document.brush_blend_mode();
             projection.brush_settings = BrushSettings {
                 mode: settings.mode,
                 legacy_tip: settings.legacy_tip,

@@ -14,12 +14,22 @@ pub fn mask_thumbnail_frame(
     snapshot: &TileSnapshot,
     canvas: CanvasSpec,
     dimensions: [u16; 2],
+    region: [u32; 4],
 ) -> Result<MaskThumbnailFrame, String> {
     canvas
         .validate()
         .map_err(|error| format!("mask-preview-page:{error:?}"))?;
     let [width, height] = dimensions;
-    if width == 0
+    let [left, top, crop_width, crop_height] = region;
+    if crop_width == 0
+        || crop_height == 0
+        || left
+            .checked_add(crop_width)
+            .is_none_or(|r| r > canvas.width_px)
+        || top
+            .checked_add(crop_height)
+            .is_none_or(|b| b > canvas.height_px)
+        || width == 0
         || height == 0
         || u32::from(width) > LAYER_THUMBNAIL_MAX_WIDTH
         || u32::from(height) > LAYER_THUMBNAIL_MAX_HEIGHT
@@ -28,9 +38,9 @@ pub fn mask_thumbnail_frame(
     }
     let mut pixels = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
     for y in 0..height {
-        let source_y = source_coordinate(y, height, canvas.height_px)?;
+        let source_y = source_coordinate(y, height, crop_height, top)?;
         for x in 0..width {
-            let source_x = source_coordinate(x, width, canvas.width_px)?;
+            let source_x = source_coordinate(x, width, crop_width, left)?;
             let coverage = snapshot.coverage_at(mask, default_coverage, [source_x, source_y]);
             pixels.extend_from_slice(&[coverage; 4]);
         }
@@ -52,7 +62,13 @@ pub fn mask_thumbnail_frame(
     })
 }
 
-fn source_coordinate(output: u16, extent: u16, page_extent: u32) -> Result<i32, String> {
+fn source_coordinate(
+    output: u16,
+    extent: u16,
+    page_extent: u32,
+    offset: u32,
+) -> Result<i32, String> {
     let numerator = (u64::from(output) * 2 + 1) * u64::from(page_extent);
-    i32::try_from(numerator / (u64::from(extent) * 2)).map_err(|_| "mask-preview-coordinate".into())
+    i32::try_from(u64::from(offset) + numerator / (u64::from(extent) * 2))
+        .map_err(|_| "mask-preview-coordinate".into())
 }

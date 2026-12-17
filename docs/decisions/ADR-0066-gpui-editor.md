@@ -34,3 +34,9 @@ Windows와 웹에서 빌드하는 편집 UI는 GPUI 하나다. 구형 실행 대
 - 최적화된 웹 빌드에서 색상환으로 빨간색을 선택해 그린 후 다시 열었을 때 714×758 캔버스가 픽셀 단위로 일치했다. 보기 각도를 35°로 입력한 후 0°로 초기화해 같은 픽셀로 돌아오는 것도 확인했다. WebGPU와 WebGL2를 모두 비활성화한 환경에서는 HTML 복구 버튼이 IndexedDB에 보관된 원본과 같은 바이트를 내려받았다.
 - GPUI Kit의 웹 UI는 캔버스에 그려진다. 확인한 Edge 접근성 트리에는 패널의 버튼과 슬라이더가 나타나지 않았다. 이전 DOM UI 수준의 스크린 리더 지원에는 GPUI 의미 트리를 브라우저에 전달하고 포커스와 동작을 되돌려 보내는 어댑터가 필요하다. [GPUI Kit 웹 지원 범위](https://gpui-kit.com/docs/webassembly/#web-capabilities-to-plan-for)
 - 실제 Windows 펜과 iPad의 Apple Pencil, 기기별 감촉과 화면 표시 지연은 별도 확인 대상이다.
+
+## Linux 및 macOS의 편집기 연결
+
+데스크톱과 웹의 하단 메뉴 전환 기준을 화면 크기로 통일한다. Windows의 네이티브 캔버스는 빠른 도구가 가려지지 않도록 옆 공간을 확보한다. Linux와 macOS는 공용 wgpu 캔버스를 별도 스레드에서 렌더링해 GPUI 이미지로 표시한다. 가장 최근에 완성한 프레임 하나만 대기시키고 창 크기가 바뀌기 전의 화면은 버린다. 이 경로에는 GPU에서 CPU로 읽는 비용이 있으며 Windows의 직접 표시와 동등한 성능을 가정하지 않는다.
+
+파일 대화상자는 기존 rfd 0.17.2를 쓴다. Linux에서 XDG 포털과 Wayland 기능을 켰다. WSL Ubuntu의 Xvfb와 Vulkan llvmpipe에서 가상 마우스 입력, 저장, PNG 출력, 정상 종료, 다시 열기와 좁은 창 전환을 확인했다. Linux 실기 펜 입력, Wayland 세션, macOS는 미검증이다.

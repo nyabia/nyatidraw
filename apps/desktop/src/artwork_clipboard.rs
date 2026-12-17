@@ -3,6 +3,7 @@
 //! registered PNG or bounded Windows DIB input.
 use nyatidraw_paint_cpu::RasterFragment;
 
+#[cfg(any(windows, test))]
 pub(crate) mod dib;
 
 pub(crate) use nyatidraw_editor::pixel_edit::ArtworkClipboard;
@@ -190,6 +191,17 @@ fn decode_exact(bytes: &[u8]) -> Result<RasterFragment, String> {
     RasterFragment::new(origin, size, pixels.to_vec()).map_err(|e| format!("Clipboard: {e:?}"))
 }
 
+#[cfg(unix)]
+impl ArtworkClipboard for SystemClipboard {
+    fn write(&mut self, _: &RasterFragment) -> Result<(), String> {
+        Err("이 플랫폼은 아직 시스템 클립보드에 그림을 복사할 수 없습니다.".into())
+    }
+    fn read(&mut self) -> Result<RasterFragment, String> {
+        Err("이 플랫폼은 아직 시스템 클립보드에서 그림을 붙여넣을 수 없습니다.".into())
+    }
+}
+
+#[cfg(windows)]
 mod windows_clipboard {
     use super::{
         ArtworkClipboard, MAX_BYTES, RasterFragment, SystemClipboard, decode_exact, dib,

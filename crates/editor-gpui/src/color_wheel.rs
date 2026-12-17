@@ -20,6 +20,7 @@ pub(super) struct Wheel {
     saturation: f32,
     value: f32,
     authority: Option<[u8; 4]>,
+    background: bool,
     drag: Option<ColorDrag>,
     focus: [FocusHandle; 3],
     ring: ImageSource,
@@ -37,6 +38,7 @@ impl Wheel {
             saturation: 0.,
             value: 0.,
             authority: None,
+            background: false,
             drag: None,
             focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             panel_size: Rc::default(),
@@ -101,6 +103,20 @@ impl Wheel {
             };
             self.hue = (sector / 6.).rem_euclid(1.);
         }
+    }
+
+    pub(super) fn channels(&mut self, rgba: [u8; 4]) -> [f32; 3] {
+        self.sync(rgba);
+        [self.hue, self.saturation, self.value]
+    }
+
+    pub(super) fn set_channel(&mut self, mut rgba: [u8; 4], index: usize, value: f32) -> [u8; 4] {
+        let mut channels = self.channels(rgba);
+        channels[index] = value;
+        [self.hue, self.saturation, self.value] = channels;
+        rgba[..3].copy_from_slice(&Self::rgb(self.hue, self.saturation, self.value));
+        self.authority = Some(rgba);
+        rgba
     }
 
     fn rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
@@ -191,14 +207,23 @@ impl EditorView {
     fn commit_color(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.host.snapshot();
         let [r, g, b] = Wheel::rgb(self.wheel.hue, self.wheel.saturation, self.wheel.value);
-        let color = [r, g, b, snapshot.brush_color[3]];
+        let current = if self.wheel.background {
+            snapshot.background_color
+        } else {
+            snapshot.brush_color
+        };
+        let color = [r, g, b, current[3]];
         if self.epoch == self.host.project_epoch()
-            && self.wheel.authority == Some(snapshot.brush_color)
-            && color != snapshot.brush_color
+            && self.wheel.authority == Some(current)
+            && color != current
         {
             self.send_at(
                 snapshot.revision,
-                EditorCommand::Tool(ToolCommand::SetColor(color)),
+                EditorCommand::Tool(if self.wheel.background {
+                    ToolCommand::SetBackgroundColor(color)
+                } else {
+                    ToolCommand::SetColor(color)
+                }),
                 cx,
             );
         }
@@ -323,8 +348,13 @@ impl EditorView {
         &mut self,
         color: [u8; 4],
         edge: f32,
+        background: bool,
         cx: &Context<Self>,
     ) -> (AnyElement, [u8; 4]) {
+        if self.wheel.background != background {
+            self.wheel.cancel();
+            self.wheel.background = background;
+        }
         self.wheel.sync(color);
         let (h, s, v) = (self.wheel.hue, self.wheel.saturation, self.wheel.value);
         let drag_handlers = self.color_drag_handlers(cx);

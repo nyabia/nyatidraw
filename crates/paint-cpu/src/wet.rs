@@ -1,7 +1,7 @@
 //! Image-only brushes. Each dab reads the previous dab's pixels, never its own writes.
 use std::collections::{BTreeMap, BTreeSet};
 
-use nyatidraw_api::{BrushMode, DrawingTool, LayerId};
+use nyatidraw_api::{BrushMode, DrawingTool, LayerBlendMode, LayerId};
 use nyatidraw_brush::BrushDab;
 use nyatidraw_input::Point;
 use nyatidraw_tiles::{TILE_BYTE_LEN, TILE_EDGE, TileKey};
@@ -114,23 +114,46 @@ impl WetBudget {
 
 /// Reusable source window and filter scratch. No page-sized or per-dab tile snapshots.
 pub struct WetStroke {
-    smudge: bool,
+    operation: PixelOperation,
     previous: Option<Point>,
     source: Vec<Pixel>,
     columns: Vec<[u32; 4]>,
     row: Vec<Pixel>,
 }
 
+enum PixelOperation {
+    Smudge,
+    Blur,
+    Blend(LayerBlendMode, Pixel),
+}
+
 impl WetStroke {
     #[must_use]
     pub fn new(mode: BrushMode) -> Option<Self> {
-        mode.is_wet().then_some(Self {
-            smudge: mode == BrushMode::Smudge,
+        Some(Self::with_operation(match mode {
+            BrushMode::Smudge => PixelOperation::Smudge,
+            BrushMode::Blur => PixelOperation::Blur,
+            _ => return None,
+        }))
+    }
+
+    #[must_use]
+    pub fn blend(mode: LayerBlendMode, color: [u8; 4]) -> Self {
+        let [r, g, b, a] = color;
+        Self::with_operation(PixelOperation::Blend(
+            mode,
+            [r.min(a), g.min(a), b.min(a), a],
+        ))
+    }
+
+    fn with_operation(operation: PixelOperation) -> Self {
+        Self {
+            operation,
             previous: None,
             source: Vec::new(),
             columns: Vec::new(),
             row: Vec::new(),
-        })
+        }
     }
 
     /// `edits` overrides the immutable base. Both contain full premultiplied linear tiles.
@@ -153,7 +176,9 @@ impl WetStroke {
             if dab.radius_px == 0.0 || dab.opacity * dab.flow <= 0.0 {
                 continue;
             }
-            let source = if self.smudge {
+            let source = if matches!(self.operation, PixelOperation::Blend(..)) {
+                dst
+            } else if matches!(self.operation, PixelOperation::Smudge) {
                 let Some(previous) = previous.filter(|&p| p != dab.center) else {
                     continue;
                 };
@@ -332,14 +357,19 @@ impl WetStroke {
             let v = (y - dst.top).unsigned_abs();
             for x in bounds.left..bounds.right {
                 let u = (x - dst.left).unsigned_abs();
-                let sample = self.source[v as usize * stride + u as usize];
+                let sample = match self.operation {
+                    PixelOperation::Blend(_, color) => color,
+                    _ => self.source[v as usize * stride + u as usize],
+                };
                 let i = tile_index(x, y);
                 let old = if tile.is_empty() {
                     original.map_or([0; 4], |bytes| bytes.as_chunks::<4>().0[i])
                 } else {
                     tile.as_chunks::<4>().0[i]
                 };
-                if old == sample || (alpha_locked && (old[3] == 0 || sample[3] == 0)) {
+                if (old == sample && !matches!(self.operation, PixelOperation::Blend(..)))
+                    || (alpha_locked && (old[3] == 0 || sample[3] == 0))
+                {
                     continue;
                 }
                 let mask = selection.map_or(255, |mask| mask.coverage_signed(x, y));
@@ -348,7 +378,21 @@ impl WetStroke {
                 if strength <= 0.0 {
                     continue;
                 }
-                let result = mix(old, sample, strength, alpha_locked);
+                let result = if let PixelOperation::Blend(mode, color) = self.operation {
+                    let mut result = old;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let opacity = (strength.clamp(0., 1.) * 65535.).round() as u16;
+                    crate::compositing::blend_pixel(
+                        &mut result,
+                        &color,
+                        opacity,
+                        mode,
+                        alpha_locked,
+                    );
+                    result
+                } else {
+                    mix(old, sample, strength, alpha_locked)
+                };
                 if result == old {
                     continue;
                 }

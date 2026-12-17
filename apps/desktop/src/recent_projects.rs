@@ -2,9 +2,13 @@ use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{self, Read},
-    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
+
+#[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(windows)]
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
 const MAGIC: &[u8; 8] = b"NYREC001";
 const MAX_PROJECTS: usize = 20;
@@ -97,7 +101,16 @@ fn encode(paths: &[PathBuf]) -> io::Result<Vec<u8>> {
             .to_le_bytes(),
     );
     for path in paths {
+        #[cfg(windows)]
         let units: Vec<_> = path.as_os_str().encode_wide().collect();
+        #[cfg(unix)]
+        let units: Vec<_> = path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .copied()
+            .map(u16::from)
+            .collect();
         if !valid_path(path, &units) {
             return Err(invalid());
         }
@@ -143,7 +156,17 @@ fn decode(mut bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
         for _ in 0..length {
             units.push(u16::from_le_bytes(take(&mut bytes)?));
         }
+        #[cfg(windows)]
         let path = PathBuf::from(OsString::from_wide(&units));
+        #[cfg(unix)]
+        let path = PathBuf::from(OsString::from_vec(
+            units
+                .iter()
+                .copied()
+                .map(u8::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| invalid())?,
+        ));
         if !valid_path(&path, &units) || paths.contains(&path) {
             return Err(invalid());
         }

@@ -291,42 +291,21 @@ fn mutate(
                 next,
             )?;
         }
-        AnimationCommand::InsertBlank { after } | AnimationCommand::Duplicate(after) => {
-            let index = frame_index(&frames, after)?;
-            let source = frames[index];
-            if frames.len() >= MAX_ANIMATION_FRAMES {
-                return Err("프레임 한도를 초과했습니다.".into());
-            }
-            let source_cel = *timeline.cel_for_frame(after).ok_or("없는 셀입니다.")?;
-            let track = track.ok_or("편집할 트랙이 없습니다.")?;
-            let source_layer = timeline
-                .layer_for_track(source.cel, track)
-                .ok_or("이 프레임에 선택한 트랙이 없습니다.")?;
-            let blank =
-                matches!(command, AnimationCommand::InsertBlank { .. }).then_some(source_layer);
-            *next = next_identity(&tree, Some(timeline), *next)?;
-            let frame = FrameId(take_id(next)?);
-            let copy = tracks::copy_cel(
+        AnimationCommand::InsertBlank { after }
+        | AnimationCommand::Duplicate(after)
+        | AnimationCommand::InsertTimed { after, .. } => {
+            selected = insert_frame(
+                (command, after),
+                track,
+                timeline,
                 &mut tree,
                 &mut tiles,
-                timeline,
-                source_cel,
+                &mut frames,
+                &mut cels,
                 &mut exposures,
-                next,
-                blank,
                 canvas,
+                next,
             )?;
-            let cel = copy.id;
-            cels.push(copy);
-            frames.insert(
-                index + 1,
-                AnimationFrame {
-                    id: frame,
-                    cel,
-                    duration_ms: source.duration_ms,
-                },
-            );
-            selected = frame;
         }
         AnimationCommand::Delete(frame) => {
             let index = frame_index(&frames, frame)?;
@@ -359,12 +338,71 @@ fn mutate(
             let index = frame_index(&frames, frame)?;
             frames[index].duration_ms = duration_ms;
         }
+        AnimationCommand::SetAllDurations { duration_ms } => {
+            for frame in &mut frames {
+                frame.duration_ms = duration_ms;
+            }
+        }
         _ => return Err("재생 상태는 작품 편집 명령이 아닙니다.".into()),
     }
     let timeline =
         AnimationTimeline::with_exposures(frames, cels, exposures, &tree).map_err(failure)?;
     frame_index(timeline.frames(), selected)?;
     Ok((tree, tiles, timeline, selected))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_frame(
+    (command, after): (AnimationCommand, FrameId),
+    track: Option<TrackId>,
+    timeline: &AnimationTimeline,
+    tree: &mut LayerTree,
+    tiles: &mut TileSnapshot,
+    frames: &mut Vec<AnimationFrame>,
+    cels: &mut Vec<AnimationCel>,
+    exposures: &mut Vec<AnimationExposure>,
+    canvas: CanvasSpec,
+    next: &mut u128,
+) -> Result<FrameId, String> {
+    let index = frame_index(frames, after)?;
+    let source = frames[index];
+    if frames.len() >= MAX_ANIMATION_FRAMES {
+        return Err("프레임 한도를 초과했습니다.".into());
+    }
+    let source_cel = *timeline.cel_for_frame(after).ok_or("없는 셀입니다.")?;
+    let track = track.ok_or("편집할 트랙이 없습니다.")?;
+    let source_layer = timeline
+        .layer_for_track(source.cel, track)
+        .ok_or("이 프레임에 선택한 트랙이 없습니다.")?;
+    let blank = matches!(
+        command,
+        AnimationCommand::InsertBlank { .. }
+            | AnimationCommand::InsertTimed {
+                duplicate: false,
+                ..
+            }
+    )
+    .then_some(source_layer);
+    let duration_ms = match command {
+        AnimationCommand::InsertTimed { duration_ms, .. } => duration_ms,
+        _ => source.duration_ms,
+    };
+    *next = next_identity(tree, Some(timeline), *next)?;
+    let frame = FrameId(take_id(next)?);
+    let copy = tracks::copy_cel(
+        tree, tiles, timeline, source_cel, exposures, next, blank, canvas,
+    )?;
+    let cel = copy.id;
+    cels.push(copy);
+    frames.insert(
+        index + 1,
+        AnimationFrame {
+            id: frame,
+            cel,
+            duration_ms,
+        },
+    );
+    Ok(frame)
 }
 
 #[allow(clippy::too_many_arguments)]

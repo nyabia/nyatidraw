@@ -1,4 +1,8 @@
 use super::*;
+use gpui_kit::component::{
+    menu::{DropdownMenu, PopupMenuItem},
+    popover::Popover,
+};
 
 const TOOLS: [(ToolCommand, &str, IconName, &str, &str); 14] = [
     (
@@ -240,26 +244,45 @@ pub(super) fn sizes(ui: &PanelUi, p: &UiProjection) -> Div {
         )
     };
     let limit = p.drawing_tool.max_size_tenths();
-    let mut recent = p
-        .recent_brush_sizes
-        .iter()
-        .copied()
-        .filter(|&size| size <= limit)
-        .take(4)
-        .peekable();
     panel_rail(ui)
         .gap(px(7.))
-        .when(recent.peek().is_some(), |d| {
-            d.child(ui.heading("최근").flex_shrink_0())
-                .child(flow().children(recent.map(|size| size_button(size, true))))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .bg(rgb(0xa0a0a0))
-                        .when(horizontal, |r| r.w(px(1.)).h(px(ui.panel_height.min(30.))))
-                        .when(!horizontal, |r| r.h(px(1.)).w_full()),
-                )
-        })
+        .child(ui.heading("최근").flex_shrink_0())
+        .child(
+            flow().children(
+                p.recent_brush_sizes
+                    .iter()
+                    .copied()
+                    .filter(|&size| size <= limit)
+                    .take(4)
+                    .map(Some)
+                    .chain(std::iter::repeat(None))
+                    .take(4)
+                    .enumerate()
+                    .map(|(index, size)| {
+                        if let Some(size) = size {
+                            return size_button(size, true);
+                        }
+                        compact_ghost_button(("recent-size-placeholder", index))
+                            .w(px(width))
+                            .h(px(if compact { 44. } else { 34. }))
+                            .p_0()
+                            .flex_shrink_0()
+                            .border_1()
+                            .border_color(rgb(0x727272))
+                            .label("—")
+                            .accessibility_label("최근 크기 빈 자리")
+                            .tooltip("최근 크기 빈 자리")
+                            .disabled(true)
+                    }),
+            ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .bg(rgb(0xa0a0a0))
+                .when(horizontal, |r| r.w(px(1.)).h(px(ui.panel_height.min(30.))))
+                .when(!horizontal, |r| r.h(px(1.)).w_full()),
+        )
         .child(
             flow().children(
                 PRESETS
@@ -581,7 +604,9 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                         compact_ghost_button("manage-preset")
                             .selected(managing)
                             .disabled(!p.brush_presets_writable || busy(p))
-                            .label("관리")
+                            .child(icon(IconName::Wrench))
+                            .accessibility_label("프리셋 관리")
+                            .tooltip("프리셋 관리")
                             .on_click(ui.cx.listener(move |v, _, _, cx| {
                                 v.panels.managed_preset = (!managing).then_some(name);
                                 v.panels.confirm_preset = None;
@@ -720,11 +745,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
             )));
     panel = panel.child(
         compact_ghost_button("toggle-preset-management")
-            .label(if ui.narrow_rail || ui.horizontal_rail {
-                "관리"
-            } else {
-                "프리셋 관리"
-            })
+            .child(icon(IconName::Settings))
             .accessibility_label("프리셋 관리")
             .tooltip("프리셋 관리")
             .selected(managing_list)
@@ -768,32 +789,145 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
     )
 }
 
-fn property_strip(ui: &PanelUi, p: &UiProjection) -> Div {
+fn can_select_brush_mode(p: &UiProjection) -> bool {
+    p.drawing_tool == DrawingTool::Brush
+        && !p.brush_settings.mode.is_wet()
+        && !matches!(p.raster_target, Some(RasterEditTarget::Mask { .. }))
+}
+
+fn brush_mode_menu(ui: &PanelUi, p: &UiProjection) -> impl IntoElement {
+    let choices = [
+        (LayerBlendMode::Normal, "일반"),
+        (LayerBlendMode::Multiply, "곱하기"),
+        (LayerBlendMode::Screen, "스크린"),
+        (LayerBlendMode::Add, "더하기"),
+        (LayerBlendMode::Overlay, "오버레이"),
+    ];
+    let selected = p.brush_blend_mode;
+    let name = choices
+        .iter()
+        .find(|(mode, _)| *mode == selected)
+        .unwrap()
+        .1;
+    let host = ui.view.host.clone();
+    let view = ui.cx.weak_entity();
+    let revision = p.revision;
+    compact_button("brush-mode")
+        .h(px(40.))
+        .min_w(px(48.))
+        .when(!ui.horizontal_rail, |b| b.w_full())
+        .px_0()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(div().text_size(px(10.)).child("모드"))
+                .child(name),
+        )
+        .tooltip(name)
+        .accessibility_label("브러시 모드")
+        .disabled(busy(p))
+        .dropdown_menu(move |mut menu, _, cx| {
+            host.pen_scroll().block_stock_popup(cx);
+            for (mode, label) in choices {
+                let cmd = EditorCommand::Tool(ToolCommand::SetBrushBlendMode(mode));
+                let target = view.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(mode == selected)
+                        .disabled(!host.supports_command(&cmd))
+                        .on_click(move |_, window, cx| {
+                            let _ = target.update(cx, |v, cx| {
+                                window.focus(&v.focus, cx);
+                                v.send_at(revision, cmd.clone(), cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        })
+}
+
+fn brush_value_popover(
+    ui: &mut PanelUi,
+    p: &UiProjection,
+    label: &'static str,
+    face: String,
+    value: i32,
+    scale: NumberScale,
+    command: impl Fn(i32) -> EditorCommand + Copy + 'static,
+) -> Popover {
+    let open = ui.view.panels.brush_property_open == Some(label);
+    let view = ui.cx.weak_entity();
+    let target = NumberTarget::Brush(p.drawing_tool);
+    let enabled = !busy(p);
+    let trigger = compact_button(format!("brush-value-{label}"))
+        .h(px(42.))
+        .min_w(px(44.))
+        .px_0()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(div().text_size(px(10.)).child(label))
+                .child(face),
+        )
+        .tooltip(label)
+        .accessibility_label(label)
+        .disabled(!enabled)
+        .when(!ui.horizontal_rail, |b| b.w_full());
+    Popover::new(format!("brush-value-popup-{label}"))
+        .anchor(Anchor::TopLeft)
+        .trigger(trigger)
+        .open(open)
+        .on_open_change(move |open, _, cx| {
+            let _ = view.update(cx, |view, cx| {
+                if *open || view.panels.brush_property_open == Some(label) {
+                    view.panels.brush_property_open = open.then_some(label);
+                    cx.notify();
+                }
+            });
+        })
+        .p_0()
+        .when(open, |popover| {
+            let controls = ui.number_slider(label, target, value, scale, enabled, command);
+            let surface = div().w(px(230.)).p_2().text_sm().child(controls);
+            popover.child(ui.view.measure_menu_surface(ui.view.pen_native(surface)))
+        })
+}
+
+fn property_strip(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let tool = p.drawing_tool;
     if !BrushPresetValues::from_projection(p).valid() {
         return panel_rail(ui).child(ui.heading(tool_label(tool)));
     }
     let size = f32::from(p.brush_size_tenths) / 10.;
     let opacity = percent(p.brush_opacity_u16);
-    let adjust = |id: &'static str, command, increase: bool, label: &'static str| {
-        ui.command_button(id, EditorCommand::Tool(command), !busy(p))
-            .w(px(32.))
-            .p_0()
-            .flex_shrink_0()
-            .label(if increase { "+" } else { "−" })
-            .accessibility_label(label)
-            .tooltip(label)
-    };
-    let step = |steps| ToolCommand::AdjustSizeSteps { tool, steps };
-    let strength = |delta: i32| ToolCommand::SetOpacityU16(ratio((opacity + delta).max(1)));
-    panel_rail(ui)
-        .child(adjust("size-down", step(-1), false, "크기 줄이기"))
-        .child(ui.heading(format!("{size}")).whitespace_nowrap())
-        .child(adjust("size-up", step(1), true, "크기 늘리기"))
-        .child(div().size(px(6.)).flex_shrink_0())
-        .child(adjust("opacity-down", strength(-5), false, "농도 줄이기"))
-        .child(ui.heading(format!("{opacity}%")).whitespace_nowrap())
-        .child(adjust("opacity-up", strength(5), true, "농도 늘리기"))
+    let mut panel = panel_rail(ui)
+        .when(!ui.horizontal_rail, |d| d.w_full().gap_1())
+        .when(can_select_brush_mode(p), |d| {
+            d.child(brush_mode_menu(ui, p))
+        });
+    panel = panel.child(brush_value_popover(
+        ui,
+        p,
+        "크기",
+        format!("{size}"),
+        p.brush_size_tenths.into(),
+        NumberScale::BrushSize(tool),
+        |n| EditorCommand::Tool(ToolCommand::SetSizeTenths(n as u16)),
+    ));
+    panel.child(brush_value_popover(
+        ui,
+        p,
+        "불투명도",
+        format!("{opacity}%"),
+        opacity,
+        NumberScale::Percent { min: 1 },
+        |n| EditorCommand::Tool(ToolCommand::SetOpacityU16(ratio(n))),
+    ))
 }
 
 pub(super) fn properties(ui: &mut PanelUi, p: &UiProjection) -> Div {
@@ -969,6 +1103,9 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
                     .bg(rgb(0xf4f4f4))
                     .child(image.size_full()),
             )
+        })
+        .when(can_select_brush_mode(p), |d| {
+            d.child(brush_mode_menu(ui, p))
         })
         .child(ui.number_slider(
             "크기",

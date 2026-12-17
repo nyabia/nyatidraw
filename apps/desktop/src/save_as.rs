@@ -67,6 +67,20 @@ pub(crate) fn copy_closed_project(source: &LockedProjectFile, target: &Path) -> 
     drop(copied);
     let (database, _publication_lock, _) = ProjectDb::open_owned(&project, || Ok(()))
         .map_err(|error| format!("복사본 검증: {error}"))?;
+    let surface = current_surface(&database)?;
+    drop(database);
+    nyatidraw_png_io::encode_png(&png, &surface).map_err(|error| format!("PNG 생성: {error}"))?;
+    OpenOptions::new()
+        .write(true)
+        .open(&png)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| error.to_string())?;
+    publish_pair(&project, &png, target)
+}
+
+pub(crate) fn current_surface(
+    database: &ProjectDb,
+) -> Result<nyatidraw_tiles::FlattenedRgba8, String> {
     let reopened = database
         .load_reopened()
         .map_err(|error| error.to_string())?;
@@ -103,20 +117,12 @@ pub(crate) fn copy_closed_project(source: &LockedProjectFile, target: &Path) -> 
             nyatidraw_editor::animation::active_edit_tree(&tree, Some(timeline), Some(frame))
         })
         .transpose()?;
-    let surface = nyatidraw_paint_cpu::flatten_layer_tree_rgba8(
+    nyatidraw_paint_cpu::flatten_layer_tree_rgba8(
         &tiles,
         frame_tree.as_ref().unwrap_or(&tree),
         canvas,
     )
-    .map_err(|error| format!("PNG 합성: {error:?}"))?;
-    drop(database);
-    nyatidraw_png_io::encode_png(&png, &surface).map_err(|error| format!("PNG 생성: {error}"))?;
-    OpenOptions::new()
-        .write(true)
-        .open(&png)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| error.to_string())?;
-    publish_pair(&project, &png, target)
+    .map_err(|error| format!("PNG 합성: {error:?}"))
 }
 
 fn publish_pair(project: &Path, png: &Path, target: &Path) -> Result<(), String> {

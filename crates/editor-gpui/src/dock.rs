@@ -29,8 +29,11 @@ impl PanelLayout {
             && height <= HORIZONTAL_RAIL_THRESHOLD
             && extent.width > height;
         let breakpoint = match kind {
-            PanelKind::Layers | PanelKind::ToolProperties => 168.,
-            PanelKind::Navigator | PanelKind::History => 125.,
+            PanelKind::Layers => 230.,
+            PanelKind::Viewport | PanelKind::ToolProperties => 168.,
+            PanelKind::QuickColors => 130.,
+            PanelKind::Navigator => 160.,
+            PanelKind::History => 125.,
             PanelKind::Brush | PanelKind::Color => 102.,
             _ => 0.,
         };
@@ -334,7 +337,8 @@ impl EditorView {
                 DockAxis::Vertical => minimum_panel_height(kind),
                 DockAxis::Horizontal if !compact => match kind {
                     PanelKind::Brush | PanelKind::ToolProperties => 180.,
-                    PanelKind::Navigator | PanelKind::Layers | PanelKind::Color => 214.,
+                    PanelKind::Layers => 230.,
+                    PanelKind::Navigator | PanelKind::Color => 214.,
                     _ => f32::from(minimum_width(kind)),
                 },
                 DockAxis::Horizontal
@@ -600,15 +604,13 @@ impl EditorView {
                                     .items_center()
                                     .h(px(25.))
                                     .px(px(10.))
-                                    .rounded_t(px(4.))
-                                    .border_1()
-                                    .border_color(rgb(crate::theme::DRAG_GRIP).opacity(0.45))
+                                    .rounded_none()
                                     .hover(|s| s.bg(rgb(crate::theme::PANEL)))
                                     .focus_visible(|s| {
-                                        s.border_color(rgb(crate::theme::FOREGROUND))
+                                        s.border_b_2().border_color(rgb(crate::theme::FOREGROUND))
                                     })
                                     .when(p == selected, |d| {
-                                        d.bg(rgb(crate::theme::ACTIVE_PANEL))
+                                        d.bg(rgb(crate::theme::PANEL))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .border_b_2()
                                             .border_color(rgb(crate::theme::ACTIVE_TAB_LINE))
@@ -754,7 +756,7 @@ impl EditorView {
         } else if matches!(kind, PanelKind::CanvasActions | PanelKind::Viewport) {
             div()
                 .flex_shrink_0()
-                .child(self.toolbar(kind, horizontal_rail, window, cx))
+                .child(self.toolbar(kind, horizontal_rail, layout.narrow, window, cx))
                 .into_any_element()
         } else {
             panels::docked_panel(kind, layout, self, window, cx)

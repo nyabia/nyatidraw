@@ -108,30 +108,42 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
         ));
     };
     let id = active.id;
+    let default_ms = ui.view.panels.timeline_default_ms;
+    let fps = ui.view.panels.timeline_fps;
     let collapsed = ui.view.panels.frames_collapsed;
     let closing = ui.view.panels.timeline_close_receipt.is_some();
-    let list_toggle = compact_ghost_button("timeline-toggle-frames")
-        .label(if collapsed {
+    let list_toggle = crate::controls::labeled(
+        compact_button("timeline-toggle-frames"),
+        if collapsed {
+            IconName::PanelBottomOpen
+        } else {
+            IconName::PanelBottomClose
+        },
+        if collapsed {
             "레이어 타임라인 펼치기"
         } else {
             "레이어 타임라인 접기"
-        })
-        .on_click(ui.cx.listener(|view, _, window, cx| {
-            window.focus(&view.focus, cx);
-            view.panels.frames_collapsed = !view.panels.frames_collapsed;
-            cx.notify();
-        }));
-    let close = compact_ghost_button("timeline-close")
-        .label(if closing {
+        },
+    )
+    .on_click(ui.cx.listener(|view, _, window, cx| {
+        window.focus(&view.focus, cx);
+        view.panels.frames_collapsed = !view.panels.frames_collapsed;
+        cx.notify();
+    }));
+    let close = crate::controls::labeled(
+        compact_button("timeline-close"),
+        IconName::X,
+        if closing {
             "재생 정지 확인 중"
         } else {
             "타임라인 닫기"
-        })
-        .disabled(closing)
-        .on_click(ui.cx.listener(|view, _, window, cx| {
-            window.focus(&view.focus, cx);
-            view.toggle_timeline(cx);
-        }));
+        },
+    )
+    .disabled(closing)
+    .on_click(ui.cx.listener(|view, _, window, cx| {
+        window.focus(&view.focus, cx);
+        view.toggle_timeline(cx);
+    }));
     let starting = !animation.playing;
     let transport = EditorCommand::Animation(if starting {
         AnimationCommand::Play
@@ -139,73 +151,96 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
         AnimationCommand::Stop
     });
     let revision = p.revision;
-    let playback = compact_ghost_button("timeline-playback")
-        .label(if starting { "재생" } else { "정지" })
-        .selected(animation.playing)
-        .disabled(busy || closing || !ui.view.host.supports_command(&transport))
-        .on_click(ui.cx.listener(move |view, _, window, cx| {
-            window.focus(&view.focus, cx);
-            view.send_at(revision, transport.clone(), cx);
-            // A queued Play can still be waiting when Close reads an idle projection.
-            if starting && view.notice.is_none() {
-                view.panels.timeline_play_requested = true;
-            }
-        }));
-    let controls = row().child(ui.heading("프레임")).child(playback).children(
-        [
-            (
-                "반복",
-                AnimationCommand::SetLoop(!animation.looping),
-                animation.looping,
-                !busy,
-            ),
-            (
-                "어니언 스킨",
-                AnimationCommand::SetOnionSkin(!animation.onion_skin),
-                animation.onion_skin,
-                enabled,
-            ),
-            (
-                "빈 셀로 추가",
-                AnimationCommand::InsertBlank { after: id },
-                false,
-                enabled,
-            ),
-            (
-                "셀 복제로 추가",
-                AnimationCommand::Duplicate(id),
-                false,
-                enabled,
-            ),
-            (
-                "프레임 삭제",
-                AnimationCommand::Delete(id),
-                false,
-                enabled && animation.frames.len() > 1,
-            ),
-            (
-                "앞으로",
-                AnimationCommand::Move {
-                    frame: id,
-                    index: u16::try_from(index.saturating_sub(1)).unwrap_or(0),
-                },
-                false,
-                enabled && index > 0,
-            ),
-            (
-                "뒤로",
-                AnimationCommand::Move {
-                    frame: id,
-                    index: u16::try_from(index + 1).unwrap_or(u16::MAX),
-                },
-                false,
-                enabled && index + 1 < animation.frames.len(),
-            ),
-        ]
-        .map(|(label, cmd, active, enabled)| {
-            ui.button(label, EditorCommand::Animation(cmd), active, enabled)
-        }),
-    );
+    let playback = crate::controls::labeled(
+        compact_button("timeline-playback"),
+        if starting {
+            IconName::Play
+        } else {
+            IconName::SquareStop
+        },
+        if starting { "재생" } else { "정지" },
+    )
+    .selected(animation.playing)
+    .disabled(busy || closing || !ui.view.host.supports_command(&transport))
+    .on_click(ui.cx.listener(move |view, _, window, cx| {
+        window.focus(&view.focus, cx);
+        view.send_at(revision, transport.clone(), cx);
+        // A queued Play can still be waiting when Close reads an idle projection.
+        if starting && view.notice.is_none() {
+            view.panels.timeline_play_requested = true;
+        }
+    }));
+    let controls = row()
+        .child(ui.heading("프레임"))
+        .child(playback)
+        .child(crate::controls::separator(true))
+        .children(
+            [
+                (
+                    "반복",
+                    AnimationCommand::SetLoop(!animation.looping),
+                    animation.looping,
+                    !busy,
+                ),
+                (
+                    "어니언 스킨",
+                    AnimationCommand::SetOnionSkin(!animation.onion_skin),
+                    animation.onion_skin,
+                    enabled,
+                ),
+                (
+                    "빈 셀로 추가",
+                    default_ms.map_or(AnimationCommand::InsertBlank { after: id }, |duration_ms| {
+                        AnimationCommand::InsertTimed {
+                            after: id,
+                            duplicate: false,
+                            duration_ms,
+                        }
+                    }),
+                    false,
+                    enabled,
+                ),
+                (
+                    "셀 복제로 추가",
+                    default_ms.map_or(AnimationCommand::Duplicate(id), |duration_ms| {
+                        AnimationCommand::InsertTimed {
+                            after: id,
+                            duplicate: true,
+                            duration_ms,
+                        }
+                    }),
+                    false,
+                    enabled,
+                ),
+                (
+                    "프레임 삭제",
+                    AnimationCommand::Delete(id),
+                    false,
+                    enabled && animation.frames.len() > 1,
+                ),
+                (
+                    "앞으로",
+                    AnimationCommand::Move {
+                        frame: id,
+                        index: u16::try_from(index.saturating_sub(1)).unwrap_or(0),
+                    },
+                    false,
+                    enabled && index > 0,
+                ),
+                (
+                    "뒤로",
+                    AnimationCommand::Move {
+                        frame: id,
+                        index: u16::try_from(index + 1).unwrap_or(u16::MAX),
+                    },
+                    false,
+                    enabled && index + 1 < animation.frames.len(),
+                ),
+            ]
+            .map(|(label, cmd, active, enabled)| {
+                ui.button(label, EditorCommand::Animation(cmd), active, enabled)
+            }),
+        );
     let controls = controls.children(animation.active_track.map(|track| {
         let unlocked = p.layers.iter().any(|layer| {
             matches!(layer.id, LayerTreeNodeId::Raster(r) if Some(r) == p.active_layer)
@@ -231,18 +266,27 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 duration_ms: active.duration_ms,
             },
         ));
+    let mode = crate::controls::labeled(
+        compact_button("timeline-time-unit"),
+        IconName::Clock,
+        if fps { "FPS" } else { "ms" },
+    )
+    .on_click(ui.cx.listener(|view, _, window, cx| {
+        window.focus(&view.focus, cx);
+        view.panels.timeline_fps = !view.panels.timeline_fps;
+        cx.notify();
+    }));
     let duration = ui.field(
-        "재생 시간 (ms) · Enter",
+        if fps {
+            "프레임 FPS · Enter"
+        } else {
+            "프레임 ms · Enter"
+        },
         id.0.to_string(),
-        active.duration_ms.to_string(),
+        timing_value(active.duration_ms, fps),
         duration_editable,
         move |view, t, cx| {
-            let duration_ms = t
-                .trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|n| (1..=60_000).contains(n))
-                .ok_or("프레임 시간은 1~60000 ms입니다.")?;
+            let duration_ms = parse_timing(t, fps)?;
             view.send(
                 EditorCommand::Animation(AnimationCommand::SetDuration {
                     frame: id,
@@ -253,18 +297,106 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
             Ok(())
         },
     );
-    let panel = column().gap_1().flex_shrink_0().child(
-        row()
-            .child(list_toggle)
-            .child(controls)
-            .child(div().w(px(136.)).child(duration))
-            .child(ui.heading(format!("{} / {}", index + 1, animation.frames.len())))
-            .child(close),
+    let all = ui.field(
+        if fps {
+            "전체 FPS · Enter"
+        } else {
+            "전체 ms · Enter"
+        },
+        "all-frames".into(),
+        if animation
+            .frames
+            .iter()
+            .all(|frame| frame.duration_ms == active.duration_ms)
+        {
+            timing_value(active.duration_ms, fps)
+        } else {
+            String::new()
+        },
+        enabled
+            && ui.view.host.supports_command(&EditorCommand::Animation(
+                AnimationCommand::SetAllDurations {
+                    duration_ms: active.duration_ms,
+                },
+            )),
+        move |view, t, cx| {
+            let duration_ms = parse_timing(t, fps)?;
+            view.send(
+                EditorCommand::Animation(AnimationCommand::SetAllDurations { duration_ms }),
+                cx,
+            );
+            Ok(())
+        },
     );
+    let default = ui.field(
+        if fps {
+            "새 프레임 FPS · Enter"
+        } else {
+            "새 프레임 ms · Enter"
+        },
+        "new-frame-time".into(),
+        default_ms.map_or_else(String::new, |ms| timing_value(ms, fps)),
+        enabled,
+        move |view, t, cx| {
+            view.panels.timeline_default_ms = if t.trim().is_empty() {
+                None
+            } else {
+                Some(parse_timing(t, fps)?)
+            };
+            cx.notify();
+            Ok(())
+        },
+    );
+    let panel = column()
+        .gap_1()
+        .flex_shrink_0()
+        .child(
+            row()
+                .child(list_toggle)
+                .child(crate::controls::separator(true))
+                .child(controls)
+                .child(crate::controls::separator(true))
+                .child(ui.heading(format!("{} / {}", index + 1, animation.frames.len())))
+                .child(close),
+        )
+        .child(
+            row()
+                .child(mode)
+                .child(div().w(px(136.)).child(duration))
+                .child(div().w(px(136.)).child(all))
+                .child(div().w(px(160.)).child(default)),
+        );
     if collapsed {
         return panel;
     }
     exposure_grid(ui, panel, animation, index, enabled)
+}
+
+fn timing_value(duration_ms: u32, fps: bool) -> String {
+    if fps {
+        let rate = 1000.0 / f64::from(duration_ms);
+        (0..=9)
+            .map(|digits| format!("{rate:.digits$}"))
+            .find(|label| parse_timing(label, true) == Ok(duration_ms))
+            .unwrap_or_else(|| rate.to_string())
+    } else {
+        duration_ms.to_string()
+    }
+}
+
+fn parse_timing(text: &str, fps: bool) -> Result<u32, &'static str> {
+    let value = text
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "올바른 숫자를 입력하세요.")?;
+    if fps && !(0.0..=1000.0).contains(&value) {
+        return Err("FPS는 0보다 크고 1000 이하여야 합니다.");
+    }
+    let duration = if fps { (1000.0 / value).round() } else { value };
+    if !duration.is_finite() || duration.fract() != 0.0 || !(1.0..=60_000.0).contains(&duration) {
+        return Err("프레임 시간은 1~60000 ms입니다.");
+    }
+    Ok(duration as u32)
 }
 
 fn exposure_grid(
@@ -503,23 +635,29 @@ fn exposure_grid(
     let page_controls = (pages > 1).then(|| {
         row()
             .child(
-                compact_button("previous-frame-page")
-                    .label("이전 목록")
-                    .disabled(page == 0)
-                    .on_click(ui.cx.listener(move |v, _, _, cx| {
-                        v.panels.frames_page = page.saturating_sub(1);
-                        cx.notify();
-                    })),
+                crate::controls::labeled(
+                    compact_button("previous-frame-page"),
+                    IconName::ArrowLeft,
+                    "이전 목록",
+                )
+                .disabled(page == 0)
+                .on_click(ui.cx.listener(move |v, _, _, cx| {
+                    v.panels.frames_page = page.saturating_sub(1);
+                    cx.notify();
+                })),
             )
             .child(format!("{} / {}", page + 1, pages))
             .child(
-                compact_button("next-frame-page")
-                    .label("다음 목록")
-                    .disabled(page + 1 >= pages)
-                    .on_click(ui.cx.listener(move |v, _, _, cx| {
-                        v.panels.frames_page = page + 1;
-                        cx.notify();
-                    })),
+                crate::controls::labeled(
+                    compact_button("next-frame-page"),
+                    IconName::ArrowRight,
+                    "다음 목록",
+                )
+                .disabled(page + 1 >= pages)
+                .on_click(ui.cx.listener(move |v, _, _, cx| {
+                    v.panels.frames_page = page + 1;
+                    cx.notify();
+                })),
             )
     });
     let pen = ui.view.host.pen_scroll();

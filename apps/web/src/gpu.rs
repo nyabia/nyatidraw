@@ -54,27 +54,39 @@ impl WebRenderer {
             .map_err(|error| {
                 format!("그리기 화면을 열 수 없습니다. WebGPU를 지원하는 브라우저에서 HTTPS 또는 localhost로 접속해 주세요. ({error})")
             })?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })
-            .await
-            .map_err(|error| {
-                format!(
-                    "WebGPU 그래픽 장치를 찾을 수 없습니다. 브라우저의 그래픽 가속 및 WebGPU 지원을 확인해 주세요. ({error})"
-                )
-            })?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("nyatidraw-web-device"),
-                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-                ..Default::default()
-            })
-            .await
-            .map_err(|error| format!("WebGPU device could not be created: {error}"))?;
+        let mut last_error = String::new();
+        let mut selected = None;
+        for preference in [wgpu::PowerPreference::None, wgpu::PowerPreference::LowPower] {
+            let adapter = match instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: preference,
+                    compatible_surface: Some(&surface),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    last_error = error.to_string();
+                    continue;
+                }
+            };
+            match adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("nyatidraw-web-device"),
+                    required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok((device, queue)) => {
+                    selected = Some((adapter, device, queue));
+                    break;
+                }
+                Err(error) => last_error = error.to_string(),
+            }
+        }
+        let (adapter,device,queue) = selected.ok_or_else(||format!("WebGPU 그래픽 장치를 열 수 없습니다. 브라우저의 그래픽 가속 및 WebGPU 지원을 확인해 주세요. ({last_error})"))?;
         let failure = Arc::new(Mutex::new(None));
         let lost_failure = Arc::clone(&failure);
         device.set_device_lost_callback(move |reason, message| {

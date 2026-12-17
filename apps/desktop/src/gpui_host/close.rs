@@ -6,7 +6,7 @@ use gpui_kit::{
     px,
 };
 
-use super::{CloseStatus, WindowsHost};
+use super::{CloseStatus, DesktopHost};
 
 pub(super) struct CloseScreen {
     dialog: FocusHandle,
@@ -48,7 +48,7 @@ impl CloseScreen {
     }
 }
 
-impl WindowsHost {
+impl DesktopHost {
     pub(super) fn render_close_screen(
         &self,
         window: &mut Window,
@@ -62,6 +62,7 @@ impl WindowsHost {
             }
             return None;
         }
+        #[cfg(windows)]
         self.backdrop.borrow_mut().clear(window, cx);
         let focus = screen.get_or_insert_with(|| {
             CloseScreen::open(window, cx, self.canvas.pen_scroll().target())

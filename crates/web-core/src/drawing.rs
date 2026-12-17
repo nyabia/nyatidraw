@@ -246,6 +246,18 @@ impl WebDocument {
                 "문지르기와 흐리기는 레이어의 이미지 대상을 선택한 뒤 사용하세요.".into(),
             ));
         }
+        let wet = if self.tool == WebTool::SoftBrush
+            && !mask_target
+            && self.brush_blend_mode() != nyatidraw_api::LayerBlendMode::Normal
+            && wet.is_none()
+        {
+            Some(nyatidraw_paint_cpu::wet::WetStroke::blend(
+                self.brush_blend_mode(),
+                srgb8_to_linear_premultiplied(self.foreground),
+            ))
+        } else {
+            wet
+        };
         let layer = self
             .render_layers()
             .raster(self.active_layer())

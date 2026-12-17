@@ -1,61 +1,42 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(windows)]
 mod artwork_clipboard;
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "portable_canvas.rs"]
 mod desktop_canvas;
 #[cfg(windows)]
+mod desktop_canvas;
 mod edit_gesture;
-#[cfg(windows)]
 mod edit_worker;
 #[cfg(windows)]
 mod file_associations;
-#[cfg(windows)]
 mod gpui_host;
-#[cfg(windows)]
 mod image_import;
-#[cfg(windows)]
 mod input_preferences;
-#[cfg(windows)]
 mod layout_store;
-#[cfg(windows)]
 mod live_ink;
-#[cfg(windows)]
 mod native_canvas;
-#[cfg(windows)]
+mod outlink;
 mod palette_preferences;
-#[cfg(windows)]
 mod performance;
-#[cfg(windows)]
 mod performance_probe;
-#[cfg(windows)]
 mod performance_workload;
-#[cfg(windows)]
 mod pressure_preferences;
-#[cfg(windows)]
 mod preview;
-#[cfg(windows)]
 mod recent_projects;
 #[cfg(windows)]
 mod render_host;
-#[cfg(windows)]
 mod save_as;
-#[cfg(windows)]
 mod scaled_export;
-#[cfg(windows)]
 mod sketchbook;
-#[cfg(windows)]
 mod sprite_export;
-#[cfg(windows)]
 mod transform_gesture;
-#[cfg(windows)]
 mod transform_worker;
 #[cfg(windows)]
 mod updates;
-#[cfg(windows)]
 mod workspace_appearance;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) fn elapsed_since_launch() -> u128 {
     use std::{sync::OnceLock, time::Instant};
     static START: OnceLock<Instant> = OnceLock::new();
@@ -64,6 +45,15 @@ pub(crate) fn elapsed_since_launch() -> u128 {
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
+    if let Some(result) = outlink::command_line() {
+        return match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("NyatiDraw: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     velopack::VelopackApp::build()
         .on_after_install_fast_callback(|_| file_associations::register())
         .on_after_update_fast_callback(|_| file_associations::register())
@@ -95,8 +85,11 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("The native NyatiDraw editor requires Windows.");
-    std::process::exit(1);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn main() -> Result<(), String> {
+    if let Some(result) = outlink::command_line() {
+        return result;
+    }
+    elapsed_since_launch();
+    gpui_host::launch()
 }

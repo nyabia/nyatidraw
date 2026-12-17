@@ -79,3 +79,6 @@
 | 웹 그리기 | [WebGPU 획과 웹 문서의 타일 확정](ADR-0068-web-ink.md). 실시간 그리기와 복구 저장의 경계를 정한다. |
 
 Windows와 웹 편집 UI의 구현과 검증은 [ADR-0066](ADR-0066-gpui-editor.md)에 기록합니다.
+
+- [0069 · Outlink 단일 편집자와 파일 소유권](ADR-0069-outlink.md)
+- [0070 · 편집기 버튼과 전환의 시각 규칙](ADR-0070-editor-controls.md)
