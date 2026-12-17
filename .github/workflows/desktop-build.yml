@@ -79,8 +79,11 @@ jobs:
       - name: Install pinned Rust
         run: |
           $version = (Select-String '^channel = "([^"]+)"' rust-toolchain.toml).Matches.Groups[1].Value
+          if ($IsMacOS) { $version = '1.100.1' }
           rustup toolchain install $version --profile minimal --component clippy,rustfmt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RUSTUP_TOOLCHAIN = $version
+          "RUSTUP_TOOLCHAIN=$version" >> $env:GITHUB_ENV
           rustc --version
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:

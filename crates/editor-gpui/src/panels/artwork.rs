@@ -210,14 +210,9 @@ pub(super) fn sizes(ui: &PanelUi, p: &UiProjection) -> Div {
         .h(px(if compact { 44. } else { 34. }))
         .flex_shrink_0()
         .p_0()
-        .border_1()
-        .border_color(rgb(if selected {
-            0xdadada
-        } else if recent {
-            theme::ACTIVE_TAB_LINE
-        } else {
-            0x727272
-        }))
+        .when(selected, |b| {
+            b.border_1().border_color(rgb(theme::ACTIVE_TAB_LINE))
+        })
         .accessibility_label(label.clone())
         .tooltip(label)
         .child(

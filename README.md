@@ -27,7 +27,7 @@ Windows와 웹에서 기본 브러시는 중심을 덮고 테두리는 부드럽
 - 새 버전을 받으면 오른쪽 위 **저장 후 업데이트 및 재시작**으로 적용하고 현재 그림을 다시 엽니다.
   다운로드 실패 시 기존 앱은 계속 사용할 수 있습니다.
 
-[0.1.36 변경 기록](docs/releases/0.1.36.md)에서 Outlink, 색상·레이어 패널, 타임라인 FPS, 웹 저장 표시 변경을 확인할 수 있습니다. 이전 버전의 변경 사항은 [버전별 기록](docs/releases/)에 있습니다.
+[0.1.37 변경 기록](docs/releases/0.1.37.md)에서 Outlink, 색상·레이어 패널, 타임라인 FPS, 웹 저장 표시 변경을 확인할 수 있습니다. 이전 버전의 변경 사항은 [버전별 기록](docs/releases/)에 있습니다.
 
 애니메이션의 레이어와 프레임을 한 타임라인에서 선택해 편집합니다. [레이어별 애니메이션 사용법](site-docs/src/content/docs/guide/start.md#레이어별-애니메이션)
 
@@ -73,6 +73,8 @@ cargo run --locked -p nyatidraw-desktop
 ```
 
 저장소 루트에서 `cargo run --locked`를 실행하면 편집기가 열립니다. 터미널에서 프로젝트 검사, PNG 내보내기 또는 스프라이트 시트 출력을 하려면 `cargo run --locked -p nyatidraw-cli -- --help`로 명령을 확인하세요. 예를 들어 `cargo run --locked -p nyatidraw-cli -- validate sketch.ntdr`로 저장한 파일을 검사할 수 있습니다. 전체 검사는 `cargo test --workspace`로 실행합니다.
+
+macOS에서는 GPUI 창 라이브러리에 필요한 Rust 1.100.1을 사용합니다. `RUSTUP_TOOLCHAIN=1.100.1 pwsh -File tools/build-dev.ps1`로 빌드할 수 있습니다.
 
 Linux에서도 같은 편집기 실행 명령을 사용합니다. Rust 외에 C/C++ 빌드 도구, pkg-config, GPUI용 그래픽·글꼴·입력 라이브러리, Vulkan 드라이버가 필요합니다. 현재 Linux는 마우스 드로잉과 파일 저장을 확인한 실험 단계입니다. 전용 펜 입력과 시스템 클립보드 교환은 지원하지 않습니다. macOS 실행 경로는 실기 검증 전입니다.
 

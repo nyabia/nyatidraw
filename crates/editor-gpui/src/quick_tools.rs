@@ -79,6 +79,8 @@ impl EditorView {
         let wet = p.drawing_tool == DrawingTool::Brush && p.brush_settings.mode.is_wet();
         let mut stack = div()
             .id("quick-tools-stack")
+            .rounded(px(22.))
+            .bg(rgb(theme::COMPACT_TOOLBAR))
             .flex()
             .flex_col()
             .items_center()
@@ -103,7 +105,6 @@ impl EditorView {
                     .px_0()
                     .py_0()
                     .rounded_full()
-                    .bg(rgb(theme::COMPACT_TOOLBAR))
                     .selected(selected)
                     .toggled(selected)
                     .when(selected, |button| {
