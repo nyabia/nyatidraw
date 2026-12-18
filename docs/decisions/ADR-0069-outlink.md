@@ -1,5 +1,7 @@
 # ADR 0069 · Outlink 단일 편집자와 파일 소유권
 
+빌드와 명령줄 구성은 [ADR-0071](ADR-0071-one-executable.md)에서 변경했다. 연결과 저장의 소유권 규칙은 유지한다.
+
 ## 결정
 
 설치된 `nyatidraw`가 GUI 실행과 명령줄 진입을 함께 처리한다. 기존 명령의 파서는 `apps/cli` 라이브러리로 재사용한다. 별도 개발용 명령과 Cargo의 `nyatidraw-gpui-desktop` 빌드 이름은 유지한다. 브라우저는 외부 기기가 제공한다.

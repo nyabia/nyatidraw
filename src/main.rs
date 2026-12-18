@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod artwork_clipboard;
+mod cli;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "portable_canvas.rs"]
 mod desktop_canvas;
@@ -45,7 +46,7 @@ pub(crate) fn elapsed_since_launch() -> u128 {
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    if let Some(result) = outlink::command_line() {
+    if let Some(result) = cli::dispatch() {
         return match result {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
@@ -87,7 +88,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), String> {
-    if let Some(result) = outlink::command_line() {
+    if let Some(result) = cli::dispatch() {
         return result;
     }
     elapsed_since_launch();

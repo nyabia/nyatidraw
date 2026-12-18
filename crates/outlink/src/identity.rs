@@ -107,7 +107,7 @@ fn create(directory: &Path, address: Ipv4Addr) -> Result<(), String> {
     result
 }
 
-pub fn load(root: &Path, address: Ipv4Addr) -> Result<(ServerConfig, PathBuf), String> {
+pub fn load(root: &Path, address: Ipv4Addr) -> Result<(ServerConfig, PathBuf, String), String> {
     let identity = root.join(address.to_string());
     if !identity.exists() {
         create(&identity, address)?;
@@ -150,11 +150,16 @@ pub fn load(root: &Path, address: Ipv4Addr) -> Result<(ServerConfig, PathBuf), S
                 identity.display()
             )
         })?;
+    let fingerprint = ring::digest::digest(&ring::digest::SHA256, &chain[1]);
+    let mut hash = String::with_capacity(64);
+    for byte in fingerprint.as_ref() {
+        write!(hash, "{byte:02X}").map_err(|e| e.to_string())?;
+    }
     let configuration = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
         .with_single_cert(chain, key)
         .map_err(|e| e.to_string())?;
-    Ok((configuration, public))
+    Ok((configuration, public, hash))
 }

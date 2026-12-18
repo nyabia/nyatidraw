@@ -576,10 +576,10 @@ mod windows {
             .parent()
             .and_then(Path::parent)
             .ok_or("smoke executable has no target profile directory")?;
-        let desktop = profile.join("nyatidraw-gpui-desktop.exe");
+        let desktop = profile.join("nyatidraw.exe");
         if !desktop.is_file() {
             return Err(format!(
-                "{} is missing; run `cargo build -p nyatidraw-desktop --release` first",
+                "{} is missing; run `cargo build -p nyatidraw --release` first",
                 desktop.display()
             )
             .into());

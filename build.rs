@@ -36,23 +36,35 @@ fn include_editor(dir: &Path, root: &Path, code: &mut String) {
 fn main() {
     println!("cargo:rerun-if-env-changed=NYATIDRAW_WEB_BUNDLE");
     let mut code = String::from("&[");
-    let explicit = env::var_os("NYATIDRAW_WEB_BUNDLE");
-    let root = explicit.as_ref().map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/gpui-web/release/public"),
-        std::path::PathBuf::from,
-    );
-    if root.join("index.html").is_file() {
-        println!("cargo:rerun-if-changed={}", root.display());
-        include_editor(&root, &root, &mut code);
+    let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    if let Some(bundle) = env::var_os("NYATIDRAW_WEB_BUNDLE") {
+        let dir = Path::new(&bundle);
+        println!("cargo:rerun-if-changed={}", dir.display());
+        nyatidraw_web_bundle::validate(dir).expect("invalid NYATIDRAW_WEB_BUNDLE");
+        include_editor(dir, dir, &mut code);
     } else {
-        assert!(
-            explicit.is_none(),
-            "NYATIDRAW_WEB_BUNDLE needs an index.html"
-        );
-        println!(
-            "cargo:rerun-if-changed={}",
-            root.join("index.html").display()
-        );
+        for path in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "web",
+            "web-integration",
+            "crates",
+            "THIRD-PARTY-ASSETS.txt",
+        ] {
+            println!("cargo:rerun-if-changed={path}");
+        }
+        println!("cargo:rerun-if-env-changed=CC_wasm32_unknown_unknown");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let bundle = tempfile::tempdir_in(&out).unwrap();
+        nyatidraw_web_bundle::build(
+            root,
+            &out.join("web-target"),
+            bundle.path(),
+            nyatidraw_web_bundle::TOOLCHAIN,
+            true,
+        )
+        .expect("could not build the embedded Outlink editor");
+        include_editor(bundle.path(), bundle.path(), &mut code);
     }
     code.push(']');
     fs::write(
@@ -64,13 +76,9 @@ fn main() {
     {
         println!("cargo:rerun-if-changed=assets/nyatidraw.rc");
         println!("cargo:rerun-if-changed=assets/nyatidraw.ico");
-        embed_resource::compile_for(
-            "assets/nyatidraw.rc",
-            ["nyatidraw-gpui-desktop"],
-            embed_resource::NONE,
-        )
-        .manifest_required()
-        .expect("embed the Windows application icon");
+        embed_resource::compile_for("assets/nyatidraw.rc", ["nyatidraw"], embed_resource::NONE)
+            .manifest_required()
+            .expect("embed the Windows application icon");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // Rendering the full nested dock in a debug build exceeds the default
@@ -80,6 +88,6 @@ fn main() {
         } else {
             "-Wl,--stack,16777216"
         };
-        println!("cargo:rustc-link-arg-bin=nyatidraw-gpui-desktop={reserve}");
+        println!("cargo:rustc-link-arg-bin=nyatidraw={reserve}");
     }
 }

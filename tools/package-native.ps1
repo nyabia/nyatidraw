@@ -18,7 +18,7 @@ $platform = switch ($hostTriple) {
     'aarch64-apple-darwin' { 'macos-arm64' }
     default { throw "Unsupported native package target: $hostTriple" }
 }
-$sourceExecutable = Join-Path $repositoryRoot 'target/release/nyatidraw-gpui-desktop'
+$sourceExecutable = Join-Path $repositoryRoot 'target/release/nyatidraw'
 if (!(Test-Path -LiteralPath $sourceExecutable -PathType Leaf)) { throw 'Build the desktop app first.' }
 $output = Join-Path $repositoryRoot 'target/native-packages'
 $archiveName = "NyatiDraw-$Version-$platform-experimental"
@@ -54,7 +54,7 @@ try {
     $metadata = (& cargo metadata --format-version 1 --locked --filter-platform $hostTriple) | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Dependency metadata failed.' }
     foreach ($dependency in ($metadata.packages | Sort-Object name,version)) {
-        if ($dependency.name -like 'nyatidraw-*') { continue }
+        if ($dependency.id -in $metadata.workspace_members) { continue }
         [void]$notices.AppendLine("`n--- $($dependency.name) $($dependency.version) [$($dependency.license)] ---")
         $directory = Split-Path $dependency.manifest_path
         $licenses = Get-ChildItem -LiteralPath $directory -File | Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE)([.-]|$)' }

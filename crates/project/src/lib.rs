@@ -259,7 +259,7 @@ impl fmt::Display for ProjectOpenError {
             }
             Self::LegacyContainer { path } => write!(
                 f,
-                "legacy project preserved: {}. Convert to a new file with nyatidraw-cli migrate-copy <source.ntdr> <new.ntdr>",
+                "legacy project preserved: {}. Convert to a new file with nyatidraw migrate-copy <source.ntdr> <new.ntdr>",
                 path.display()
             ),
             Self::Corrupt { path, message } => {

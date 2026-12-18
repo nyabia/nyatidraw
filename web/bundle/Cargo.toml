@@ -1,0 +1,15 @@
+[package]
+name = "nyatidraw-web-bundle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "=1.0.151"
+sha2 = "=0.10.9"
+tempfile = "=3.27.0"
+wasm-bindgen-cli-support = "=0.2.127"
+
+[lints]
+workspace = true

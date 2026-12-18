@@ -10,7 +10,7 @@ Set-StrictMode -Version Latest
 $repositoryRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $programsRoot = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs'))
 $installPath = [System.IO.Path]::GetFullPath((Join-Path $programsRoot 'NyatiDraw Development'))
-$sourceExecutable = Join-Path $repositoryRoot 'target/release/nyatidraw-gpui-desktop.exe'
+$sourceExecutable = Join-Path $repositoryRoot 'target/release/nyatidraw.exe'
 $installedExecutable = Join-Path $installPath 'NyatiDraw.exe'
 $classes = 'HKCU:\Software\Classes'
 $projectProgId = 'NyatiDraw.Project.1'

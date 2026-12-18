@@ -43,7 +43,7 @@ Export Advanced에도 출력 resize가 있다.
 ## CLI
 
 ```text
-nyatidraw-cli export-png source.ntdr new-output.png 640 360
+nyatidraw export-png source.ntdr new-output.png 640 360
 ```
 
 전체 레이어 합성과 현재 history cursor의 캔버스를 읽고 같은 축소 encoder를 쓴다.

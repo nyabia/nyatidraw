@@ -82,3 +82,4 @@ Windows와 웹 편집 UI의 구현과 검증은 [ADR-0066](ADR-0066-gpui-editor.
 
 - [0069 · Outlink 단일 편집자와 파일 소유권](ADR-0069-outlink.md)
 - [0070 · 편집기 버튼과 전환의 시각 규칙](ADR-0070-editor-controls.md)
+- [0071 · 단일 실행 파일과 내장 웹 편집기](ADR-0071-one-executable.md)

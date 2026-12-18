@@ -9,7 +9,7 @@
 CLI 사용:
 
 ```text
-nyatidraw-cli export-spritesheet source.ntdr new-directory 4
+nyatidraw export-spritesheet source.ntdr new-directory 4
 ```
 
 열 수는 선택 사항이며 생략하면 프레임 수의 제곱근을 올림한다.

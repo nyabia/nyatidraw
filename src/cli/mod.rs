@@ -26,45 +26,23 @@ use nyatidraw_project_redb::ProjectDb;
 use nyatidraw_stroke::StrokeColor;
 use nyatidraw_tiles::{FlattenedRgba8, ObjectHash, TileSnapshot};
 
-#[must_use]
-pub fn handles(command: &str) -> bool {
-    matches!(
-        command,
-        "-h" | "--help"
-            | "help"
-            | "-V"
-            | "--version"
-            | "export-png"
-            | "export-spritesheet"
-            | "migrate-copy"
-            | "validate"
-            | "export"
-            | "diagnostic-smoke"
-    )
-}
-
-/// # Errors
-/// Returns the selected command's validation or I/O error.
-pub fn run() -> Result<(), String> {
+pub(crate) fn dispatch() -> Option<Result<(), String>> {
     let mut args = env::args_os();
-    let _program = args.next();
-    let Some(command) = args.next() else {
-        println!("{}", usage());
-        return Ok(());
-    };
-    let command = command.into_string().map_err(|_| usage())?;
-    match command.as_str() {
-        "-h" | "--help" | "help" => {
+    args.next()?;
+    let command = args.next()?;
+    let run: fn(env::ArgsOs) -> Result<(), String> = match command.to_str()? {
+        "outlink" => crate::outlink::cli,
+        "-h" | "--help" | "help" => |_| {
             println!("{}", usage());
             Ok(())
-        }
-        "-V" | "--version" => {
-            println!("NyatiDraw CLI {}", env!("CARGO_PKG_VERSION"));
+        },
+        "-V" | "--version" => |_| {
+            println!("NyatiDraw {}", env!("CARGO_PKG_VERSION"));
             Ok(())
-        }
-        "export-png" => scaled_export::run(&mut args),
-        "export-spritesheet" => animation_export::run(&mut args),
-        "migrate-copy" => {
+        },
+        "export-png" => |mut args| scaled_export::run(&mut args),
+        "export-spritesheet" => |mut args| animation_export::run(&mut args),
+        "migrate-copy" => |mut args| {
             let source = required_path(&mut args, "legacy project path")?;
             let target = required_path(&mut args, "new .ntdr path")?;
             no_extra_args(&mut args)?;
@@ -72,8 +50,8 @@ pub fn run() -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
             println!("migration complete; source preserved; PNG export not performed");
             Ok(())
-        }
-        "validate" => {
+        },
+        "validate" => |mut args| {
             let project = required_path(&mut args, "project path")?;
             no_extra_args(&mut args)?;
             let current = validate_project(&project)?;
@@ -85,8 +63,8 @@ pub fn run() -> Result<(), String> {
                 None => println!("{{\"event\":\"validate\",\"status\":\"empty\"}}"),
             }
             Ok(())
-        }
-        "export" => {
+        },
+        "export" => |mut args| {
             let project = required_path(&mut args, "project path")?;
             let destination = required_path(&mut args, "PPM destination")?;
             let layer = required_layer(&mut args)?;
@@ -106,13 +84,15 @@ pub fn run() -> Result<(), String> {
                 hash_hex(flattened.hash()),
             );
             Ok(())
-        }
-        "diagnostic-smoke" => {
+        },
+        "diagnostic-smoke" => |mut args| {
             no_extra_args(&mut args)?;
             run_nonempty_project_smoke()
-        }
-        _ => Err(usage()),
-    }
+        },
+        _ => return None,
+    };
+    crate::outlink::terminal::attach();
+    Some(run(args))
 }
 
 fn validate_project(path: &Path) -> Result<Option<nyatidraw_project::ReopenedProject>, String> {
@@ -334,22 +314,23 @@ fn required_layer(args: &mut impl Iterator<Item = OsString>) -> Result<LayerId, 
 
 fn no_extra_args(args: &mut impl Iterator<Item = OsString>) -> Result<(), String> {
     if args.next().is_some() {
-        return Err(usage());
+        return Err(usage().to_owned());
     }
     Ok(())
 }
 
-fn usage() -> String {
-    "NyatiDraw CLI — project tools (no editor window)\n\
-    Usage: nyatidraw-cli <command>\n\
+fn usage() -> &'static str {
+    "NyatiDraw\n\
+    Usage: nyatidraw [file.ntdr | file.png]\n\
+    Commands: \n\
+      outlink <file.png | file.ntdr> [--no-project] [--port <number>]\n\
       validate <project.ntdr>\n\
       export-png <project.ntdr> <new.png> <width-px> <height-px>\n\
       export-spritesheet <project.ntdr> <new-directory> [columns]\n\
       migrate-copy <source.ntdr> <new.ntdr>\n\
       export <project.ntdr> <output.ppm> <layer-id>\n\
       diagnostic-smoke\n\
-    To open the desktop editor from source: cargo run -p nyatidraw-desktop"
-        .to_owned()
+    Run without a command to open the desktop editor."
 }
 
 fn write_ppm_new_file(destination: &Path, flattened: &FlattenedRgba8) -> Result<(), String> {

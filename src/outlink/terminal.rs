@@ -29,6 +29,25 @@ pub(super) fn run(server: &OutlinkServer) -> Result<(), String> {
                     server.certificate_path().display()
                 )
             })
+            .and_then(|()| writeln!(output, "SHA-256: {}", server.certificate_sha256()))
+            .and_then(|()| {
+                writeln!(
+                    output,
+                    "Trust only this PC's NyatiDraw.cer, never share server.key."
+                )
+            })
+            .and_then(|()| {
+                writeln!(
+                    output,
+                    "iPad: Settings > General > About > Certificate Trust Settings."
+                )
+            })
+            .and_then(|()| {
+                writeln!(
+                    output,
+                    "Use the full private link above or scan the QR code."
+                )
+            })
             .and_then(|()| writeln!(output, "{qr}"))
             .and_then(|()| writeln!(output, "Press q or Ctrl+C to stop."))
             .and_then(|()| output.flush())

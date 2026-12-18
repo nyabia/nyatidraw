@@ -99,10 +99,10 @@ fn https_prevents_unauthorized_stale_and_failed_saves_from_replacing_artwork() {
     let count = Arc::new(AtomicUsize::new(0));
     let committed = count.clone();
     let mut server = OutlinkServer::start_at(
-        Ipv4Addr::LOCALHOST,
+        (Ipv4Addr::LOCALHOST, 0),
         &root,
-        b"original".to_vec(),
-        image(),
+        Arc::new(b"original".to_vec()),
+        Arc::new(image()),
         &[("index.html", b"test")],
         move |drawing| {
             let attempt = committed.fetch_add(1, Ordering::AcqRel);
@@ -131,6 +131,7 @@ fn https_prevents_unauthorized_stale_and_failed_saves_from_replacing_artwork() {
         assert_eq!(response.0, expected);
     }
     let initial = send(&server, "GET", "/outlink/project", auth, 0, &[]);
+    assert!(!server.retire_if_unpaired());
     assert_eq!(initial, (200, b"original".to_vec()));
     let alternate = send(
         &server,
@@ -160,10 +161,10 @@ fn https_prevents_unauthorized_stale_and_failed_saves_from_replacing_artwork() {
     assert_eq!(server.poll().latest.unwrap().sequence, 4);
 
     let mut second = OutlinkServer::start_at(
-        Ipv4Addr::LOCALHOST,
+        (Ipv4Addr::LOCALHOST, 0),
         &root,
-        Vec::new(),
-        Vec::new(),
+        Arc::default(),
+        Arc::default(),
         &[("index.html", b"test")],
         |_| Ok(()),
     )
@@ -172,7 +173,7 @@ fn https_prevents_unauthorized_stale_and_failed_saves_from_replacing_artwork() {
         std::fs::read(second.certificate_path()).unwrap(),
         certificate
     );
-    second.shutdown();
+    assert!(second.retire_if_unpaired());
     for file in ["NyatiDraw.cer", "server.der", "server.key"] {
         std::fs::remove_file(root.join("127.0.0.1").join(file)).unwrap();
     }

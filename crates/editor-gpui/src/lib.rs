@@ -51,6 +51,10 @@ pub enum BrowserSaveStatus {
 
 #[derive(Clone, Default)]
 pub struct OutlinkView {
+    pub port: u16,
+    pub origin: String,
+    pub certificate_path: String,
+    pub fingerprint: String,
     pub url: String,
     pub connected: bool,
     pub revision: u64,
@@ -64,6 +68,9 @@ pub trait EditorHost {
     }
     fn outlink_session(&self) -> bool {
         false
+    }
+    fn change_outlink_port(&self, _port: u16) -> Result<(), String> {
+        Err("Outlink를 사용할 수 없습니다.".into())
     }
     fn finish_outlink(&self) -> Result<(), String> {
         Err("Outlink를 사용할 수 없습니다.".into())
@@ -195,6 +202,7 @@ pub struct EditorView {
     focus: FocusHandle,
     wheel: color_wheel::Wheel,
     rotation: Option<controls::RotationField>,
+    outlink_port: Option<outlink::PortField>,
     epoch: u64,
     resizing: Option<(usize, u16)>,
     pending_dock_resize: Option<dock::PendingResize>,
@@ -224,6 +232,7 @@ impl EditorView {
             projection: Rc::new(UiProjection::empty()),
             wheel: color_wheel::Wheel::new(cx),
             rotation: None,
+            outlink_port: None,
             resizing: None,
             pending_dock_resize: None,
             dock_hint: None,

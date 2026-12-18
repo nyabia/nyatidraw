@@ -63,8 +63,8 @@ completed tile delta + metadata → dedicated Worker (own WASM)
 ```
 
 - `crates/editor-gpui`에 툴바, 도구 속성, 내비게이터, 색상환, 레이어, 히스토리, 도킹과 타임라인이 있다.
-- `apps/desktop`은 Windows 입력과 캔버스, 파일 및 창을 연결한다.
-- `apps/gpui-web`은 같은 Rust 뷰를 띄운다. `apps/web`이 브라우저 입력, WebGPU 캔버스,
+- `src`은 Windows 입력과 캔버스, 파일 및 창을 연결한다.
+- `web/editor`은 같은 Rust 뷰를 띄운다. `crates/web-host`이 브라우저 입력, WebGPU 캔버스,
   작업 파일, 복구와 임베드 메시지를 처리한다.
 - `crates/editor`: 선택 제스처·레이어 변경 계획·픽셀 편집·스포이트·자유 변형 세션·핸들 좌표를
   데스크톱에서 추출했다. 양쪽이 같은 구현을 호출하며, DB 쓰기와 이력 수용은 호스트가 맡는다.
@@ -72,7 +72,7 @@ completed tile delta + metadata → dedicated Worker (own WASM)
   UI 프레임워크, wgpu, redb, Windows API 없이 브라우저 자원 한도와 세션 이력을 관리한다.
 - `crates/project-web`: 웹 문서와 공용 프로젝트 저장소 사이의 어댑터.
   `project-redb::MemoryProjectDb`로 데스크톱과 같은 redb 파일·타일 압축·메타데이터를 사용한다.
-- `apps/web-worker`: 공용 NTDR 인코딩과 IndexedDB 쓰기를 실행하는 별도 WASM/JS Worker.
+- `web/worker`: 공용 NTDR 인코딩과 IndexedDB 쓰기를 실행하는 별도 WASM/JS Worker.
   변경 타일을 전달받으며 편집 화면이나 렌더러를 초기화하지 않는다.
 - `crates/paint-gpu::GpuCompositeScene`: 기존 합성기를 웹 호스트에서도 사용한다.
   새 브러시 엔진이나 Canvas 2D 그림판을 따로 만들지 않았다.
@@ -339,9 +339,7 @@ Clang이 PATH에 없으면 `CC_wasm32_unknown_unknown`으로 지정한다. Windo
 기본 LLVM 설치 위치도 확인한다. 저장소 루트에서:
 
 ```powershell
-rustup target add wasm32-unknown-unknown
 rustup toolchain install nightly-2026-06-09 --profile minimal --target wasm32-unknown-unknown
-./tools/setup-worker-ci.ps1
 ./tools/build-web.ps1 -DebugBuild -BasePath /
 python -m http.server 8766 --bind 127.0.0.1 --directory target/gpui-web/debug/public
 ```

@@ -14,7 +14,7 @@ nyatidraw-api.workspace = true
 nyatidraw-editor-gpui.workspace = true
 nyatidraw-editor-ui.workspace = true
 nyatidraw-input.workspace = true
-nyatidraw-web = { path = "../web" }
+nyatidraw-web = { path = "../../crates/web-host" }
 wasm-bindgen = "=0.2.127"
 wasm-bindgen-futures = "=0.4.77"
 

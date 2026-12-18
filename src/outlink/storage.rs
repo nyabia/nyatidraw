@@ -33,10 +33,22 @@ fn read_png(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Ok(_) => fs::read(path).map(Some).map_err(message),
     }
 }
+
+fn check_canvas(canvas: nyatidraw_api::CanvasSpec) -> Result<(), String> {
+    let edge = nyatidraw_outlink::MAX_CANVAS_EDGE;
+    if canvas.width_px > edge || canvas.height_px > edge {
+        return Err(format!(
+            "Outlink 웹 편집기는 가로와 세로가 각각 {edge}px 이하여야 합니다. 현재 {} × {}px입니다.",
+            canvas.width_px, canvas.height_px
+        ));
+    }
+    Ok(())
+}
+
 fn check_png(bytes: &[u8]) -> Result<(), String> {
     nyatidraw_png_io::decode_png_bytes(bytes, LayerId(1), nyatidraw_tiles::MAX_FLATTENED_PIXELS)
-        .map(drop)
         .map_err(message)
+        .and_then(|image| check_canvas(image.canvas))
 }
 
 impl Destination {
@@ -115,6 +127,7 @@ impl Destination {
         let mut bytes = Vec::new();
         owner.copy_closed_to(&mut bytes).map_err(message)?;
         let db = MemoryProjectDb::open(&bytes, LIMIT).map_err(message)?;
+        check_canvas(db.db().load_canvas_spec().map_err(message)?)?;
         let surface = crate::save_as::current_surface(db.db())?;
         let preview = nyatidraw_png_io::encode_png_bytes(&surface).map_err(message)?;
         Ok((bytes, preview))

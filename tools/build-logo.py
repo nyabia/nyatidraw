@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw
 
 
 def main():
-    directory = Path(__file__).resolve().parents[1] / "apps/desktop/assets"
+    directory = Path(__file__).resolve().parents[1] / "assets"
     root = ET.parse(directory / "nyatidraw.svg").getroot()
     factor = 16
     bitmap = Image.new("RGBA", (64 * factor, 64 * factor))

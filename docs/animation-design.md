@@ -80,11 +80,11 @@ frame 전환은 유휴 상태에서만 허용한다. Begin 때 cel/target/genera
 
 | 현재 코드 | 위험 | 필요한 변경 |
 |---|---|---|
-| `apps/desktop/src/native_canvas.rs`의 `apply_layer_command`, adoption, UI projection이 `scene.tree()`를 권위로 사용 | scene에 active subtree만 넣으면 다음 편집에서 inactive cel이 사라짐 | actor/worker 원본 `authoritative_tree`와 `render_projection`을 별도 필드로 소유; 모든 편집/저장/ID 발급은 원본 사용 |
+| `src/src/native_canvas.rs`의 `apply_layer_command`, adoption, UI projection이 `scene.tree()`를 권위로 사용 | scene에 active subtree만 넣으면 다음 편집에서 inactive cel이 사라짐 | actor/worker 원본 `authoritative_tree`와 `render_projection`을 별도 필드로 소유; 모든 편집/저장/ID 발급은 원본 사용 |
 | native `WorkerRequest::CommitLayerTree` 처리의 `removed = old preview_tree - new tree` | render projection을 new tree로 전달하면 inactive frame 타일을 삭제 | `preview_tree`는 전체 원본 유지. 표시 tree를 commit request 타입으로 넘기지 않도록 API 경계 명시 |
 | `web-core/src/editing.rs`의 next tree에 없는 tile filter | active tree만 Artwork에 넣으면 inactive cel 삭제 | `Artwork.layers`와 `Artwork.tiles`는 전체. 표시 accessor를 별도로 추가하고 삭제는 전체 tree 기준 |
 | `web-core/src/interchange.rs::from_snapshot`의 모든 tile layer 존재 검사 | active tree+전체 tiles를 그대로 전달하면 거절 또는 검증 우회 유혹 | 전체 metadata+전체 tiles+timeline을 검증한 뒤 active projection 생성 |
-| `apps/web/src/gpu.rs`의 new는 `doc.layers()`, sync는 `display_layers()`, upload는 `display_snapshot()` 전체 | 첫 생성 또는 재시작에서 모든 cel이 GPU에 올라감 | 생성/재생성/adoption/upload 모두 같은 active projection의 tree 및 허용 tile iterator 사용 |
+| `crates/web-host/src/gpu.rs`의 new는 `doc.layers()`, sync는 `display_layers()`, upload는 `display_snapshot()` 전체 | 첫 생성 또는 재시작에서 모든 cel이 GPU에 올라감 | 생성/재생성/adoption/upload 모두 같은 active projection의 tree 및 허용 tile iterator 사용 |
 | `web-core/src/transform.rs`의 display snapshot/tree는 현재 transform preview에도 사용 | frame projection이 transform 결과를 덮거나 반대로 다른 frame draft를 표시 | projection 순서 고정: 전체 문서 → 현재 cel → 현재 cel에 귀속된 draft → view/onion |
 
 기존 `TileKey{LayerId,mip,x,y}`·stroke replay·tile hash ABI는 첫 단계에서 바꾸지 않는다.
@@ -163,7 +163,7 @@ duration/order만 수정한 문서가 저장된다. frame navigation은 view-onl
 bounded timeline blob을 추가한다. 이전 버전은 static backing에만 기존 의미로 읽고,
 animation backing/base에 old packet이 들어오면 새 timeline을 덮지 않도록 거절한다.
 worker reconstruction도 전체 tree/tile delta/timeline을 한 checkpoint로 적용한다.
-`apps/web-worker/{src/lib.rs,storage.js,recovery.js}`의 epoch/revision 검사를 유지한다.
+`web/worker/{src/lib.rs,storage.js,recovery.js}`의 epoch/revision 검사를 유지한다.
 tab restart, worker restart, 새 프로젝트로 바꾼 후 늦은 checkpoint를 각각 검증한다.
 
 현재 web session의 전체 undo stack은 파일 encode 때 모두 이력으로 보존되는 구조가 아니다.
@@ -223,7 +223,7 @@ bounded timeline과 선택 frame을 담고, animation backing/base에 NYWORK03�
 웹은 기존 1024 전체 타일 한도를 유지하며 animation의 전체 노드는 4096,
 셀 내부는 32개로 제한한다. 큰 네이티브 파일을 일부 셀만 잘라 열지 않는다.
 
-`apps/web/src/runtime/animation.rs`는 monotonic clock과 rAF로 재생하며 프레임 경계에서만
+`crates/web-host/src/runtime/animation.rs`는 monotonic clock과 rAF로 재생하며 프레임 경계에서만
 GPU scene을 바꾼다. Play 전 모든 cel의 scene budget을 preflight하고 Stop은 편집 프레임으로
 돌아온다. Onion은 최대 128 MiB의 proxy/scratch 예산과 GPU scene 예산을 모두 통과해야 한다.
 드래그·획·보정 preview 동안 frame 전환을 거절한다. 웹에서는 획을 그리는 동안에도

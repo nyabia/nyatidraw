@@ -33,7 +33,7 @@ game-project/art/player.png를 NyatiDraw로 열기
 관리자 권한은 요구하지 않는다. 설치 갱신은 실행 중인 프로세스를 확인하고 파일을
 반쯤 교체하지 않는다.
 
-빌드 결과는 `target/release/nyatidraw-gpui-desktop.exe`이며 설치본의 파일명은 `NyatiDraw.exe`다.
+빌드 결과는 `target/release/nyatidraw.exe`이며 설치본의 파일명은 `NyatiDraw.exe`다.
 
 앱 시작 시 Windows parent window는 현재 커서가 있는 모니터의 작업 영역을 기준으로
 최대화를 시도한다. Win32 모니터 조회나 위치 변경이 실패하면 오류를 로그에 남기고

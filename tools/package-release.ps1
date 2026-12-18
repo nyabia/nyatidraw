@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$sourceExecutable = Join-Path $repositoryRoot 'target/release/nyatidraw-gpui-desktop.exe'
+$sourceExecutable = Join-Path $repositoryRoot 'target/release/nyatidraw.exe'
 $toolRoot = Join-Path $repositoryRoot '.nyatidraw/toolchains/vpk-1.2.0'
 $archive = Join-Path $repositoryRoot 'target/vpk-1.2.0.zip'
 $tool = Join-Path $toolRoot 'tools/net8.0/any/vpk.dll'
@@ -40,7 +40,7 @@ try {
     $metadata = (& cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc) | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Dependency metadata failed.' }
     foreach ($package in ($metadata.packages | Sort-Object name,version)) {
-        if ($package.name -like 'nyatidraw-*') { continue }
+        if ($package.id -in $metadata.workspace_members) { continue }
         [void]$notices.AppendLine("`n--- $($package.name) $($package.version) [$($package.license)] ---")
         $directory = Split-Path $package.manifest_path
         $licenses = Get-ChildItem -LiteralPath $directory -File | Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE)([.-]|$)' }
@@ -57,7 +57,7 @@ foreach ($name in @('LICENSE-MIT', 'LICENSE-APACHE')) {
 $versionText = (Get-Item -LiteralPath $tool).VersionInfo.ProductVersion
 if ($versionText -notmatch '^1\.2\.0(?:\+|$)') { throw 'Expected Velopack packager 1.2.0.' }
 # Installed NyatiDraw copies use this feed name. Never reuse the legacy NyatiDraw.Alpha feed.
-& $Dotnet $tool pack --packId NyatiDraw --packVersion $Version --packDir $stage --mainExe nyatidraw.exe --packTitle NyatiDraw --packAuthors nyabia --channel nyatidraw-alpha --runtime win-x64 --delta None --shortcuts StartMenuRoot --icon (Join-Path $repositoryRoot 'apps/desktop/assets/nyatidraw.ico') --outputDir $output
+& $Dotnet $tool pack --packId NyatiDraw --packVersion $Version --packDir $stage --mainExe nyatidraw.exe --packTitle NyatiDraw --packAuthors nyabia --channel nyatidraw-alpha --runtime win-x64 --delta None --shortcuts StartMenuRoot --icon (Join-Path $repositoryRoot 'assets/nyatidraw.ico') --outputDir $output
 if ($LASTEXITCODE -ne 0) { throw 'Installer packaging failed.' }
 $setup = Get-ChildItem -LiteralPath $output -Filter '*Setup.exe' -File | Select-Object -First 1
 if (-not $setup) { throw 'Installer was not produced.' }

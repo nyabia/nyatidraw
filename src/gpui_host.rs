@@ -493,6 +493,14 @@ impl EditorHost for DesktopHost {
         Ok(())
     }
 
+    fn change_outlink_port(&self, port: u16) -> Result<(), String> {
+        let link = self.link.borrow();
+        link.as_ref()
+            .ok_or("Outlink 연결이 종료되었습니다.")?
+            .change_port(port);
+        Ok(())
+    }
+
     fn finish_outlink(&self) -> Result<(), String> {
         if let Some(link) = self.link.borrow().as_ref() {
             link.stop();

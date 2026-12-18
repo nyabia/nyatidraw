@@ -101,7 +101,7 @@ mod windows_probe {
                 .parent()
                 .and_then(Path::parent)
                 .ok_or("missing target profile")?
-                .join("nyatidraw-gpui-desktop.exe")
+                .join("nyatidraw.exe")
         };
         Ok(path.canonicalize()?)
     }

@@ -5,20 +5,15 @@ on:
     paths:
       - 'site/**'
       - 'site-docs/**'
-      - 'apps/gpui-web/**'
-      - 'apps/web/**'
-      - 'apps/web-worker/**'
+      - 'web/**'
       - 'web-integration/**'
       - 'THIRD-PARTY-ASSETS.txt'
       - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
-      - 'tools/web-rustflags.ps1'
       - 'tools/build-web.ps1'
       - 'tools/build-gpui-web.ps1'
-      - 'tools/setup-worker-ci.ps1'
-      - 'tools/build-web-worker.ps1'
       - 'tools/build-site.ps1'
       - 'tools/build-docs.ps1'
       - '.github/workflows/pages.yml'
@@ -76,22 +71,22 @@ jobs:
         run: |
           node --check web-integration/nyatidraw.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check apps/web/src/browser.js
+          node --check crates/web-host/src/browser.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check apps/web/src/clipboard.js
+          node --check crates/web-host/src/clipboard.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check apps/gpui-web/adapter.js
+          node --check web/editor/adapter.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check apps/gpui-web/start.js
+          node --check web/editor/start.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check apps/gpui-web/wasm.js
+          node --check web/editor/wasm.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check apps/web-worker/recovery.js
+          node --check web/worker/recovery.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check apps/gpui-web/src/platform.js
+          node --check web/editor/src/platform.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Browser pen input tests
-        run: node --test apps/web/tests/pen-stroke.test.mjs
+        run: node --test crates/web-host/tests/pen-stroke.test.mjs
       - name: Browser artwork and recovery core tests
         run: cargo test -p nyatidraw-brush -p nyatidraw-paint-cpu -p nyatidraw-project -p nyatidraw-web-core -p nyatidraw-project-web --locked
       - name: WebAssembly Clippy
@@ -100,8 +95,6 @@ jobs:
         run: rustup toolchain install nightly-2026-06-09 --profile minimal --target wasm32-unknown-unknown --component clippy
       - name: Check shared GPUI browser application
         run: cargo +nightly-2026-06-09 clippy -p nyatidraw-gpui-web --target wasm32-unknown-unknown --locked -- -D warnings
-      - name: Install matching Worker bindings tool
-        run: ./tools/setup-worker-ci.ps1
       - name: Build web editor
         run: ./tools/build-web.ps1
       - name: Assemble website and verified web output

@@ -14,6 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const DEFAULT_PORT: u16 = 29470;
+pub const MAX_CANVAS_EDGE: u32 = 4096;
+
 const MAX_PROJECT: usize = 128 * 1024 * 1024;
 const MAX_PNG: usize = 128 * 1024 * 1024;
 const MAX_REQUEST: usize = MAX_PROJECT + MAX_PNG + 16;
@@ -54,8 +57,8 @@ struct Shared {
     uploading: AtomicBool,
     connections: AtomicUsize,
     started: Instant,
-    initial_project: Vec<u8>,
-    initial_preview: Vec<u8>,
+    initial_project: Arc<Vec<u8>>,
+    initial_preview: Arc<Vec<u8>>,
     token: String,
     origin: String,
     host: String,
@@ -75,6 +78,7 @@ impl Shared {
 pub struct OutlinkServer {
     url: String,
     certificate_path: PathBuf,
+    fingerprint: String,
     qr_png: Vec<u8>,
     qr_text: String,
     shared: Arc<Shared>,
@@ -104,8 +108,31 @@ impl OutlinkServer {
         assets: Assets,
         sink: impl FnMut(&AcceptedDrawing) -> Result<(), String> + Send + 'static,
     ) -> Result<Self, String> {
+        Self::start_on(
+            certificate_root,
+            DEFAULT_PORT,
+            Arc::new(ntdr),
+            Arc::new(png),
+            assets,
+            sink,
+        )
+    }
+
+    /// # Errors
+    /// Returns an error instead of silently switching to a different firewall port.
+    pub fn start_on(
+        certificate_root: &Path,
+        port: u16,
+        ntdr: Arc<Vec<u8>>,
+        png: Arc<Vec<u8>>,
+        assets: Assets,
+        sink: impl FnMut(&AcceptedDrawing) -> Result<(), String> + Send + 'static,
+    ) -> Result<Self, String> {
+        if port == 0 {
+            return Err("포트는 1부터 65535 사이의 정수여야 합니다.".into());
+        }
         Self::start_at(
-            identity::address()?,
+            (identity::address()?, port),
             certificate_root,
             ntdr,
             png,
@@ -115,10 +142,10 @@ impl OutlinkServer {
     }
 
     fn start_at(
-        address: std::net::Ipv4Addr,
+        endpoint: (std::net::Ipv4Addr, u16),
         certificate_root: &Path,
-        ntdr: Vec<u8>,
-        png: Vec<u8>,
+        ntdr: Arc<Vec<u8>>,
+        png: Arc<Vec<u8>>,
         assets: Assets,
         sink: impl FnMut(&AcceptedDrawing) -> Result<(), String> + Send + 'static,
     ) -> Result<Self, String> {
@@ -131,8 +158,16 @@ impl OutlinkServer {
         {
             return Err("The bundled web editor is missing".into());
         }
-        let (configuration, certificate_path) = identity::load(certificate_root, address)?;
-        let listener = TcpListener::bind((address, 0)).map_err(|e| e.to_string())?;
+        let listener = TcpListener::bind(endpoint).map_err(|error| {
+            let (address, port) = endpoint;
+            if error.kind() == io::ErrorKind::AddrInUse {
+                format!("{address}:{port} 포트가 사용 중입니다. 다른 포트를 지정하세요.")
+            } else {
+                format!("{address}:{port}에 연결을 열 수 없습니다. {error}")
+            }
+        })?;
+        let (configuration, certificate_path, fingerprint) =
+            identity::load(certificate_root, endpoint.0)?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let host = listener
             .local_addr()
@@ -167,6 +202,7 @@ impl OutlinkServer {
         Ok(Self {
             url,
             certificate_path,
+            fingerprint,
             qr_png,
             qr_text,
             shared,
@@ -182,6 +218,30 @@ impl OutlinkServer {
     pub fn certificate_path(&self) -> &Path {
         &self.certificate_path
     }
+    #[must_use]
+    pub fn certificate_sha256(&self) -> &str {
+        &self.fingerprint
+    }
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.shared.origin
+    }
+    /// Retire the old link only if a concurrent browser has not already claimed it.
+    /// # Panics
+    /// Panics if the session lock is poisoned.
+    #[must_use]
+    pub fn retire_if_unpaired(&mut self) -> bool {
+        {
+            let session = self.shared.session.lock().expect("outlink status lock");
+            if session.client.is_some() {
+                return false;
+            }
+            self.shared.stopped.store(true, Ordering::Release);
+        }
+        self.shutdown();
+        true
+    }
+
     #[must_use]
     pub fn qr_png(&self) -> &[u8] {
         &self.qr_png
@@ -516,7 +576,7 @@ fn read_session(
     if session.client.as_deref().is_some_and(|id| id != client) {
         return empty(stream, "409 Conflict");
     }
-    if session.status.finished {
+    if shared.unavailable() || session.status.finished {
         return empty(stream, "410 Gone");
     }
     if request.path == "/outlink/project" {
@@ -685,8 +745,8 @@ fn valid_png(bytes: &[u8]) -> bool {
     let info = reader.info();
     if info.width == 0
         || info.height == 0
-        || info.width > 4096
-        || info.height > 4096
+        || info.width > MAX_CANVAS_EDGE
+        || info.height > MAX_CANVAS_EDGE
         || reader.output_buffer_size() > 128 * 1024 * 1024
     {
         return false;
