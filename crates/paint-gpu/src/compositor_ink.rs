@@ -163,9 +163,7 @@ impl PendingInkReadback {
     /// Rejects a lost device, failed mapping or incomplete transfer.
     pub fn resolve(self) -> Result<Vec<(TileKey, Vec<u8>)>, GpuReadbackError> {
         if let (Some(index), Some(mapped)) = (self.packed.submission.clone(), self.mapped) {
-            self.device
-                .poll(wgpu::PollType::WaitForSubmissionIndex(index))
-                .map_err(GpuReadbackError::Poll)?;
+            crate::wait_for_readback(&self.device, index)?;
             mapped
                 .recv()
                 .map_err(|_| GpuReadbackError::CallbackDisconnected)?

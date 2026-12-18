@@ -317,6 +317,25 @@ fn stage_level(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_for_readback(
+    device: &wgpu::Device,
+    submission: wgpu::SubmissionIndex,
+) -> Result<(), GpuReadbackError> {
+    // wgpu 26 DX12 shares an auto-reset fence event. Concurrent blocking
+    // polls can consume each other's wakeup and stall for a full timeout.
+    #[cfg(windows)]
+    let _wait = {
+        static POLL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        POLL.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    device
+        .poll(wgpu::PollType::WaitForSubmissionIndex(submission))
+        .map_err(GpuReadbackError::Poll)?;
+    Ok(())
+}
+
 impl StagedPlane {
     /// # Errors
     /// Returns copy or mapping errors. Call from the worker, outside the UI loop.
@@ -334,10 +353,11 @@ impl StagedPlane {
                 let _ = sender.send(result);
             });
         #[cfg(target_arch = "wasm32")]
-        let wait = wgpu::PollType::wait_indefinitely();
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(GpuReadbackError::Poll)?;
         #[cfg(not(target_arch = "wasm32"))]
-        let wait = wgpu::PollType::WaitForSubmissionIndex(self.submitted.clone());
-        device.poll(wait).map_err(GpuReadbackError::Poll)?;
+        wait_for_readback(device, self.submitted.clone())?;
         receiver
             .recv()
             .map_err(|_| GpuReadbackError::CallbackDisconnected)?
