@@ -237,7 +237,7 @@ impl DesktopHost {
             (canvas, raw_mouse)
         };
         #[cfg(unix)]
-        let canvas = DesktopCanvasHandle::create(&ink)?;
+        let canvas = DesktopCanvasHandle::create(&ink, window)?;
         let notify_ink = ink.clone();
         let (palette, pins) = PalettePreferences::open(Arc::new(move || notify_ink.notify_ui()));
         Ok(Self {

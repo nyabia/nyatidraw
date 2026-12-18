@@ -41,6 +41,7 @@ struct Canvas {
     origin: Cell<Point<Pixels>>,
     visible: Cell<bool>,
     drag: Cell<Option<Drag>>,
+    motion_trace: Option<RefCell<MotionTrace>>,
     sequence: Cell<u64>,
     clock: Instant,
 }
@@ -51,6 +52,59 @@ enum Drag {
     Pan(MouseButton, Point<Pixels>),
 }
 
+struct MotionTrace {
+    backend: &'static str,
+    last: Option<Point<Pixels>>,
+    moves: u64,
+    fractional: u64,
+}
+
+impl MotionTrace {
+    fn new(window: &Window) -> Self {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let backend = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+            Ok(RawWindowHandle::Wayland(_)) => "wayland",
+            Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)) => "x11",
+            Ok(RawWindowHandle::AppKit(_)) => "appkit",
+            _ => "unknown",
+        };
+        Self {
+            backend,
+            last: None,
+            moves: 0,
+            fractional: 0,
+        }
+    }
+
+    fn record(&mut self, phase: PointerPhase, position: Point<Pixels>, zoom: f64, scale: f64) {
+        if phase == PointerPhase::Begin {
+            self.last = Some(position);
+            self.moves = 0;
+            self.fractional = 0;
+            return;
+        }
+        if let Some(previous) = self.last.replace(position)
+            && position != previous
+        {
+            let delta = position - previous;
+            self.moves += 1;
+            // Ignore fixed-point conversion noise in diagnostics only.
+            if [delta.x, delta.y].into_iter().any(|axis| {
+                let distance = f32::from(axis);
+                (distance - distance.round()).abs() >= 1.0 / 1024.0
+            }) {
+                self.fractional += 1;
+            }
+        }
+        if phase == PointerPhase::End {
+            eprintln!(
+                "desktop-input event=mouse-motion backend={} zoom={zoom:.5} scale={scale:.3} moves={} fractional_moves={}",
+                self.backend, self.moves, self.fractional
+            );
+        }
+    }
+}
+
 impl Drop for Canvas {
     fn drop(&mut self) {
         self.pending.stopped.store(true, Ordering::Release);
@@ -59,7 +113,7 @@ impl Drop for Canvas {
 }
 
 impl DesktopCanvasHandle {
-    pub(crate) fn create(ink: &LiveInkBridge) -> Result<Self, String> {
+    pub(crate) fn create(ink: &LiveInkBridge, window: &Window) -> Result<Self, String> {
         let (wake, rx) = sync_channel(1);
         let notify = wake.clone();
         ink.set_redraw_notifier(Arc::new(move || {
@@ -89,6 +143,8 @@ impl DesktopCanvasHandle {
             origin: Cell::default(),
             visible: Cell::new(true),
             drag: Cell::default(),
+            motion_trace: std::env::var_os("NAYATI_MOUSE_INPUT_TRACE")
+                .map(|_| RefCell::new(MotionTrace::new(window))),
             sequence: Cell::new(1),
             clock: Instant::now(),
         })))
@@ -366,14 +422,21 @@ impl Canvas {
 
     fn sample(&self, position: Point<Pixels>, phase: PointerPhase, alt: bool, shift: bool) {
         let view = self.ink.canvas_viewport_snapshot();
-        let local = position - self.origin.get();
-        let Some(map) = view.recorder_mapping() else {
+        let Some(transform) = view.window_viewport_transform() else {
             return;
         };
-        let point = map.document_point(nyatidraw_input::Point {
-            x: f64::from(f32::from(local.x)) * view.scale,
-            y: f64::from(f32::from(local.y)) * view.scale,
-        });
+        if let Some(trace) = &self.motion_trace {
+            trace
+                .borrow_mut()
+                .record(phase, position, view.zoom, view.scale);
+        }
+        let origin = self.origin.get();
+        let Some(point) = transform.logical_to_document(nyatidraw_input::Point {
+            x: f64::from(f32::from(position.x)) - f64::from(f32::from(origin.x)),
+            y: f64::from(f32::from(position.y)) - f64::from(f32::from(origin.y)),
+        }) else {
+            return;
+        };
         self.send(
             StylusSample {
                 sequence: 0,
