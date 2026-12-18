@@ -61,8 +61,8 @@ integration owner records execution results and actual native/web interaction.
 ## Native integration and runtime evidence
 
 The Windows host now captures the selected image or exact attached mask at
-stroke Begin. Mask dabs use the shared deterministic CPU coverage painter for
-both live display and durable replay. The native input queue, discontinuity
+stroke Begin. The [GPU coverage painter](decisions/ADR-0072-gpu-ink.md) supplies
+both live display and the R8 results stored at End. The native input queue, discontinuity
 quarantine, FIFO writer and close drain remain the existing stroke path. A
 sealed mask stroke is one structural history commit; image pixels and inactive
 cels remain in the full authoritative snapshot. Metadata changes, mask removal,

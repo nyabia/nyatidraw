@@ -2,7 +2,7 @@
 
 처음 그릴 때는 [사용자 안내](https://nyabia.github.io/nyatidraw/docs/)를 읽는다. 개발 중 판단이 필요할 때는 질문에 맞는 문서를 고른다.
 
-[편집기 버튼과 전환](decisions/ADR-0070-editor-controls.md) · [Outlink 저장과 연결](decisions/ADR-0069-outlink.md)
+[입력 원칙](research/high-resolution-mouse-input.md) · [GPU 그리기와 저장](decisions/ADR-0072-gpu-ink.md) · [편집기 버튼과 전환](decisions/ADR-0070-editor-controls.md) · [Outlink 저장과 연결](decisions/ADR-0069-outlink.md)
 
 ## 문서 지도
 
@@ -19,6 +19,7 @@
 
 | 문서 | 답하는 질문 |
 |---|---|
+| [그림 이동](web-artwork-move.md) | 레이어·선택·마스크를 어떻게 미리 보여주며, 손을 놓았을 때 확정본과 일치하는지 어떻게 확인하는가? |
 | [드로잉 작업 동선 점검](ux-workflow-review.md) | Procreate/CSP와 비교해 어떤 UX 문제를 고쳤으며, 태블릿·메뉴·레이어 배치는 무엇을 더 바꿔야 하는가? |
 | [Procreate·CSP 동선 비교](research/drawing-ux-comparison.md) | 러프·선택·변형·채색·출력에서 무엇을 상시 표시하고 무엇을 문맥에 맞춰 여는가? |
 | [현재 우선순위](sprints/current-priorities.md) | 웹 편집 연결·새 그림/최근 그림 다음에 무엇을 결정하며, 아직 무엇을 시작하지 않는가? |

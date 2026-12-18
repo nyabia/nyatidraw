@@ -1,44 +1,26 @@
 # 전체 아키텍처
 
-[소스 읽기 지도](briefing.md)는 열기·입력·저장 흐름을 실제 파일에 연결한다. 아래 도식은 Windows 네이티브 잉크 경로를 설명한다. 웹 편집 화면은 공용 GPUI지만 웹의 브러시·저장 방식은 [별도 계약](web-support.md#구조와-소유권)을 따른다.
+[소스 읽기 지도](briefing.md)는 열기·입력·저장 흐름을 실제 파일에 연결한다.
+데스크톱과 웹은 GPUI 편집 화면과 wgpu 브러시를 공유한다. 입력 전달, 화면 표시,
+[파일 저장과 복구](web-support.md#구조와-소유권)는 호스트가 담당한다.
 
 ## 설계 원칙
 
-핫 패스와 영속 경로를 분리한다. 핫 패스는 펜 샘플을 같은 프레임의 픽셀로 바꾸며, 영속 경로는 닫힌 stroke를 재현·저장·export 가능한 객체로 바꾼다. 둘 사이의 계약은 `StrokeCommit`과 immutable content root다.
+입력과 표시 경로에서 저장 대기를 없앤다. GPU에서 이미 칠한 픽셀을 그대로 확정한다.
+복구에는 디바이스가 사라져도 읽을 수 있는 타일과 해시가 필요하다.
+[GPU 잉크 결정](decisions/ADR-0072-gpu-ink.md)에서 이유와 검증 범위를 다룬다.
 
 ```text
-┌────────────── main / render thread ──────────────┐
-│ native input adapter                             │
-│ GPUI panels       │                              │
-│                   ├── UiCommand ─────┐           │
-│ GPU compositor ◀──┼── RenderDelta    │           │
-│ surface present   │                  │           │
-└───────────────────┼──────────────────┼───────────┘
-                    ▼                  ▼
-            bounded sample ring   editor mailbox
-                    │                  │
-┌───────────────────▼──────────────────▼───────────┐
-│ paint/editor thread                              │
-│ normalize → resample → dynamics → dab batches   │
-│ document reducer · active stroke · history head │
-└──────────┬───────────────────────────┬───────────┘
-           │ GPU paint packet          │ StrokeCommit
-           ▼                           ▼
-    GPU working tiles            materializer pool
-           │                           │
-           └── present                 ├── CPU tile objects
-                                       ├── compression/hash
-                                       └── CommitBatch
-                                                │
-                                      project writer / exporter
+플랫폼 샘플 → 좌표 변환 → 선택한 보정 → 브러시 평가와 dab 간격 계산
+                                          ↓
+                              GPU 이미지·마스크 타일
+                                   ├─ 합성 → 표시
+                                   └─ End → 변경 타일 복사
+                                             ↓ 비동기 읽기
+                                  범위·알파 검증 → 불변 타일
+                                   ├─ 데스크톱 → writer → 확정된 루트
+                                   └─ 웹 → 편집 이력 → 복구 Worker
 ```
-
-현재 durable 절단에서 materializer는 `CpuReplay`만 구현한다. 준비 단계는 editor
-root를 변경하지 않고 immutable `ProjectCommitBatch`를 만들며, redb durable
-transaction 성공 뒤에만 editor가 그 batch를 accept한다. Windows canvas의 closed
-stroke는 bounded materialization backlog를 거쳐 이 경로로 전달된다. GPU
-readback/hybrid checkpoint는 아직 `UnsupportedStrategy`이며, GPU 결과를 durable
-권위로 삼지 않는다.
 
 ## 런타임 상태
 
@@ -46,11 +28,10 @@ readback/hybrid checkpoint는 아직 `UnsupportedStrategy`이며, GPU 결과를 
 
 저장되는 의미 상태다. 캔버스, 레이어 트리, content root, 색상 규약, 선택 영역, history head를 가진다. GPU handle과 UI signal은 절대 포함하지 않는다.
 
-초기 `LayerTree`는 implicit document-root group 아래에 raster layer와
-nested group을 bottom-to-top 순서로 둔다. 모든 tagged node ID는 tree 전체에서
-유일하며 root의 visibility/opacity는 고정된다. visibility, opacity, reorder는
-실패 조건을 mutation 전에 검증하고, group을 자기 descendant로 옮기는 cycle을
-거부한다. Raster node만 immutable `ContentRootId`를 소유한다.
+새 문서는 투명한 래스터 레이어 하나에서 시작한다. [레이어 트리](../crates/document/src/layers.rs)는
+보이지 않는 최상위 그룹 아래에 래스터와 사용자 그룹을 아래에서 위 순서로 담는다.
+노드 ID는 트리 안에서 고유하다. 최상위 그룹은 항상 표시되고 불투명도는 100%다.
+그룹을 자기 자손 아래로 옮기는 등 트리가 잘못되는 변경은 적용 전에 거부한다.
 
 `CanvasSpec`은 유한한 page의 권위 있는 경계다. 문서 좌표의 page는
 `[0, width) × [0, height)`이고 checkerboard와 page 판정은 이 범위 안에서만
@@ -61,7 +42,7 @@ workspace와 black outside border는 presentation chrome이며 artwork가 아니
 
 ### Active stroke
 
-아직 commit되지 않은 입력과 GPU working tile 집합이다. stroke begin에서 영향을 받은 원본 tile root를 잡고, dab batch마다 작업 타일을 갱신한다. 프로세스가 비정상 종료되면 마지막 닫힌 stroke까지 복구하는 것이 기본 보장이다.
+아직 commit되지 않은 입력과 GPU working tile 집합이다. stroke begin에서 영향을 받은 원본 tile root를 잡고, dab batch마다 작업 타일을 갱신한다. 프로세스가 비정상 종료되면 마지막으로 저장이 완료된 상태까지 복구할 수 있다. 펜을 뗀 시점과 저장이 끝나는 시점은 다르다.
 
 ### Render state
 
@@ -69,12 +50,11 @@ wgpu device, queue, surface, tile atlas, composite cache, pipelines와 overlay�
 
 ### Editor session
 
-viewport, active tool/layer, dock tree, cursor, 진행 중 transform처럼 프로젝트와 분리 가능한 상태다. 사용자 설정과 프로젝트 작업공간 저장은 후속 정책으로 분리한다.
-
-`DockTree`는 backend-neutral split/tab/panel tree다. Sprint 3 panel 집합은 canvas,
-layers, brush, color, history로 고정하며 duplicate/missing panel, invalid active tab,
-극단 split, 과도한 depth를 거부한다. decode 실패나 invalid tree는 일부 상태를
-살리지 않고 한 번에 complete safe default layout으로 교체한다.
+뷰 위치, 선택 도구·레이어, 패널 배치와 확정 전 변형을 관리한다.
+[도구 설정](editor-tool-state.md)은 프로젝트에 남은 값이 우선이고, 없으면 앱의 마지막 값을 사용한다.
+[패널 배치](../crates/api/src/dock.rs)는 캔버스, 도구, 내비게이터, 레이어, 세부 도구, 색상,
+히스토리, 도구 속성, 크기 빠른 선택과 도구막대 세 종류를 구분한다.
+필수 패널 누락, 중복, 잘못된 활성 탭이나 지나치게 깊은 분할은 거부한다.
 
 ### UI projection
 
@@ -87,104 +67,68 @@ publish한다. 오래된 projection은 최신 UI/mailbox를 덮을 수 없다. `
 
 ## 실시간 잉크 경로
 
-1. 플랫폼 backend가 timestamp, 위치, pressure, tilt, twist, buttons, eraser를 `StylusSample`로 정규화한다.
-2. 고정 용량 ring buffer가 transition을 보존하고 move sample만 기하학적으로 coalesce한다.
-3. paint thread가 viewport revision을 검증하고 document 좌표로 확정한다.
-4. stabilizer와 arc-length resampler가 일정한 dab 간격을 만든다.
-5. brush evaluator가 입력 curve와 seed를 적용해 `DabBatch`를 생성한다.
-6. render thread가 해당 GPU working tile에 compute/render pass를 적용하고 즉시 composite한다.
-7. stroke end에서 샘플 stream과 before roots를 `StrokeCommit`으로 봉인한다.
-8. materializer가 after tile을 CPU/storage 객체로 만들고 history root와 저장 가능 revision을 전진시킨다.
-
-GPU readback이 병목이면 Sprint 1에서 세 구현을 비교한다.
-
-- 직접 readback 후 압축
-- GPU 결과와 동일 규약의 CPU replay
-- 긴 stroke 중간 checkpoint + 끝부분만 readback/replay
-
-측정 없이 하나를 영구 선택하지 않는다.
-
-현재 strategy API는 세 선택을 모두 이름으로 보존하지만 CPU replay만 성공한다.
-GPU readback과 hybrid checkpoint는 구현 전까지 `UnsupportedStrategy`이며 CPU
-경로로 조용히 대체하지 않는다.
-
-## 브러시 경계
-
-```rust
-pub trait BrushEvaluator {
-    fn begin(&mut self, preset: &BrushPreset, first: StylusSample) -> StrokeToken;
-    fn push(&mut self, token: &mut StrokeToken, samples: &[StylusSample], out: &mut DabBatch);
-    fn end(&mut self, token: StrokeToken, out: &mut DabBatch) -> RecordedStroke;
-}
-
-pub trait RasterPaintBackend {
-    fn begin_working_set(&mut self, base: ContentRootId, bounds: TileBounds) -> WorkingSetId;
-    fn apply(&mut self, working: WorkingSetId, dabs: &DabBatch) -> DirtyTileSet;
-    fn seal(&mut self, working: WorkingSetId) -> GpuStrokeResult;
-}
-```
-
-`BrushPreset`은 직렬화 가능하고 불변이다. `StrokeToken`은 stabilizer, traveled distance, random state, smudge state를 가진다. opacity, flow, spacing, density를 별도 축으로 유지한다. 첫 버전은 round tip, pressure-size/opacity, build-up만 구현한다.
+1. 펜은 필압과 시각을 함께 보존한다. 마우스의 소수 좌표는 즉시 전달한다. 정수로만 들어온 마우스의 예외는 [입력 원칙](research/high-resolution-mouse-input.md)에 둔다.
+2. 입력 큐는 전환점을 보존한다. 기본 큐와 재시도 큐가 모두 소진되면 불연속을 한 번 알리고 부분 획을 취소한다. 다음 Begin부터 다시 받는다.
+3. `brush`가 사용자가 켠 보정, 압력과 거리에 따라 dab을 만든다. 궤적을 바꾸는 손떨림 보정과 붓자국 사이의 간격 계산은 별개다.
+4. `paint-gpu`가 새 타일을 건드리기 전에 취소용 원본을 확보한다. 이미지, 마스크, 문지르기·흐리기 결과를 합성해 표시한다. 브러시 견본도 같은 GPU 경로를 쓴다.
+5. End에서 다음 획이 타일을 덮기 전에 복사를 제출한다. 네이티브 writer는 해당 제출의 완료를 기다리고, 웹은 매핑 콜백으로 받는다. 취소된 획은 원본으로 복원한다.
+6. `stroke`가 범위와 픽셀을 검증한다. 바뀐 타일만 이력과 저장 대상이다. 네이티브는 저장 성공 뒤 편집기에 반영하며, 웹은 편집 이력을 먼저 확정하고 별도로 복구본을 기록한다.
+7. GPU 표시 캐시로 처리할 수 없는 큰 획은 데스크톱에서 타일 단위로 GPU에 보낸다. 처리 실패를 빈 획이나 저장 성공으로 취급하지 않는다.
 
 ## 타일과 합성
 
 - sparse signed tile coordinates를 사용한다.
 - signed sparse layer plane의 바깥 좌표는 page crop 때문에 삭제하지 않는다.
-- 시작 후보는 128×128이지만 64/128/256을 벤치마크하고 파일 헤더에 tile edge를 기록한다.
-- GPU에는 atlas 또는 texture array를 사용하며 tile당 texture를 만들지 않는다.
-- dirty rect와 연속된 dab을 frame당 tile 하나의 작업으로 합친다.
-- group composite cache는 `(GroupId, mip, tile x, tile y)`로 주소화한다. Raster
-  tile 변경은 같은 좌표의 parent→root cache entry만 정확히 무효화한다. 다른
-  좌표와 sibling group은 유지한다. visibility/opacity/reorder처럼 모든 좌표의
-  결과를 바꾸는 structural edit는 old/new ancestor group만 whole-group
-  invalidation하며 cache owner가 현재 보유한 좌표만 열거한다.
-- zoom-out mip는 lazy 생성한다.
-- GPU device loss 시 닫힌 commit의 CPU/storage tile로 복구하고, 진행 중 stroke는 recorded samples로 재생을 시도한다.
+- 문서의 기본 단위는 128×128 픽셀이다. GPU 합성기는 페이지 크기의 레이어·그룹 텍스처와 페이지 경계 밖 타일을 위한 한정된 아틀라스를 함께 사용한다.
+- 진행 중인 획은 되돌릴 수 있게 필요한 원본 타일을 따로 확보한다. 획을 지우거나 확정하기 전에 다음 획이 덮을 수 있는 결과를 분리한다.
+- 레이어 순서, 그룹의 표시 여부와 불투명도는 [합성기](../crates/paint-gpu/src/compositor.rs)에서 처리한다. 그룹의 불투명도는 자식들을 합친 결과에 한 번만 적용한다.
+- 축소용 밉맵은 필요한 시점에 갱신한다. [내비게이터와 레이어 미리보기](decisions/ADR-0072-gpu-ink.md)도 캔버스의 GPU 장면에서 읽는다.
+- 장치를 잃으면 저장한 타일로 확정본을 복구한다. 전송하지 못한 획을 저장했다고 표시하거나 다른 래스터화 결과로 대체하지 않는다.
 
-## 스레드와 backpressure
+## 입력과 저장의 실행 위치
 
-| 실행 위치 | 소유권 | 금지 |
+| 실행 위치 | 맡는 일 | 피해야 하는 일 |
 |---|---|---|
-| main/render | 편집 화면, GPU 명령, present | 압축, fsync, PNG encode |
-| paint/editor | active stroke, reducer, history head | DOM 접근, DB transaction |
-| materializer pool | replay/readback 후처리, hash, compression | document head 변경 |
-| project writer | repository transaction | mutable document 참조 |
-| export coordinator | snapshot별 최신 job | live working tiles 직접 참조 |
+| 네이티브 UI·입력 | GPUI, 플랫폼 창 배치, 입력 수집과 전달 | GPU 완료나 파일 쓰기를 기다리며 입력 차단 |
+| 네이티브 렌더 스레드 | 브러시 평가, GPU 명령 제출, 미리보기와 화면 표시 | 변경 타일의 압축과 디스크 동기화 |
+| 네이티브 프로젝트 writer | GPU 타일 수신과 검증, 편집 순서대로 프로젝트 확정 | 화면에 표시 중인 타일을 직접 변경 |
+| 웹 편집기 | 입력, WebGPU 표시, 타일 수신 뒤 편집 이력 갱신 | 수신이 끝나기 전에 획이 확정됐다고 간주 |
+| 웹 저장 Worker | 복구본 준비와 IndexedDB 저장 | 쓰기 성공 전 복구 가능 상태로 표시 |
+| PNG 내보내기 | 확정본을 출력하고 세대 확인 후 교체 | 진행 중인 붓자국을 읽거나 이전 출력으로 최신 파일 덮어쓰기 |
 
-모든 queue는 bounded다. Primary와 transition retry lane의 목표 용량 안에서는
-`Begin`/`End`/`Cancel`을 보존하고 move sample만 끝점, 압력 극값, 곡률이 큰 점을
-보존하면서 합친다. 두 lane을 모두 소진하면 첫 손실 sequence/phase를 한 번 latch하고
-producer를 격리한다. Consumer는 앞선 샘플을 drain한 뒤 partial GPU/evaluator stroke를
-transactional Cancel하며 materialize하지 않고, 다음 clean `Begin`에서만 재개한다.
-overflow, discontinuity/ack, quarantined samples, coalesced count, paint backlog는
-telemetry로 남긴다.
+[입력 큐](../crates/input-queue/src/lib.rs)는 여유가 부족해지면 이동 샘플의 끝점, 필압 극값,
+곡률이 큰 지점을 우선한다. 기본 큐와 재시도 큐가 모두 차면 처음 잃은 샘플의 순서와 단계를
+한 번 기록하고 해당 획을 격리한다. 앞서 받은 샘플을 처리한 뒤 작업 타일을 원복하고
+다음 `Begin`에서 재개한다. 부분 획을 저장하지 않는다.
 
 ## crate 구조
 
 ```text
 nyatidraw/
-├── apps/
-│   ├── desktop/          # Windows GPUI 호스트·네이티브 입력/캔버스
-│   ├── gpui-web/         # 브라우저 GPUI 호스트
-│   ├── web/              # WebGPU 캔버스·입력·파일·임베드 연결
-│   ├── web-worker/       # NTDR 복구·출력 Worker
-│   └── cli/              # validate/PPM export/diagnostic smoke
+├── src/                  # 단일 데스크톱·CLI, 플랫폼 캔버스와 Outlink
+├── web/                  # editor, worker, bundle
 ├── crates/
 │   ├── api/              # command, event, projection contracts
 │   ├── document/         # canvas, layers, color, vector-neutral model
 │   ├── input/            # StylusSample and platform-neutral processing
-│   ├── input-platform/   # 플랫폼 입력 경계; 현재 네이티브 대상은 Windows
+│   ├── input-platform/   # 장치 입력 정규화, Windows 마우스 정밀도
+│   ├── input-queue/      # 입력 큐와 불연속 처리
 │   ├── brush/            # preset, dynamics, resampler, recorded stroke
 │   ├── tiles/            # keys, roots, COW/storage representation
 │   ├── paint-gpu/        # working tiles and paint pipelines
-│   ├── paint-cpu/        # reference backend and headless fallback
-│   ├── stroke/           # seal contract and materialization strategies
+│   ├── paint-cpu/        # 확정 타일 기반 편집·출력, 마스크 자료 구조
+│   ├── stroke/           # 획 봉인, 변경 타일·저장본 검증
 │   ├── history/          # DAG, roots, timelapse records
 │   ├── project/          # repository trait, wire schema, migrations
 │   ├── project-redb/     # native repository backend
+│   ├── project-web/      # 웹 복구 및 프로젝트 교환
 │   ├── editor/           # 공용 편집 명령·세션
-│   ├── editor-gpui/      # Windows·웹 공용 편집 화면
+│   ├── editor-ui/        # 편집기 표시 모델과 미리보기
+│   ├── editor-gpui/      # 데스크톱·웹 공용 편집 화면
 │   ├── web-core/         # 웹 문서·히스토리·자원 한도
+│   ├── web-host/         # WebGPU, 브라우저 입력과 파일 연결
+│   ├── outlink/          # 외부 기기 편집 세션
+│   ├── png-io/           # PNG 입출력
 │   └── diagnostics/      # tracing and latency probes
 └── docs/
 ```

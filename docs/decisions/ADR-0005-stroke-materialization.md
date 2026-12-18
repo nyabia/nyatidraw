@@ -1,5 +1,7 @@
 # ADR-0005: Deterministic CPU materialization for sealed round strokes
 
+> [후속 결정 0072](ADR-0072-gpu-ink.md)에서 이 결정의 CPU 재실행은 폐기했다. 아래는 당시 결정이다.
+
 - Status: **Conditional — desktop CPU replay/redb slice accepted; strategy comparison open**
 - Date: 2026-09-01
 

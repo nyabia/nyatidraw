@@ -12,20 +12,19 @@ drawing, playback and transform/color drafts. This bounds admission to one frame
 not execution time: there is no hard millisecond budget or large-document latency
 claim. Neither path marks artwork busy or writes history.
 
-Hosts retain at most 64 encoded images of at most 16 KiB each, plus the single
-in-flight request. The cache keeps source fingerprints and PNG strings, never
-old source pixel objects. Fingerprints include the selected cel's layer tree,
-owned image/mask tile keys and hashes, and page metadata. Unchanged cels reuse
-their PNG after global preview invalidation; timing/order changes may revalidate
-fingerprints but do not require re-rendering those images.
+Hosts cache at most 64 small RGBA surfaces plus the in-flight request.
+A 48×36 image uses 6,912 pixel bytes. UI refreshes share that surface without
+a PNG encode/decode cycle. Fingerprints include the selected cel's layer tree,
+owned image and mask tile keys and hashes, and page metadata. A timing or order
+change can reuse an image after rechecking its fingerprint.
 
 Project epoch and monotonic preview generation accompany both requests and
 results. Current snapshots omit invalidated or failed entries and retain the
 frame number/duration fallback. A late result from another project, history
-state or no-longer-visible frame is discarded. No image string enters the domain
-projection or project format.
+state or no-longer-visible frame is discarded. The preview bytes stay out of the
+domain projection and project format.
 
-## Incremental browser acceptance
+## Historical browser acceptance with PNG previews
 
 A fresh headless Edge session against the actual release web app displayed both
 36×36 previews for a two-frame square-page fixture. The first run exposed missing

@@ -227,4 +227,4 @@ GPU 차분은 Windows / NVIDIA GeForce RTX 3080 / Vulkan / release에서 수행�
 코드: [자체 연필](../../crates/brush/src/pencil.rs), [평가/예산](../../crates/brush/src/lib.rs),
 [CPU](../../crates/paint-cpu/src/lib.rs), [WGSL](../../crates/paint-gpu/src/round_dab.wgsl),
 [획](../../crates/stroke/src/lib.rs), [wire](../../crates/project/src/wire.rs),
-[redb](../../crates/project-redb/src/lib.rs), [GPU 차분](../../crates/paint-gpu/examples/gpu_cpu_diff.rs).
+[redb](../../crates/project-redb/src/lib.rs), 당시 GPU 차분 도구 `gpu_cpu_diff`. 현재 검사는 [GPU 배치 비교](../../crates/paint-gpu/examples/gpu_batch_equivalence.rs)와 [잉크 검증](../decisions/ADR-0072-gpu-ink.md).

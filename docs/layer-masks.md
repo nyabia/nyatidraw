@@ -2,7 +2,7 @@
 
 The illustration mask stores a separate typed R8 coverage plane owned by one raster layer. A missing tile uses the mask’s explicit default (255 for Reveal All; 0 for From Selection). Original RGBA tiles remain untouched by mask creation, painting, disabling or removal. The layer image thumbnail continues to describe original image pixels; the adjacent small grayscale mask preview identifies the active editing plane.
 
-Black hides, white reveals, intermediate foreground colors use the displayed sRGB gray value, and the eraser reveals. The brush, selection coverage, owner and mask identity are captured at stroke Begin. The owner’s edit lock protects both planes; alpha lock protects image pixels only. Mask strokes use the shared deterministic CPU dab rasterizer, with document-aligned pencil grain, and upload disposable R8 coverage to the GPU. A completed gesture adds one history step; cancel restores both planes. Selected masks accept brush and selection/picker tools. Image-only edits explicitly require selecting the image target first.
+Black hides, white reveals, intermediate foreground colors use the displayed sRGB gray value, and the eraser reveals. The brush, selection coverage, owner and mask identity are captured at stroke Begin. The owner’s edit lock protects both planes; alpha lock protects image pixels only. The [GPU brush](decisions/ADR-0072-gpu-ink.md) paints coverage with document-aligned pencil grain. The host validates and stores the changed R8 tiles from that stroke. A completed gesture adds one history step; cancel restores both planes. Selected masks accept brush and selection/picker tools. Image-only edits explicitly require selecting the image target first.
 
 Coverage multiplies premultiplied RGBA after the layer’s nondestructive color effect and before opacity, blend and clipping-stack composition. CPU export, active/reference/all-visible sampling, navigator, onion proxies and the GPU display consume enabled coverage. Disabling a mask restores the original composition without deleting coverage. Copying source pixels from the explicit image target retains its existing raw-image semantics; whole-page clipboard/export uses the composed result.
 
@@ -41,8 +41,7 @@ Core artwork invariants cover mask stroke cancellation, captured targets, exact 
 
 Mask painting color semantics were corrected during browser acceptance: the captured linear-premultiplied brush color is unpremultiplied and encoded to display sRGB before computing weighted gray, then premultiplied by its original alpha for scalar coverage painting. Thus an opaque UI gray of 128 paints approximately 128/255 coverage, rather than linear-light 55/255. Black/white, brush opacity/flow, selection coverage and eraser-to-white are preserved. Existing mask objects remain stored coverage; they are not reinterpreted or rewritten. Very low-alpha brush colors retain the existing byte-quantization limit.
 
-Native and web mask strokes now admit cumulative dab work against the same limit
-used by closed CPU replay. A batch that would exceed that limit is rejected
+Native and web apply the same cumulative work limit to GPU mask strokes. A batch that would exceed that limit is rejected
 before preview adoption; the entire current gesture rolls back with a recoverable
 message, and the next clean Begin can draw again. This prevents long strokes from
 looking accepted in incremental preview and then failing only during native

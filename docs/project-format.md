@@ -21,7 +21,7 @@ redb 4.2.0으로 올렸다. Persy는 조사 후보로만 남긴다. 사용자 �
 새 연필(엔진 v8)과 400px를 넘는 원형 팁(엔진 v9)의 재생에는 capability
 `0x80_0000`을 기록한다. v8은 가벼운 접촉의 굵기와 농도 응답을 바꾸고, v9는
 한 샘플 간격에서 양 끝 필압의 평균을 기준으로 자국을 배치한다. 이전 기록은
-기존 엔진으로 재생하며, 이미 저장된 자국·종이 결·픽셀을 변경하지 않는다.
+기존 엔진의 입력 해석과 저장된 자국·종이 결·픽셀을 유지한다.
 이 capability를 모르는 쓰기 도구는 파일을 수정할 수 없다. 작업용 도구 설정은
 [도구 상태 저장](editor-tool-state.md)의 별도 선택적 레코드다.
 
@@ -127,12 +127,18 @@ samples와 65,536 affected tiles로 제한된다. decoder는 record의 count를 
 할당하지 않고 남은 payload의 최소 encoded size와 같은 sample 상한을 먼저
 검증한다.
 
-현재 round brush는 `CpuReplay` materializer가 signed 128×128 tile별 RGBA8
-premultiplied linear-light source-over를 실행한다. 투명 tile은 canonical root에서
-생략하고 tile bytes 및 정렬된 `(TileKey, tile hash)` manifest를 tagged BLAKE3로
-hash한다. `GpuReadback`과 `HybridCheckpoint`는 비교 가능한 strategy enum에는
-있지만 명시적으로 `UnsupportedStrategy`를 반환한다. exact after tile state가
-undo/reopen의 권위이며 semantic stroke는 결정론 replay와 향후 timelapse용이다.
+확정된 획의 원본은 GPU에서 읽은 128×128 타일이다. 이미지는 선형 premultiplied
+RGBA8, 레이어 마스크는 R8로 보존한다. 투명 이미지 타일은 canonical root에서 생략한다.
+타일 바이트와 정렬된 `(TileKey, tile hash)` 목록에 도메인을 구분한 BLAKE3를 쓴다.
+브러시·샘플 기록과 실제로 저장한 픽셀은 목적이 다르다. 다른 GPU나 다음 버전에서
+열어도 Undo와 복구에는 저장한 픽셀을 쓴다.
+
+새 네이티브 획 커밋은 `RENDERED_INK_SCHEMA_FLAG`(`0x100_0000`)를 기록한다.
+구버전이 이 비트를 모르면 형식 호환 오류로 중단한다. 새 편집기는 이전 파일도
+다시 칠하지 않고 읽는다. [GPU 잉크와 검증 경계](decisions/ADR-0072-gpu-ink.md)
+
+`validate`와 내보내기는 읽기 전용으로 연다. 정상 종료되지 않은 파일이라면 먼저 편집기에서
+복구를 완료하고 정상 종료해야 한다. 읽기 전용 검사는 파일을 수정해 복구를 시도하지 않는다.
 
 ## Durable commit seam
 
@@ -146,12 +152,12 @@ closed stroke at revision N
 
 writer는 mutable `Document`를 읽지 않는다. transaction 성공 전에는 UI의 durable revision이 전진하지 않는다.
 
-현재 headless seam은 `HeadlessStrokeSession::prepare_round_stroke`가 상태를
-바꾸지 않고 `ProjectCommitBatch`를 만들고, `ProjectDb::commit` 성공 뒤에만
-`accept_committed`로 live root를 전진시킨다. redb writer는 before/after roots와
+편집기가 `prepare_rendered_stroke`로 불변 `ProjectCommitBatch`를 만들고
+`ProjectDb::commit` 성공 뒤에만 `accept_committed`로 live root를 전진시킨다.
+redb writer는 before/after roots와
 objects, stroke, history node, snapshot head, current pointer를 하나의
 `Durability::Immediate` transaction으로 기록한다. reopen은 envelope/checksum,
-object hash, canonical root, stroke reseal, CPU replay 결과의 exact after bytes를
+object hash, canonical root, stroke reseal, 변경 타일의 범위와 픽셀 제약을
 current snapshot에 대해 다시 검증한다. 또한 `history` table은 최대 100,000
 node까지 전부 읽어 node-key/record ID, parent link, root transition, cycle 및
 current cursor/root를 검증하고 ordered child index를 재구성한다. 따라서 current

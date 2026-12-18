@@ -13,7 +13,7 @@
 | 대체됨(UI) | [Dioxus Desktop UI + native WGPU child canvas](ADR-0008-dioxus-desktop-child-canvas.md) → [Windows·웹 공용 GPUI](ADR-0066-gpui-editor.md) | 네이티브 입력·캔버스 분리는 유지하고 기본 편집 UI를 교체했다. |
 | 조건부 | [redb를 native project backend로 채택](ADR-0002-project-store.md) | durable stroke/DAG reopen, invalid 보존, scratch process-kill probe 통과; 대용량·power-loss recovery 대기 |
 | 조건부 | [persistent GPU texture로 첫 잉크 표시](ADR-0003-gpu-live-stroke.md) | release GPU 제출과 layer/viewport readback 통과; 실제 input-to-visible/present 대기 |
-| 조건부 | [닫힌 round stroke를 CPU replay로 durable materialize](ADR-0005-stroke-materialization.md) | deterministic bytes/root, live End→writer, redb reopen 통과; GPU strategy 비교·latency benchmark 대기 |
+| 대체됨 | [닫힌 획 CPU 재실행](ADR-0005-stroke-materialization.md) → [GPU 타일 확정](ADR-0072-gpu-ink.md) | 표시와 저장 픽셀을 맞추고 재실행 비용을 제거한다. |
 | 확정 | [history branch와 root cursor를 보존](ADR-0006-branch-preserving-history.md) | 모든 child 보존·명시 redo 선택·4K pointer-only 측정 통과 |
 | 확정 | [validated layer/dock trees와 coordinate-scoped composite invalidation](ADR-0007-editor-layer-and-layout-model.md) | exact invalidation, versioned durable LayerTree, typed dispatcher와 dock-remount authority 수용성 통과 |
 | 확정 | [종료 중 창 유지와 PNG 복구](ADR-0009-close-and-export-recovery.md) | bounded admission 종료, 비동기 drain/join, 실패 시 durable reopen과 Save retry |
@@ -83,3 +83,4 @@ Windows와 웹 편집 UI의 구현과 검증은 [ADR-0066](ADR-0066-gpui-editor.
 - [0069 · Outlink 단일 편집자와 파일 소유권](ADR-0069-outlink.md)
 - [0070 · 편집기 버튼과 전환의 시각 규칙](ADR-0070-editor-controls.md)
 - [0071 · 단일 실행 파일과 내장 웹 편집기](ADR-0071-one-executable.md)
+- [0072 · GPU 잉크를 그대로 저장](ADR-0072-gpu-ink.md)

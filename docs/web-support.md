@@ -53,9 +53,8 @@ X/Y 반복·메시 변형·레이어 색상화 등 공용 편집기 자체의 �
 DOM Pointer / coalesced samples
   → browser host: capture, viewport → document coordinates
   → web-core: shared brush + smoothing → ordered dabs
-  → Image: WebGPU live ink → composition → browser canvas
-      End → asynchronous touched tile readback → web-core history
-  → Wet tools / layer mask: CPU tile painting → dirty upload → composition
+  → WebGPU live ink (image / wet tools / mask) → composition → browser canvas
+      End → asynchronous touched tile readback → validation → web-core history
 
 GPUI Kit controls / edit gestures → editor shared edit plans → web-core accepts history
 completed tile delta + metadata → dedicated Worker (own WASM)
@@ -77,10 +76,10 @@ completed tile delta + metadata → dedicated Worker (own WASM)
 - `crates/paint-gpu::GpuCompositeScene`: 기존 합성기를 웹 호스트에서도 사용한다.
   새 브러시 엔진이나 Canvas 2D 그림판을 따로 만들지 않았다.
 
-이미지 레이어의 연필·펜·원형 브러시·지우개는 Windows와 같은 GPU 잉크 경로로 칠한다.
-입력 좌표·필압·간격은 WASM에서 계산하고, 픽셀은 WebGPU에서 칠하고 합성한다.
-획을 마치면 해당 타일만 비동기로 읽어 한 번의 편집으로 기록한다. 문지르기·흐리기와
-레이어 마스크 편집은 CPU에서 계산한다. [획 확정과 취소](decisions/ADR-0068-web-ink.md)
+연필·펜·원형 브러시·지우개, 문지르기·흐리기와 마스크는 데스크톱과 같은 GPU 브러시를 쓴다.
+입력 좌표·필압·간격은 WASM에서 계산한다. 획이 끝나면 WebGPU에서 해당 타일만 비동기로 읽는다.
+이미지는 premultiplied RGBA8, 마스크는 R8이다. 유효 범위와 선택 제한을 확인한 뒤
+한 번의 편집으로 기록한다. [획 확정과 취소](decisions/ADR-0072-gpu-ink.md)
 
 선택 회전은 다른 경로다. 지원되는 래스터 레이어의
 드래그에서는 고정한 원본과 선택 마스크를 GPU가 새 각도로 그린다. 드래그 중에는
@@ -221,8 +220,8 @@ DX release 빌드가 통과했다. 새 핵심 테스트는 1획/8획 묶음 저�
 
 ## 저장 Worker와 짧은 획 수정
 
-`cargo run -p nyatidraw-paint-cpu --example short_stroke_probe --locked`는 UI·저장 없이
-공용 브러시 평가기와 CPU 래스터화만 실행하는 재현 도구다. 수정 전 결과:
+현재는 `cargo run -p nyatidraw-paint-gpu --example short_stroke_probe --locked`로
+공용 브러시와 GPU에서 접촉을 검사한다. 아래는 CPU 래스터화가 있던 당시 수정 전 기록이다.
 
 - 20px/간격 8% 펜, 크기 필압 활성·최소 크기 0, 필압 `0 → 1 → 0`:
   이동 0px/1px에서 유효 픽셀 0개, 2px에서 276개. 첫 dab의 반경은 0이고

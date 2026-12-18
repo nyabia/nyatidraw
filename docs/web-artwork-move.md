@@ -1,37 +1,19 @@
-# Web artwork movement preview
+# 그림 이동
 
-The **그림 이동** tool previously drew a start-to-end guide during pointer movement
-and evaluated `MoveArtwork` only on pointer release. It therefore did not display
-the moving artwork, independently of the input device. This is separate from the
-free-transform tool and its explicit confirm/cancel controls.
+데스크톱과 웹에서 네 방향 화살표는 현재 레이어의 그림을 옮긴다. 선택이 있으면 그 부분만 옮긴다.
+손 모양은 화면을 움직인다. 회전·확대·확정 버튼이 필요한 자유 변형은 별도 도구다.
 
-The web host now pins an immutable move source at pointer Begin. Move events only
-replace one pending integer offset; the existing animation-frame callback computes
-and uploads the latest preview before rendering. Coalesced Pencil samples do not
-cause a full pixel transformation for every sample. The original artwork, history,
-selection and recovery checkpoint remain untouched during preview.
+## 한 번의 드래그
 
-The preview and final edit use the existing integer movement kernel, including
-signed off-page pixels, selected pixels and linked raster masks. All inactive cel
-tiles remain in the source snapshot; only the active frame tree is uploaded.
-Pointer End evaluates its exact final offset and commits one artwork operation.
-Cancellation, lost pointer capture, resize, tool changes and other edits discard
-the draft and restore the authoritative scene. A stale source or invalid offset
-cannot commit an older preview. No desktop interaction or project format changes.
+1. [데스크톱](../src/native_canvas/artwork_move.rs)과 [웹](../crates/web-host/src/runtime/artwork_move.rs)이 시작점과 편집 대상을 기억한다. 클릭만 한 경우에는 미리보기 버퍼를 만들지 않는다.
+2. 처음 움직일 때 [합성기](../crates/paint-gpu/src/move_preview.rs)가 원본 페이지 텍스처를 그대로 쓰고 페이지 바깥 타일과 연결된 마스크를 준비한다. 다음 프레임부터는 시작점에 대한 정수 픽셀 이동량만 갱신한다. 직전 미리보기의 보간 결과를 다시 옮기지 않는다.
+3. [셰이더](../crates/paint-gpu/src/move_preview.wgsl)는 출력 타일마다 최대 네 원본 타일을 참조한다. 원래 자리에서 선택 비율만큼 덜어내고 새 자리에 합성한다. 연결된 마스크의 빈 곳에는 각 마스크의 기본값을 쓴다. 선택 경계는 함께 움직인다.
+4. 손을 놓으면 마지막 입력으로 [이동 명령](../crates/paint-cpu/src/transform.rs)을 한 번 확정한다. 선택이 없는 평행 이동은 저장용 RGBA와 마스크 행을 타일 경계에서 나눠 그대로 옮긴다. 부드러운 선택 경계가 있으면 원본에 선택 비율을 한 번 적용한다. 취소하거나 원본이 바뀌면 미리보기를 버린다. 이력과 자동 저장에는 화면용 임시 타일이 들어가지 않는다.
 
-## Verification
+이동할 수 없는 상태, 좌표 초과, GPU 버퍼 한도 초과는 편집을 거부한다. 다른 레이어와 비활성 셀은 이동 대상에서 제외한다.
 
-Core regressions cover immutable repeated previews, masks and inactive cels,
-selection translation, cancellation by discarding the draft, invalid offsets,
-stale source rejection, one Undo/Redo and portable re-encoding/reopen.
+## 확인 범위
 
-Browser acceptance must compare the canvas before, **while the pointer is still
-down**, and after release. Drag again and dispatch pointer cancellation or release
-capture to verify exact restoration; repeat with a selection, linked mask and an
-inactive animation cel. Save the committed result as NTDR and PNG, restart the
-browser, reopen NTDR in a fresh process, and compare raw artwork/exported pixels.
-One Undo must restore the original and one Redo the moved result.
-
-Source formatting is not live browser evidence. Actual Apple Pencil, iPad Safari,
-physical-display latency and sustained large-artwork interaction require device
-acceptance; synthetic pointer input does not establish those results.
+- [GPU 대조](../crates/paint-gpu/tests/gpu_affine_preview.rs)에서 음수 좌표, 부분 타일, 연결 마스크, 반투명 선택 경계가 있는 화면을 독립적으로 확정한 결과와 비교한다. [웹 문서 검사](../crates/web-core/src/artwork_move.rs)는 원본 변경, 비활성 셀과 실행 취소를 다룬다.
+- 로컬 Edge WebGPU와 Linux X11 가상 화면에서 마우스를 누른 채 두 위치의 캔버스를 캡처했다. 두 화면은 달랐고 마지막 화면은 손을 뗀 뒤와 같았다. 한 번 실행 취소하면 처음 화면과 같았다. X11에서는 다시 실행 후 저장하고 종료한 뒤 새 프로세스의 PNG와 비교해 다른 픽셀이 없었다.
+- 재검증할 때는 드래그 도중 취소, 포인터 캡처 해제, 화면 크기와 도구 변경을 확인한다. 새로 연 파일에서도 마스크, 선택과 비활성 셀이 유지되는지 비교한다. 실제 iPad Safari, Apple Pencil, 대형 그림의 장시간 드래그와 물리 화면 지연은 위 결과로 확인할 수 없다.

@@ -220,7 +220,7 @@ DIB만 제공하는 외부 클립보드는 아직 읽지 않는다.
 | 도구 막대 | Move, Pencil, Pen, Brush, Eraser의 클릭·G/B/E 단축키·active projection 연결; 범위 밖 도구 disabled | Wand/Lasso, Fill/Gradient와 도구별 커서 |
 | 세부 도구/브러시 값 | round-engine preset, 크기·불투명도 및 최근 크기 4개 연결; activation/재도킹 유지와 작은 패널 스크롤 확인 | 실제 preset library; 최근 크기는 앱 세션 범위 |
 | 캔버스 | GPU live stroke, signed outside tiles, 휠/가운데/Space/Move 패닝, 포인터 zoom | 실제 펜·장시간 수동 acceptance와 device-loss 복구 |
-| 내비게이터 | durable CPU page crop 미리보기, viewport overlay, click/press-drag recenter, Fit/1:1/zoom 연결 | 수동 회전/resize acceptance |
+| 내비게이터 | GPU 페이지 축소 미리보기, viewport overlay, click/press-drag recenter, Fit/1:1/zoom 연결 | 수동 회전/resize acceptance |
 | 색상 | hue wheel/SV/value 직접 드래그·키보드 조절과 current/recent 8개 공유; 도킹 후 조절 및 선택 색으로 채운 그림의 재시작/PNG 검증 | 실제 장치 capture loss·held-drag 취소 acceptance, 최근 목록은 앱 세션 범위 |
 | 레이어 | 선택, visibility, opacity, 흰 배경, raster/group 추가·삭제, 이름 변경, group 접기, session-only Solo, durable Reference/thumbnail, metadata Undo, drag reorder/위·아래 이동 연결 | 물리 drag·스크롤 중 끌기 실사용 |
 | 히스토리 | 현재 branch ancestry와 active cursor를 최대 64행으로 투영; 상단 undo/redo 연결 | 분기 탐색 UI와 history panel 직접 이동 |

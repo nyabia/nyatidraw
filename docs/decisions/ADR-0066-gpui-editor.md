@@ -1,5 +1,7 @@
 # ADR-0066. Windows와 웹에서 Longbridge GPUI Kit 편집기 공유
 
+> [후속 결정 0072](ADR-0072-gpu-ink.md)에서 Linux와 macOS 네이티브 화면 경로를 추가했다. 아래는 당시 결정이다.
+
 ## 결정
 
 Windows 실행 파일과 웹 진입점이 같은 `nyatidraw_editor_gpui::EditorView`를 생성한다. 도구, 색상환, 레이어, 도킹, 히스토리, 타임라인, 설정, 캔버스 크기 대화상자의 Rust 소스는 `crates/editor-gpui`에 있다. Longbridge가 배포한 `gpui-kit = 0.10.0`의 `component`와 `assets`를 사용한다. Cargo.lock의 `gpui-pre 0.3.12`는 해당 Kit 릴리스가 선택한 기반 라이브러리다. [공식 저장소](https://github.com/longbridge/gpui-kit)

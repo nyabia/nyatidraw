@@ -3,6 +3,9 @@
 - Status: **Conditional — GPU mutation path accepted, Sprint 1 gate open**
 - Date: 2026-09-01
 
+For the current stroke pipeline and replacement for the historical GPU/CPU comparison below,
+see [ADR-0072](ADR-0072-gpu-ink.md).
+
 ## Decision
 
 Use a `nyatidraw-paint-gpu` backend built on the already pinned `wgpu 26.0.1`
