@@ -14,5 +14,8 @@ nyatidraw-stroke.workspace = true
 nyatidraw-tiles.workspace = true
 zstd = { version = "=0.14.0", default-features = false }
 
+[dev-dependencies]
+nyatidraw-paint-gpu.workspace = true
+
 [lints]
 workspace = true

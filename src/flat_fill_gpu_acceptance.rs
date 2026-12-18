@@ -75,13 +75,6 @@ fn fixture() -> (LayerTree, TileSnapshot) {
     (tree, TileSnapshot::from_tiles(tiles).unwrap())
 }
 
-fn pixels(snapshot: &TileSnapshot) -> BTreeMap<TileKey, Vec<u8>> {
-    snapshot
-        .iter()
-        .map(|(key, tile)| (key, tile.pixels().to_vec()))
-        .collect()
-}
-
 fn pixel(snapshot: &TileSnapshot, layer: LayerId, [x, y]: [i32; 2]) -> [u8; 4] {
     let key = TileKey {
         layer,
@@ -219,7 +212,7 @@ fn actor_reference_fill_undo_redo_matches_gpu_and_reopened_artwork() {
     let mut canvas = ActiveCanvas::new(&device, &queue, &ink, &location).unwrap();
     settle(&mut canvas);
     actual_pixels(&mut canvas);
-    assert_eq!(canvas.cpu_tiles, pixels(&before));
+    assert_eq!(canvas.committed_tiles, before);
     assert_eq!(canvas.active_layer, LIVE_LAYER);
     // Five document pixels beyond the page, away from its two-pixel border.
     // Raw raster equality alone cannot detect stale group composite pixels.
@@ -240,7 +233,7 @@ fn actor_reference_fill_undo_redo_matches_gpu_and_reopened_artwork() {
         })
         .unwrap();
     settle(&mut canvas);
-    let after = TileSnapshot::from_tiles(canvas.cpu_tiles.clone()).unwrap();
+    let after = canvas.committed_tiles.clone();
     for position in [[30, 10], [25, 12], [35, 12]] {
         assert_eq!(
             pixel(&after, LIVE_LAYER, position),
@@ -286,7 +279,7 @@ fn actor_reference_fill_undo_redo_matches_gpu_and_reopened_artwork() {
             .apply_editor_command(EditorCommand::History(command), VIEW[0], VIEW[1], 1.0)
             .unwrap();
         settle(&mut canvas);
-        assert_eq!(canvas.cpu_tiles, pixels(expected));
+        assert_eq!(canvas.committed_tiles, *expected);
         compare_gpu(&canvas, expected, &checked);
         assert_eq!(
             display_pixel(&canvas, [35, 12]),
@@ -341,7 +334,7 @@ fn actor_reference_fill_undo_redo_matches_gpu_and_reopened_artwork() {
     );
     settle(&mut reopened_canvas);
     actual_pixels(&mut reopened_canvas);
-    assert_eq!(reopened_canvas.cpu_tiles, pixels(&after));
+    assert_eq!(reopened_canvas.committed_tiles, after);
     compare_gpu(&reopened_canvas, &after, &checked);
     assert_eq!(display_pixel(&reopened_canvas, [35, 12]), COLOR);
     drop(reopened_canvas);

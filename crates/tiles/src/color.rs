@@ -114,6 +114,15 @@ pub fn linear_premultiplied_to_srgb8(color: [u8; 4]) -> Option<[u8; 4]> {
     ])
 }
 
+/// Premultiplied luminance and opacity for mask brushes and fills.
+#[must_use]
+pub fn mask_luminance(color: [u8; 4]) -> [u8; 2] {
+    let [r, g, b, a] = linear_premultiplied_to_srgb8(color).unwrap_or([0; 4]);
+    let gray = (u32::from(r) * 2126 + u32::from(g) * 7152 + u32::from(b) * 722 + 5000) / 10000;
+    let premultiplied = u8::try_from((gray * u32::from(a) + 127) / 255).unwrap_or(a);
+    [premultiplied, a]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

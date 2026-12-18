@@ -480,6 +480,7 @@ fn painting_an_animated_cel_inherits_timeline_and_preserves_inactive_cel_after_r
     let recorded = evaluator.end(token, &mut dabs);
     let batch = session
         .prepare_round_stroke(
+            &nyatidraw_paint_gpu::HeadlessInk,
             SnapshotId(2),
             HistoryNodeId(2),
             10,

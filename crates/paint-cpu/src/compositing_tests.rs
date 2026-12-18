@@ -194,12 +194,12 @@ fn nondestructive_layer_colors_agree_across_artwork_consumers_and_stack_rules() 
                 );
             }
         }
-        assert_eq!(
-            crate::render_raster_page_preview_rgba8(&snapshot, LayerId(2), canvas, 2, 1)
-                .unwrap()
-                .pixels,
-            [16, 32, 64, 128].repeat(2)
-        );
+        for x in 0..2 {
+            assert_eq!(
+                crate::selection::raster_pixel(&snapshot, LayerId(2), [x, 0]),
+                [16, 32, 64, 128]
+            );
+        }
         tree.set_color_effect(
             LayerId(2),
             Some(LayerColorEffect {
@@ -386,9 +386,12 @@ fn stack_composite_preview_picker_and_reference_preserve_one_base_alpha() {
                 [32, 0, 32, 64]
             );
         }
-        let raw =
-            crate::render_raster_page_preview_rgba8(&snapshot, LayerId(2), canvas, 2, 1).unwrap();
-        assert_eq!(raw.pixels, [128, 0, 0, 128].repeat(2));
+        for x in 0..2 {
+            assert_eq!(
+                crate::selection::raster_pixel(&snapshot, LayerId(2), [x, 0]),
+                [128, 0, 0, 128]
+            );
+        }
         let mut reference = tree.root().clone();
         assert_eq!(
             crate::selection::restrict_references(&mut reference, true),

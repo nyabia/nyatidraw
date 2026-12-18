@@ -366,7 +366,10 @@ pub const fn brush_replay_schema_flags(engine: u32) -> u64 {
     };
     configurable | pencil | onset | contact | artist_brush
 }
-pub const SCHEMA_CAPABILITY_FLAGS: u64 = COMPRESSED_TILE_SCHEMA_FLAG
+/// The authenticated stroke tiles can differ from a software brush replay.
+pub const RENDERED_INK_SCHEMA_FLAG: u64 = 0x100_0000;
+pub const SCHEMA_CAPABILITY_FLAGS: u64 = RENDERED_INK_SCHEMA_FLAG
+    | COMPRESSED_TILE_SCHEMA_FLAG
     | CONFIGURABLE_BRUSH_SCHEMA_FLAG
     | SIGNED_SELECTION_SCHEMA_FLAG
     | LAYER_COMPOSITING_SCHEMA_FLAG

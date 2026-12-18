@@ -12,6 +12,7 @@ use std::{
 use crate::{
     desktop_canvas::CanvasSurfaceRenderer,
     live_ink::{CloseStatus, LiveInkBridge},
+    texture_presenter::BackdropRequest,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,22 +54,12 @@ struct Controls {
     save_as: bool,
 }
 
-pub(crate) struct BackdropRequest {
-    pub size: [u32; 2],
-    pub scale: f64,
-    pub epoch: u64,
-    pub urgent: bool,
-    pub input_serial: u64,
-    pub reply: async_channel::Sender<Result<image::Frame, String>>,
-}
-
 impl BackdropRequest {
     fn capture(&self, renderer: &mut CanvasSurfaceRenderer) -> Result<image::Frame, String> {
         let frame = renderer.canvas.overlay_viewport(self.size, self.scale)?;
-        Ok(crate::native_canvas::display_frame(
-            frame,
-            renderer.config.format.is_srgb(),
-        ))
+        renderer
+            .backdrop
+            .capture(&renderer.device, &renderer.queue, &frame)
     }
 }
 

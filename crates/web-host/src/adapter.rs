@@ -170,7 +170,6 @@ pub struct WebUiBackend {
 #[derive(Default)]
 struct WebPreviews {
     generation: Option<(u64, u64)>,
-    navigator: NavigatorSnapshot,
     layers: LayerThumbnailSnapshot,
     layer_inputs: BTreeMap<nyatidraw_api::LayerId, LayerPreviewInput>,
 }
@@ -258,32 +257,13 @@ impl WebUiBackend {
             let previous = self.previews.borrow();
             let document = &runtime.document;
             let revision = runtime.preview_generation;
-            let frame = crate::preview::navigator(document, revision).map(Arc::new);
-            let rect = runtime.canvas.get_bounding_client_rect();
             let page = document.canvas();
-            let corners = [
-                [0.0, 0.0],
-                [rect.width(), 0.0],
-                [rect.width(), rect.height()],
-                [0.0, rect.height()],
-            ];
-            let viewport = NavigatorViewport {
-                quad_page_10k: corners.map(|[x, y]| {
-                    let point = runtime
-                        .viewport
-                        .logical_to_document(Point { x, y })
-                        .unwrap_or_default();
-                    [
-                        bounded_i32(point.x / f64::from(page.width_px) * 10_000.0),
-                        bounded_i32(point.y / f64::from(page.height_px) * 10_000.0),
-                    ]
-                }),
-            };
             let tiles = document.snapshot().root();
             let mut layer_inputs = BTreeMap::new();
             let same_project = previous.generation.map(|g| g.0) == Some(runtime.project_epoch);
             let frames = nyatidraw_editor::layer_edit::raster_layer_ids(document.render_layers())
                 .into_iter()
+                .take(nyatidraw_editor_ui::preview::MAX_LAYER_THUMBNAILS)
                 .filter_map(|id| {
                     let input = LayerPreviewInput {
                         tiles,
@@ -293,7 +273,15 @@ impl WebUiBackend {
                     let frame = if same_project && previous.layer_inputs.get(&id) == Some(&input) {
                         previous.layers.frame(id)?
                     } else {
-                        Arc::new(crate::preview::layer_thumbnail(document, id)?)
+                        Arc::new(
+                            nyatidraw_editor_ui::preview::layer_thumbnail_frame(
+                                id,
+                                document.snapshot(),
+                                page,
+                                input.mask.map(|m| (m.id, m.default_coverage)),
+                            )
+                            .ok()?,
+                        )
                     };
                     layer_inputs.insert(id, input);
                     Some((id, frame))
@@ -301,10 +289,6 @@ impl WebUiBackend {
                 .collect();
             WebPreviews {
                 generation,
-                navigator: NavigatorSnapshot {
-                    frame,
-                    viewport: Some(viewport),
-                },
                 layers: LayerThumbnailSnapshot {
                     generation: revision,
                     frames,
@@ -1078,31 +1062,34 @@ impl WebUiBackend {
         self.editor.read(|r| r.project_epoch).unwrap_or(0)
     }
     pub(crate) fn navigator_snapshot(&self) -> NavigatorSnapshot {
-        self.update_previews();
-        let mut snapshot = self.previews.borrow().navigator.clone();
-        snapshot.viewport = self.editor.read(|runtime| {
-            let rect = runtime.canvas.get_bounding_client_rect();
-            let page = runtime.document.canvas();
-            NavigatorViewport {
-                quad_page_10k: [
-                    [0.0, 0.0],
-                    [rect.width(), 0.0],
-                    [rect.width(), rect.height()],
-                    [0.0, rect.height()],
-                ]
-                .map(|[x, y]| {
-                    let point = runtime
-                        .viewport
-                        .logical_to_document(Point { x, y })
-                        .unwrap_or_default();
-                    [
-                        bounded_i32(point.x / f64::from(page.width_px) * 10_000.0),
-                        bounded_i32(point.y / f64::from(page.height_px) * 10_000.0),
+        self.editor
+            .read(|runtime| {
+                let rect = runtime.canvas.get_bounding_client_rect();
+                let page = runtime.document.canvas();
+                let viewport = NavigatorViewport {
+                    quad_page_10k: [
+                        [0.0, 0.0],
+                        [rect.width(), 0.0],
+                        [rect.width(), rect.height()],
+                        [0.0, rect.height()],
                     ]
-                }),
-            }
-        });
-        snapshot
+                    .map(|[x, y]| {
+                        let point = runtime
+                            .viewport
+                            .logical_to_document(Point { x, y })
+                            .unwrap_or_default();
+                        [
+                            bounded_i32(point.x / f64::from(page.width_px) * 10_000.0),
+                            bounded_i32(point.y / f64::from(page.height_px) * 10_000.0),
+                        ]
+                    }),
+                };
+                NavigatorSnapshot {
+                    revision: runtime.preview_generation,
+                    viewport: Some(viewport),
+                }
+            })
+            .unwrap_or_default()
     }
     pub(crate) fn layer_thumbnail_snapshot(&self) -> LayerThumbnailSnapshot {
         self.update_previews();

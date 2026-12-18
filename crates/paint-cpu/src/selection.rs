@@ -880,18 +880,8 @@ pub fn clear_raster(
     if layer.alpha_locked {
         return Err(EditError::AlphaLockedLayer);
     }
-    let changed_tiles: Vec<_> = snapshot
-        .iter()
-        .filter(|(key, _)| key.layer == target)
-        .map(|(key, _)| key)
-        .collect();
-    let after = snapshot
-        .with_replacements(
-            changed_tiles
-                .iter()
-                .map(|key| (*key, vec![0; TILE_BYTE_LEN])),
-        )
-        .map_err(EditError::Tiles)?;
+    let changed_tiles = snapshot.keys().filter(|key| key.layer == target).collect();
+    let after = snapshot.filtered_planes(|layer| layer != target, |_| true);
     Ok(SelectionPaintResult {
         after,
         changed_tiles,

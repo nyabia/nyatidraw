@@ -1,7 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
 };
 
 use nyatidraw_api::{CanvasSpec, EditorCommand, Revision, UiProjection};
@@ -46,6 +45,20 @@ impl BrowserEditor {
             nyatidraw_api::BrushPresetValues::from_projection(projection),
         )
     }
+    pub fn brush_sample(
+        &self,
+        sample: nyatidraw_editor_ui::brush_preview::Sample,
+    ) -> Option<impl Future<Output = Result<(u32, u32, Vec<u8>), String>> + use<>> {
+        let plane = self
+            .adapter
+            .editor
+            .read(|runtime| runtime.renderer.brush_sample(sample))?;
+        Some(async move {
+            let frame = plane?.resolve().await.map_err(|e| format!("{e:?}"))?;
+            Ok((frame.width, frame.height, frame.pixels))
+        })
+    }
+
     pub fn canvas_input_mode(&self) -> CanvasInputMode {
         self.adapter.canvas_input_mode()
     }
@@ -151,11 +164,22 @@ impl BrowserEditor {
         self.adapter.supports_command(command)
     }
 
-    pub fn navigator_png(&self) -> Option<Arc<str>> {
+    pub fn navigator_revision(&self) -> Option<(u64, u64)> {
         self.adapter
-            .navigator_snapshot()
-            .frame
-            .map(|frame| frame.data_uri.clone())
+            .editor
+            .read(|runtime| (runtime.project_epoch, runtime.preview_generation))
+    }
+
+    pub fn panel_image(
+        &self,
+        sample: nyatidraw_api::PanelSample,
+    ) -> Option<impl Future<Output = Result<(u32, u32, Vec<u8>), String>> + use<>> {
+        let cell = self.adapter.editor.runtime.peek().clone();
+        let plane = cell.try_borrow_mut().ok()?.as_mut()?.stage_panel(sample);
+        Some(async move {
+            let frame = plane?.resolve().await.map_err(|e| format!("{e:?}"))?;
+            Ok((frame.width, frame.height, frame.pixels))
+        })
     }
 
     pub fn project_epoch(&self) -> u64 {

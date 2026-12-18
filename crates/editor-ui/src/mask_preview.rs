@@ -1,13 +1,11 @@
 use nyatidraw_api::{CanvasSpec, MaskId};
 use nyatidraw_tiles::{FlattenedRgba8, TileSnapshot};
 
-use crate::preview::{
-    LAYER_THUMBNAIL_MAX_HEIGHT, LAYER_THUMBNAIL_MAX_WIDTH, MaskThumbnailFrame, png_data_uri,
-};
+use crate::preview::{LAYER_THUMBNAIL_MAX_HEIGHT, LAYER_THUMBNAIL_MAX_WIDTH, MaskThumbnailFrame};
 
 /// Samples the same finite-page pixel centers as the original image thumbnail.
 /// # Errors
-/// Rejects invalid page/preview dimensions or PNG encoding failure.
+/// Rejects invalid page/preview dimensions.
 pub fn mask_thumbnail_frame(
     mask: MaskId,
     default_coverage: u8,
@@ -52,13 +50,9 @@ pub fn mask_thumbnail_frame(
         height: u32::from(height),
         pixels,
     };
-    let png = nyatidraw_png_io::encode_png_bytes(&surface)
-        .map_err(|error| format!("mask-preview-png:{error}"))?;
     Ok(MaskThumbnailFrame {
         mask,
-        width,
-        height,
-        data_uri: png_data_uri(&png, 32 * 1024, "mask-thumbnail")?,
+        surface: std::sync::Arc::new(surface),
     })
 }
 

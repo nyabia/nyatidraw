@@ -226,13 +226,7 @@ impl Probe {
         if timeline.frames().len() != 2 {
             return Err("expected two frames".into());
         }
-        let tiles = nyatidraw_tiles::TileSnapshot::from_tiles(
-            canvas
-                .cpu_tiles
-                .iter()
-                .map(|(key, pixels)| (*key, pixels.clone())),
-        )
-        .map_err(|error| format!("probe tiles: {error:?}"))?;
+        let tiles = &canvas.committed_tiles;
         for (key, tile) in tiles.iter() {
             if key.mip != 0 {
                 return Err("unexpected durable mip in animation fixture".into());
@@ -262,7 +256,7 @@ impl Probe {
                 .resolve_frame_tree(&canvas.authoritative_tree, frame.id)
                 .map_err(|error| format!("probe frame: {error:?}"))?;
             let page =
-                nyatidraw_paint_cpu::flatten_layer_tree_rgba8(&tiles, &tree, canvas.canvas_spec)
+                nyatidraw_paint_cpu::flatten_layer_tree_rgba8(tiles, &tree, canvas.canvas_spec)
                     .map_err(|error| format!("probe render: {error:?}"))?;
             let expected = if index == 0 {
                 [255, 0, 0, 255]

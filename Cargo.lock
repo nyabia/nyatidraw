@@ -4194,7 +4194,6 @@ name = "nyatidraw"
 version = "0.1.38"
 dependencies = [
  "async-channel",
- "base64 0.22.1",
  "embed-resource",
  "gpui-kit",
  "image",
@@ -4217,13 +4216,20 @@ dependencies = [
  "nyatidraw-stroke",
  "nyatidraw-tiles",
  "nyatidraw-web-bundle",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-quartz-core 0.3.2",
  "pollster",
  "raw-window-handle",
  "rfd",
  "tempfile",
  "velopack",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu 26.0.1",
  "windows 0.62.2",
+ "x11rb",
 ]
 
 [[package]]
@@ -4268,8 +4274,8 @@ dependencies = [
 name = "nyatidraw-editor-gpui"
 version = "0.1.38"
 dependencies = [
- "base64 0.22.1",
  "gpui-kit",
+ "image",
  "js-sys",
  "nyatidraw-api",
  "nyatidraw-editor-ui",
@@ -4296,7 +4302,6 @@ dependencies = [
 name = "nyatidraw-gpui-web"
 version = "0.1.38"
 dependencies = [
- "base64 0.22.1",
  "gpui-kit",
  "nyatidraw-api",
  "nyatidraw-editor-gpui",
@@ -4364,11 +4369,13 @@ dependencies = [
 name = "nyatidraw-paint-gpu"
 version = "0.1.38"
 dependencies = [
+ "async-channel",
  "nyatidraw-api",
  "nyatidraw-brush",
  "nyatidraw-document",
  "nyatidraw-input",
  "nyatidraw-paint-cpu",
+ "nyatidraw-stroke",
  "nyatidraw-tiles",
  "pollster",
  "wgpu 26.0.1",
@@ -4393,6 +4400,7 @@ dependencies = [
  "nyatidraw-document",
  "nyatidraw-history",
  "nyatidraw-input",
+ "nyatidraw-paint-gpu",
  "nyatidraw-stroke",
  "nyatidraw-tiles",
  "zstd",
@@ -4409,6 +4417,7 @@ dependencies = [
  "nyatidraw-editor",
  "nyatidraw-history",
  "nyatidraw-input",
+ "nyatidraw-paint-gpu",
  "nyatidraw-project",
  "nyatidraw-stroke",
  "nyatidraw-tiles",
@@ -4497,6 +4506,8 @@ dependencies = [
  "nyatidraw-editor",
  "nyatidraw-input",
  "nyatidraw-paint-cpu",
+ "nyatidraw-paint-gpu",
+ "nyatidraw-stroke",
  "nyatidraw-tiles",
 ]
 
@@ -8933,6 +8944,8 @@ dependencies = [
  "as-raw-xcb-connection",
  "gethostname",
  "libc",
+ "libloading",
+ "once_cell",
  "rustix",
  "x11rb-protocol",
  "xcursor",

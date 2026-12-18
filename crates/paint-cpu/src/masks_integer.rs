@@ -126,7 +126,7 @@ struct CoverageEdit<'a> {
 }
 
 impl CoverageEdit<'_> {
-    fn write(&mut self, mask: LayerMask, point: [i32; 2], value: u8) -> Result<(), EditError> {
+    fn tile(&mut self, mask: LayerMask, point: [i32; 2]) -> Result<&mut Vec<u8>, EditError> {
         let key = CoverageTileKey::from_pixel(mask.id, 128, point[0], point[1]);
         if !self.changed.contains_key(&key) {
             let bytes = self.retained.saturating_add(
@@ -143,9 +143,13 @@ impl CoverageEdit<'_> {
                 ),
             );
         }
+        Ok(self.changed.get_mut(&key).expect("inserted"))
+    }
+
+    fn write(&mut self, mask: LayerMask, point: [i32; 2], value: u8) -> Result<(), EditError> {
         let index = usize::try_from(point[1].rem_euclid(128) * 128 + point[0].rem_euclid(128))
             .expect("tile offset");
-        self.changed.get_mut(&key).expect("inserted")[index] = value;
+        self.tile(mask, point)?[index] = value;
         Ok(())
     }
 
@@ -291,13 +295,51 @@ pub(crate) fn translate_masks(
     if offset == [0, 0] || source.coverage_len() == 0 {
         return Ok(images.clone());
     }
-    let limits = limits.bounded();
-    let pixels = source.coverage_len() as u64 * COVERAGE_TILE_BYTE_LEN as u64;
+    let mut defaults = BTreeMap::new();
+    collect_mask_defaults(tree.root(), &mut defaults);
+    if source
+        .coverage_iter()
+        .any(|(key, _)| !defaults.contains_key(&key.mask))
+    {
+        return Err(EditError::InvalidMask);
+    }
+    shift_coverage(source, images, &defaults, offset, limits.bounded())
+}
+
+pub(crate) fn translate_layer_mask(
+    source: &TileSnapshot,
+    images: &TileSnapshot,
+    mask: LayerMask,
+    offset: [i32; 2],
+    limits: EditLimits,
+) -> Result<TileSnapshot, EditError> {
+    shift_coverage(
+        source,
+        images,
+        &BTreeMap::from([(mask.id, mask)]),
+        offset,
+        limits,
+    )
+}
+
+fn shift_coverage(
+    source: &TileSnapshot,
+    images: &TileSnapshot,
+    defaults: &BTreeMap<nyatidraw_api::MaskId, LayerMask>,
+    offset: [i32; 2],
+    limits: EditLimits,
+) -> Result<TileSnapshot, EditError> {
+    let count = source
+        .coverage_iter()
+        .filter(|(k, _)| defaults.contains_key(&k.mask))
+        .count();
+    if count == 0 {
+        return Ok(images.clone());
+    }
+    let pixels = count as u64 * COVERAGE_TILE_BYTE_LEN as u64;
     if pixels > limits.max_pixels || pixels > limits.max_filter_work {
         return Err(EditError::LimitExceeded);
     }
-    let mut defaults = BTreeMap::new();
-    collect_mask_defaults(tree.root(), &mut defaults);
     let empty = images.without_masks(defaults.keys().copied());
     let mut edits = CoverageEdit {
         source: &empty,
@@ -306,20 +348,19 @@ pub(crate) fn translate_masks(
         limits,
     };
     for (key, tile) in source.coverage_iter() {
-        let mask = *defaults.get(&key.mask).ok_or(EditError::InvalidMask)?;
-        let (left, top) = key.pixel_origin();
-        for (index, &value) in tile.pixels().iter().enumerate() {
-            if value == mask.default_coverage {
-                continue;
-            }
-            let x = left + i64::try_from(index % 128).expect("tile offset") + i64::from(offset[0]);
-            let y = top + i64::try_from(index / 128).expect("tile offset") + i64::from(offset[1]);
-            let point = [
-                i32::try_from(x).map_err(|_| EditError::CoordinateOutOfRange)?,
-                i32::try_from(y).map_err(|_| EditError::CoordinateOutOfRange)?,
-            ];
-            edits.write(mask, point, value)?;
-        }
+        let Some(&mask) = defaults.get(&key.mask) else {
+            continue;
+        };
+        crate::transform::shifted_rows::<1>(
+            key.pixel_origin(),
+            offset,
+            tile.pixels(),
+            mask.default_coverage,
+            |point, at, span| {
+                edits.tile(mask, point)?[at..at + span.len()].copy_from_slice(span);
+                Ok(())
+            },
+        )?;
     }
     empty
         .with_coverage_replacements(edits.changed)

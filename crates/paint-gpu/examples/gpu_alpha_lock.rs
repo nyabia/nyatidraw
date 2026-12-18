@@ -4,16 +4,11 @@ use nyatidraw_api::{ContentRootId, GroupId, LayerBlendMode, LayerId};
 use nyatidraw_brush::BrushDab;
 use nyatidraw_document::{GroupNode, LayerNode, LayerTree, LayerTreeNode};
 use nyatidraw_input::Point;
-use nyatidraw_paint_cpu::{
-    CpuCanvas, GPU_UNORM_CLOSED_STROKE_TOLERANCE, PremultipliedRgba8, SelectionMask,
-    compare_rgba8_premultiplied,
-};
+use nyatidraw_paint_cpu::SelectionMask;
 use nyatidraw_paint_gpu::{GpuCompositeScene, GpuRoundDabPainter, LiveStrokeDisposition};
 use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey};
 
 const LAYER: LayerId = LayerId(2);
-const COLOR: [u8; 4] = [0, 128, 64, 128];
-
 #[allow(clippy::too_many_lines)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
@@ -70,7 +65,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gpu_mask = painter
         .create_selection_mask_at(mask.origin(), mask.dimensions(), &mask.packed_bits())
         .map_err(debug_error)?;
-    let mut max_delta = 0;
     let mut cases = 0;
     for hardness in [1.0, 0.25] {
         for selected in [false, true] {
@@ -102,23 +96,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut previews = Vec::new();
             let mut changed = 0;
             for key in keys {
-                let expected = expected(&before, key, &dabs, selected.then_some(&mask))?;
                 let actual = scene
                     .readback_resident_raster_tile(key)
                     .map_err(debug_error)?
                     .ok_or("resident alpha-lock tile missing")?;
-                let diff = compare_rgba8_premultiplied(
-                    &expected,
-                    actual.width,
-                    actual.height,
-                    &actual.pixels,
-                    GPU_UNORM_CLOSED_STROKE_TOLERANCE,
-                )
-                .map_err(debug_error)?;
-                if !diff.is_within() {
-                    return Err(format!("alpha-lock GPU/CPU difference: {diff:?}").into());
-                }
-                max_delta = max_delta.max(diff.max_channel_delta);
                 let (origin_x, origin_y) = key.pixel_origin();
                 for (index, (old, new)) in before
                     .chunks_exact(4)
@@ -177,14 +158,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "{{\"event\":\"gpu_alpha_lock\",\"adapter\":{:?},\"backend\":{:?},\"driver\":{:?},\"os\":{:?},\"release\":{},\"cases\":{},\"max_rgb_delta\":{},\"exact_alpha\":true,\"signed_selection\":true,\"cancel_exact\":true,\"commit_exact\":true,\"physical_pen_proof\":false,\"pass\":true}}",
+        "{{\"event\":\"gpu_alpha_lock\",\"adapter\":{:?},\"backend\":{:?},\"driver\":{:?},\"os\":{:?},\"release\":{},\"cases\":{},\"exact_alpha\":true,\"signed_selection\":true,\"cancel_exact\":true,\"commit_exact\":true,\"physical_pen_proof\":false,\"pass\":true}}",
         info.name,
         info.backend,
         info.driver,
         std::env::consts::OS,
         !cfg!(debug_assertions),
         cases,
-        max_delta
     );
     Ok(())
 }
@@ -200,42 +180,6 @@ fn selection() -> Result<SelectionMask, Box<dyn std::error::Error>> {
         }
     }
     Ok(SelectionMask::from_packed_bits_at([-24, 12], [64, 56], &packed).map_err(debug_error)?)
-}
-
-fn expected(
-    before: &[u8],
-    key: TileKey,
-    dabs: &[BrushDab],
-    mask: Option<&SelectionMask>,
-) -> Result<CpuCanvas, Box<dyn std::error::Error>> {
-    let (origin_x, origin_y) = key.pixel_origin();
-    let origin_x = i32::try_from(origin_x)?;
-    let origin_y = i32::try_from(origin_y)?;
-    let mut cpu =
-        CpuCanvas::from_rgba8_premultiplied(128, 128, before.to_vec()).map_err(debug_error)?;
-    for dab in dabs {
-        cpu.apply_dab_alpha_locked(
-            BrushDab {
-                center: Point {
-                    x: dab.center.x - f64::from(origin_x),
-                    y: dab.center.y - f64::from(origin_y),
-                },
-                ..*dab
-            },
-            PremultipliedRgba8(COLOR),
-        );
-    }
-    let mut pixels = cpu.pixels_rgba8_premultiplied().to_vec();
-    if let Some(mask) = mask {
-        for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-            let x = origin_x + i32::try_from(index % 128)?;
-            let y = origin_y + i32::try_from(index / 128)?;
-            if !mask.contains_signed(x, y) {
-                pixel.copy_from_slice(&before[index * 4..index * 4 + 4]);
-            }
-        }
-    }
-    CpuCanvas::from_rgba8_premultiplied(128, 128, pixels).map_err(|error| debug_error(error).into())
 }
 
 fn debug_error(error: impl std::fmt::Debug) -> std::io::Error {

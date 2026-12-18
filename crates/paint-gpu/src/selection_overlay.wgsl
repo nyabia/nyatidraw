@@ -11,7 +11,7 @@ fn vertex_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32
 }
 
 fn covered(document: vec2<f32>) -> bool {
-    let local = document - vec2<f32>(selection.origin.zw);
+    let local = document - vec2<f32>(selection.origin.zw) - vec2<f32>(selection.origin.xy);
     if any(local < vec2<f32>(0.0)) || any(local >= vec2<f32>(selection.dimensions.yz)) { return false; }
     let pixel = vec2<u32>(floor(local));
     let index = pixel.y * selection.dimensions.y + pixel.x;

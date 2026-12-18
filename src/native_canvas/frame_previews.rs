@@ -83,7 +83,7 @@ pub(super) fn render(
     let frame = if let Some(frame) = request.reuse(source.fingerprint) {
         frame
     } else {
-        frame_thumbnail_frame(request, &source.render(tiles)?)?
+        frame_thumbnail_frame(request, source.render(tiles)?)?
     };
     Ok((source.fingerprint, frame))
 }

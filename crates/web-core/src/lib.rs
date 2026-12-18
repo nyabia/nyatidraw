@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Bounded drawing session with immutable CPU snapshots of committed artwork.
-//! No filesystem, browser, UI, GPU, or desktop project-store dependencies.
+//! The browser host owns the GPU. Native headless clients use the shared GPU painter.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -27,7 +27,7 @@ mod editing;
 mod interchange;
 mod masks;
 mod transform;
-pub use artwork_move::{ArtworkMoveDraft, ArtworkMovePreview};
+pub use artwork_move::ArtworkMoveDraft;
 pub use drawing::InkBatch;
 pub use interchange::WebPreferences;
 #[cfg(test)]
@@ -539,19 +539,8 @@ impl WebDocument {
         let mut artwork = self.artwork.clone();
         tree.remove(LayerTreeNodeId::Raster(layer))?;
         self.apply_edit_tree(&mut artwork, &tree)?;
-        artwork.tiles = TileSnapshot::from_planes(
-            artwork
-                .tiles
-                .iter()
-                .filter(|(key, _)| key.layer != layer)
-                .map(|(key, tile)| (key, tile.clone())),
-            artwork
-                .tiles
-                .coverage_iter()
-                .filter(|(key, _)| artwork.layers.mask_ids().contains(&key.mask))
-                .map(|(key, tile)| (key, tile.clone())),
-        )
-        .map_err(|_| WebError::InvalidPixels)?;
+        artwork.tiles =
+            nyatidraw_editor::layer_edit::retain_layer_tiles(&artwork.tiles, &artwork.layers);
         artwork.active = nyatidraw_editor::layer_edit::valid_active_layer(&tree, artwork.active);
         crate::editing::validate_artwork(&artwork)?;
         Ok(self.commit_artwork(artwork))
@@ -657,19 +646,9 @@ impl WebDocument {
             return Err(WebError::LayerUnavailable);
         }
         let mut artwork = self.artwork.clone();
-        artwork.tiles = TileSnapshot::from_planes(
-            artwork
-                .tiles
-                .iter()
-                .filter(|(key, _)| key.layer != artwork.active)
-                .map(|(key, tile)| (key, tile.clone())),
-            artwork
-                .tiles
-                .coverage_iter()
-                .filter(|(key, _)| artwork.layers.mask_ids().contains(&key.mask))
-                .map(|(key, tile)| (key, tile.clone())),
-        )
-        .map_err(|_| WebError::InvalidPixels)?;
+        artwork.tiles = artwork
+            .tiles
+            .filtered_planes(|id| id != artwork.active, |_| true);
         Ok(self.commit_artwork(artwork))
     }
 

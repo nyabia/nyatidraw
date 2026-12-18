@@ -3,25 +3,14 @@ use std::sync::Arc;
 use gpui_kit::{App, Bounds, Corners, Pixels, RenderImage, Size, Window, px, size};
 
 use crate::{
-    desktop_canvas::DesktopCanvasHandle, live_ink::LiveInkBridge, render_host::BackdropRequest,
+    desktop_canvas::DesktopCanvasHandle, live_ink::LiveInkBridge,
+    texture_presenter::BackdropRequest,
 };
 
-#[derive(Clone, PartialEq)]
-struct Viewport {
-    size: [u32; 2],
-    scale: f32,
-    epoch: u64,
-    revision: nyatidraw_api::Revision,
-    view: nyatidraw_api::ViewportProjection,
-    edit: nyatidraw_api::EditProjection,
-    frame: Option<nyatidraw_api::FrameId>,
-    onion_skin: bool,
-    input_serial: u64,
-    appearance: crate::workspace_appearance::WorkspaceAppearance,
-}
+use crate::live_ink::BackdropView as Viewport;
 
 #[derive(Default)]
-pub(super) struct Backdrop {
+pub(crate) struct Backdrop {
     requested: Option<(Viewport, bool)>,
     pending: Option<(
         Viewport,
@@ -31,12 +20,12 @@ pub(super) struct Backdrop {
 }
 
 impl Backdrop {
-    pub(super) fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.pending = None;
         self.requested = None;
     }
 
-    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut App) {
+    pub(crate) fn clear(&mut self, window: &mut Window, cx: &mut App) {
         self.invalidate();
         if let Some((_, image)) = self.displayed.take() {
             cx.drop_image(image, Some(window));
@@ -48,7 +37,7 @@ impl Backdrop {
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
-    pub(super) fn prepaint(
+    pub(crate) fn prepaint(
         &mut self,
         bounds: Bounds<Pixels>,
         canvas: &DesktopCanvasHandle,
@@ -63,25 +52,9 @@ impl Backdrop {
         if size_px.contains(&0) {
             return None;
         }
-        let projection = ink.protocol_snapshot().0;
-        let (input_serial, input_busy) = ink.backdrop_input_state();
-        let stable = !input_busy
-            && !projection.edit.busy
-            && projection.edit.transform.is_none()
-            && projection.edit.color_adjustment.is_none()
-            && !projection.animation.playing;
-        let viewport = Viewport {
-            size: size_px,
-            scale,
-            epoch: ink.project_epoch(),
-            revision: projection.revision,
-            view: projection.viewport,
-            edit: projection.edit,
-            frame: projection.animation.active_frame,
-            onion_skin: projection.animation.onion_skin,
-            input_serial,
-            appearance: ink.workspace_appearance(),
-        };
+        let viewport = ink.backdrop_view(size_px, scale);
+        let stable = viewport.stable;
+        let input_busy = viewport.input_busy;
         if self
             .displayed
             .as_ref()
@@ -131,8 +104,10 @@ impl Backdrop {
                 size: size_px,
                 scale: f64::from(scale),
                 epoch: viewport.epoch,
+                #[cfg(windows)]
                 urgent: hidden,
-                input_serial,
+                #[cfg(windows)]
+                input_serial: viewport.input_serial,
                 reply,
             });
         }
@@ -150,7 +125,7 @@ impl Backdrop {
 }
 
 #[allow(clippy::cast_possible_truncation)]
-pub(super) fn paint(
+pub(crate) fn paint(
     bounds: Bounds<Pixels>,
     frame: Option<(Size<Pixels>, Arc<RenderImage>)>,
     window: &mut Window,

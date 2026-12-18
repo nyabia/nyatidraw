@@ -50,11 +50,10 @@ use crate::{
 mod composition_surface;
 mod palm_rejection;
 mod pen_scroll;
-mod picker_overlay;
+use crate::{picker_overlay, texture_presenter::TexturePresenter};
 mod present_trace;
 #[cfg(test)]
 mod raw_ink_acceptance;
-mod raw_ink_path;
 
 const WM_NAYATI_REDRAW: u32 = WM_APP + 0x4e1;
 const WM_NAYATI_CLOSE: u32 = WM_APP + 0x4e3;
@@ -247,7 +246,7 @@ impl DesktopCanvasHandle {
         }
     }
 
-    pub(crate) fn request_backdrop(&self, request: crate::render_host::BackdropRequest) {
+    pub(crate) fn request_backdrop(&self, request: crate::texture_presenter::BackdropRequest) {
         self.lifetime.0.request_backdrop(request);
     }
 
@@ -912,13 +911,6 @@ unsafe extern "system" fn canvas_wnd_proc(
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == CLOSE_TIMER => {
-                if state.mouse.precision.is_some()
-                    && state
-                        .mouse
-                        .flush_raw_path(current_message(hwnd, message, wparam, lparam).time, false)
-                {
-                    state.live_ink.request_redraw();
-                }
                 state.poll_close(hwnd);
                 return LRESULT(0);
             }
@@ -1721,6 +1713,7 @@ pub(crate) struct CanvasSurfaceRenderer {
     // Drop the surface before releasing its composition target and COM apartment.
     composition: composition_surface::CompositionSurface,
     pub(crate) device: wgpu::Device,
+    pub(crate) backdrop: crate::texture_presenter::Backdrop,
     pub(crate) queue: wgpu::Queue,
     pub(crate) config: wgpu::SurfaceConfiguration,
     presenter: TexturePresenter,
@@ -1822,6 +1815,7 @@ impl CanvasSurfaceRenderer {
             queue,
             config,
             presenter,
+            backdrop: crate::texture_presenter::Backdrop::default(),
             picker: None,
             origin: [0; 2],
             canvas,
@@ -1959,40 +1953,18 @@ impl CanvasSurfaceRenderer {
         let target = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let picker = if let Some(snapshot) = self.live_ink.picker_snapshot() {
-            let overlay = self.picker.get_or_insert_with(|| {
-                picker_overlay::PickerOverlay::new(&self.device, &self.presenter)
-            });
-            overlay.update(
-                &self.queue,
-                snapshot,
-                self.origin,
-                self.scale,
-                [self.config.width, self.config.height],
-            );
-            Some(&*overlay)
-        } else {
-            None
-        };
-        let brush_cursor = if picker.is_none() {
-            display.viewport.and_then(|view| {
-                let ([x, y], diameter) = self.live_ink.brush_hover()?;
-                let radius = (diameter * view.zoom * self.scale * 0.5).max(self.scale);
-                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-                let cursor = [
-                    x as f32 + 0.5,
-                    y as f32 + 0.5,
-                    radius as f32,
-                    self.scale as f32,
-                ];
-                Some(cursor)
-            })
-        } else {
-            None
-        };
-        self.presenter.set_brush_cursor(&self.queue, brush_cursor);
-        self.presenter
-            .present(&self.device, &self.queue, &display.texture, &target, picker);
+        self.presenter.present_canvas(
+            &self.device,
+            &self.queue,
+            &target,
+            &mut crate::texture_presenter::CanvasFrame {
+                display,
+                ink: &self.live_ink,
+                picker: &mut self.picker,
+                origin: self.origin,
+                scale: self.scale,
+            },
+        );
         self.trace_present(&frame, display);
         frame.present();
         self.mask_present_trace
@@ -2096,184 +2068,11 @@ impl CanvasSurfaceRenderer {
     }
 }
 
-struct TexturePresenter {
-    layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    pipeline: wgpu::RenderPipeline,
-    brush_cursor: wgpu::Buffer,
-    last_brush_cursor: std::cell::Cell<[u32; 4]>,
-}
-
-impl TexturePresenter {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nayati-desktop-present-layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(16),
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("nayati-desktop-present-sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nayati-desktop-present-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("desktop_present.wgsl").into()),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("nayati-desktop-present-pipeline-layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("nayati-desktop-present-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        });
-        Self {
-            layout,
-            sampler,
-            pipeline,
-            brush_cursor: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nyatidraw-brush-cursor"),
-                size: 16,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            last_brush_cursor: std::cell::Cell::default(),
-        }
-    }
-
-    fn set_brush_cursor(&self, queue: &wgpu::Queue, cursor: Option<[f32; 4]>) {
-        let data = cursor.unwrap_or_default().map(f32::to_bits);
-        if self.last_brush_cursor.replace(data) != data {
-            queue.write_buffer(
-                &self.brush_cursor,
-                0,
-                data.map(u32::to_le_bytes).as_flattened(),
-            );
-        }
-    }
-
-    fn present(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        source: &wgpu::Texture,
-        target: &wgpu::TextureView,
-        picker: Option<&picker_overlay::PickerOverlay>,
-    ) {
-        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.bind(device, &source_view, &self.sampler);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("nayati-desktop-present-encoder"),
-        });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nayati-desktop-present-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
-            if let Some(picker) = picker {
-                picker.draw(&mut pass);
-            }
-        }
-        queue.submit([encoder.finish()]);
-    }
-
-    fn bind(
-        &self,
-        device: &wgpu::Device,
-        view: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nyatidraw-present-texture"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.brush_cursor.as_entire_binding(),
-                },
-            ],
-        })
-    }
-}
-
 #[derive(Clone, Copy)]
 struct MouseStroke {
     mapping: nyatidraw_input_platform::ViewportSnapshot,
     begin_client_px: nyatidraw_input::Point,
     last_document_point: nyatidraw_input::Point,
-    refine_raw_ink: bool,
 }
 
 struct WindowsMouseInput {
@@ -2293,7 +2092,6 @@ struct WindowsMouseInput {
 struct MousePrecisionStroke {
     device_id: usize,
     motion: nyatidraw_input_platform::CursorAlignedMouseMotion,
-    path: Option<raw_ink_path::RawInkPath>,
     raw_down_timestamp_ms: u32,
     released: bool,
     moved: bool,
@@ -2443,9 +2241,6 @@ impl WindowsMouseInput {
             Some(MousePrecisionStroke {
                 device_id: packet.device_id,
                 motion,
-                path: stroke.refine_raw_ink.then(|| {
-                    raw_ink_path::RawInkPath::new(stroke.begin_client_px, packet.timestamp_ms)
-                }),
                 raw_down_timestamp_ms: packet.timestamp_ms,
                 released: false,
                 moved: false,
@@ -2477,10 +2272,6 @@ impl WindowsMouseInput {
                 mapping,
                 begin_client_px: event.position_client_px,
                 last_document_point: document,
-                refine_raw_ink: self.device_id == u64::MAX
-                    && viewport.zoom * viewport.scale < 1.0
-                    && !alt_is_down()
-                    && self.live_ink.is_unsmoothed_brush(),
             });
             true
         } else {
@@ -2530,10 +2321,6 @@ impl WindowsMouseInput {
             && let Some(position) = precision.motion.finish(event.position_client_px)
         {
             event.position_client_px = position;
-            if let Some(path) = &mut precision.path {
-                path.append(position, event.timestamp_ms);
-                self.flush_raw_path(event.timestamp_ms, true);
-            }
         }
         let Some(active) = self.active.take() else {
             self.precision = None;
@@ -2622,32 +2409,11 @@ impl WindowsMouseInput {
             .max_alignment_residual_px
             .max((position_client_px.x - anchor.x).abs())
             .max((position_client_px.y - anchor.y).abs());
-        if let Some(path) = &mut precision.path {
-            path.append(position_client_px, packet.timestamp_ms);
-            return self.flush_raw_path(packet.timestamp_ms, false);
-        }
         self.move_to(nyatidraw_input_platform::WindowsMouseEvent {
             message: nyatidraw_input_platform::WindowsMouseMessage::Move,
             timestamp_ms: self.raw_stroke_time(packet.timestamp_ms),
             position_client_px,
         })
-    }
-
-    fn flush_raw_path(&mut self, now: u32, finishing: bool) -> bool {
-        let mut admitted = false;
-        while let Some((position_client_px, time)) = self
-            .precision
-            .as_mut()
-            .and_then(|precision| precision.path.as_mut())
-            .and_then(|path| path.pop_ready(now, finishing))
-        {
-            admitted |= self.move_to(nyatidraw_input_platform::WindowsMouseEvent {
-                message: nyatidraw_input_platform::WindowsMouseMessage::Move,
-                timestamp_ms: self.raw_stroke_time(time),
-                position_client_px,
-            });
-        }
-        admitted
     }
 
     fn raw_stroke_time(&self, timestamp_ms: u32) -> u32 {
@@ -2725,9 +2491,12 @@ impl WindowsMouseInput {
                 crate::live_ink::NativeInputIntent {
                     temporary_picker: begin && alt_is_down(),
                     shift_at_begin: begin && shift_is_down(),
-                    legacy_mouse_end: phase == nyatidraw_input::PointerPhase::End
+                    integer_mouse_end: phase == nyatidraw_input::PointerPhase::End
                         && self.device_id == u64::MAX
-                        && self.precision.is_none(),
+                        && self
+                            .precision
+                            .as_ref()
+                            .is_none_or(|raw| raw.max_alignment_residual_px == 0.0),
                 },
             )
             .is_ok()
@@ -2874,7 +2643,7 @@ impl WindowsPenInput {
                 crate::live_ink::NativeInputIntent {
                     temporary_picker: begin && self.temporary_picker,
                     shift_at_begin: begin && shift_is_down(),
-                    legacy_mouse_end: false,
+                    integer_mouse_end: false,
                 },
             )
             .is_ok()
@@ -2956,7 +2725,7 @@ mod raw_stroke_tests {
             assert!((0.6..0.9).contains(&dy));
             assert!((pos.x * 0.06 - start.x - 4.0 * dy).abs() < 1e-8);
             assert_eq!(pos, end.queued.sample.position_document);
-            assert!(!end.legacy_mouse_end);
+            assert!(!end.integer_mouse_end);
         }
     }
 }

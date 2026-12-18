@@ -22,6 +22,7 @@ mod palette_preferences;
 mod performance;
 mod performance_probe;
 mod performance_workload;
+mod picker_overlay;
 mod pressure_preferences;
 mod preview;
 mod recent_projects;
@@ -31,6 +32,7 @@ mod save_as;
 mod scaled_export;
 mod sketchbook;
 mod sprite_export;
+mod texture_presenter;
 mod transform_gesture;
 mod transform_worker;
 #[cfg(windows)]

@@ -118,43 +118,25 @@ impl Editor {
             runtime.flush_pending_uploads()?;
             runtime.renderer.reset_upload_cache();
         }
-        if runtime.renderer.ink_active()
-            || (phase == "begin" && runtime.document.supports_gpu_ink())
-        {
-            let batch = match phase {
-                "begin" => runtime
-                    .document
-                    .begin_ink(point, runtime.viewport, mouse_grid),
-                "end" => runtime.document.end_ink(point),
-                _ => runtime.document.move_ink(point),
-            }
-            .map_err(|error| error.to_string())?;
-            if phase == "begin" {
-                runtime.renderer.begin_ink(&runtime.document)?;
-            }
-            let changed = batch.replace || !batch.dabs.is_empty();
-            runtime.queue_ink(batch)?;
-            if phase == "end" {
-                runtime.flush_ink()?;
-                let readback = runtime.renderer.read_ink()?;
-                self.seal_ink(runtime, readback);
-            }
-            return Ok(changed);
-        }
-
-        let update = match phase {
-            "begin" if mouse_grid => runtime.document.begin_mouse_stroke(point, runtime.viewport),
+        let batch = match phase {
             "begin" => runtime
                 .document
-                .begin_stroke_at_scale(point, runtime.viewport.zoom),
-            "end" => runtime.document.end_stroke(point),
-            _ => runtime.document.move_stroke(point),
+                .begin_ink(point, runtime.viewport, mouse_grid),
+            "end" => runtime.document.end_ink(point),
+            _ => runtime.document.move_ink(point),
         }
         .map_err(|error| error.to_string())?;
-        if phase != "move" || update.changed {
-            runtime.apply_stroke(&update)?;
+        if phase == "begin" {
+            runtime.renderer.begin_ink(&runtime.document)?;
         }
-        Ok(update.changed)
+        let changed = batch.replace || !batch.dabs.is_empty();
+        runtime.queue_ink(batch)?;
+        if phase == "end" {
+            runtime.flush_ink()?;
+            let readback = runtime.renderer.read_ink()?;
+            self.seal_ink(runtime, readback);
+        }
+        Ok(changed)
     }
 
     fn seal_ink(&self, runtime: &mut Runtime, readback: InkReadback) {

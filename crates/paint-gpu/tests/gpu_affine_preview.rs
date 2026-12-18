@@ -302,3 +302,106 @@ fn affine_preview_matches_committable_artwork_and_restores_cached_stack() {
         assert_eq!(scene.readback_display().unwrap().unwrap().pixels, baseline);
     });
 }
+
+#[test]
+fn dragging_selected_artwork_cannot_change_signed_pixels_or_linked_mask_on_release() {
+    use nyatidraw_paint_gpu::GpuSelectionMask;
+    use nyatidraw_tiles::{COVERAGE_TILE_BYTE_LEN, CoverageTileKey};
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default())
+            .await
+            .unwrap();
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+            .unwrap();
+        let (mut tree, before, mask) = fixture();
+        tree.set_mask(
+            INK,
+            Some(LayerMask {
+                id: MaskId(8),
+                enabled: true,
+                default_coverage: 210,
+            }),
+        )
+        .unwrap();
+        let before = before
+            .with_coverage_replacements([-1, 0, 2].map(|x| {
+                let key = CoverageTileKey {
+                    mask: MaskId(8),
+                    mip: 0,
+                    x,
+                    y: 0,
+                };
+                let mut bytes = vec![210; COVERAGE_TILE_BYTE_LEN];
+                for (i, v) in bytes.iter_mut().enumerate().step_by(3) {
+                    *v = u8::try_from(i % 251).unwrap();
+                }
+                (key, bytes)
+            }))
+            .unwrap();
+        let prepare = |tiles: &TileSnapshot,
+                       selection: Option<&SelectionMask>,
+                       offset: [i32; 2]| {
+            let mut scene = GpuCompositeScene::new(&device, &queue, PAGE, tree.clone()).unwrap();
+            for (key, tile) in tiles.iter() {
+                scene.upload_closed_tile(key, tile.pixels()).unwrap();
+            }
+            scene.replace_mask_tiles(tiles).unwrap();
+            if let Some(mask) = selection {
+                let moved = [0, 1].map(|i| mask.origin()[i] + offset[i]);
+                let stencil = GpuSelectionMask::from_coverage(
+                    &device,
+                    moved,
+                    mask.dimensions(),
+                    mask.coverage_bytes(),
+                )
+                .unwrap();
+                scene.set_selection_overlay(Some(&stencil));
+            }
+            scene
+        };
+        let display = |scene: &mut GpuCompositeScene| {
+            scene.render_viewport(VIEW).unwrap();
+            scene.readback_display().unwrap().unwrap().pixels
+        };
+        for selection in [None, Some(&mask)] {
+            let mut scene = prepare(&before, selection, [0; 2]);
+            let baseline = display(&mut scene);
+            scene
+                .begin_artwork_move(INK, before.iter().map(|(k, _)| k))
+                .unwrap();
+            for offset in [[3, -2], [268, 83], [-17, 13], [0, 0], [128, -7]] {
+                scene.update_artwork_move(offset).unwrap();
+                let result = nyatidraw_paint_cpu::move_raster(
+                    &before,
+                    &tree,
+                    INK,
+                    selection,
+                    offset,
+                    EditLimits::default(),
+                )
+                .unwrap();
+                let rendered = display(&mut scene);
+                let expected = display(&mut prepare(&result.after, selection, offset));
+                if let Some(at) = rendered.iter().zip(&expected).position(|(a, b)| a != b) {
+                    panic!(
+                        "offset={offset:?} selection={} x={} y={} actual={} expected={}",
+                        selection.is_some(),
+                        (at / 4) % 368,
+                        (at / 4) / 368,
+                        rendered[at],
+                        expected[at]
+                    );
+                }
+            }
+            scene.end_artwork_move();
+            assert!(
+                display(&mut scene) == baseline,
+                "cancel changed source pixels"
+            );
+        }
+    });
+}

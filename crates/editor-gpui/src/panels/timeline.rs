@@ -522,7 +522,7 @@ fn exposure_grid(
                 v.send_at(revision, select.clone(), cx);
             }));
         if let Some(preview) = snapshot.displayed_frame(frame.id)
-            && let Some(image) = ui.thumbnail(Thumbnail::Frame(frame.id), &preview.data_uri)
+            && let Some(image) = ui.thumbnail(Thumbnail::Frame(frame.id), &preview.surface)
         {
             frame_button = frame_button.child(image.w(px(24.)).h(px(18.)));
         }

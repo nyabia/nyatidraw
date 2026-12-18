@@ -8,16 +8,18 @@ use nyatidraw_tiles::{FlattenedRgba8, ObjectHash};
 
 const MAX_REQUESTED: usize = 24;
 const MAX_CACHED: usize = 64;
-const MAX_DATA_URI_BYTES: usize = 16 * 1024;
+fn valid_frame(surface: &FlattenedRgba8) -> bool {
+    (1..=48).contains(&surface.width)
+        && (1..=36).contains(&surface.height)
+        && u32::try_from(surface.pixels.len()) == Ok(surface.width * surface.height * 4)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrameThumbnailFrame {
     pub project_epoch: u64,
     pub generation: u64,
     pub frame: FrameId,
-    pub width: u16,
-    pub height: u16,
-    pub data_uri: Arc<str>,
+    pub surface: Arc<FlattenedRgba8>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -65,9 +67,7 @@ impl FrameThumbnailRequest {
                 project_epoch: self.project_epoch,
                 generation: self.generation,
                 frame: self.frame,
-                width: frame.width,
-                height: frame.height,
-                data_uri: Arc::clone(&frame.data_uri),
+                surface: Arc::clone(&frame.surface),
             })
     }
 }
@@ -144,7 +144,7 @@ impl FrameThumbnailCache {
             if frame.project_epoch != request.project_epoch
                 || frame.generation != request.generation
                 || frame.frame != request.frame
-                || frame.data_uri.len() > MAX_DATA_URI_BYTES
+                || !valid_frame(&frame.surface)
             {
                 return false;
             }
@@ -173,21 +173,18 @@ impl FrameThumbnailCache {
 }
 
 /// # Errors
-/// Rejects oversized thumbnails or PNG encoding failure without altering artwork.
+/// Rejects empty, oversized or malformed thumbnails without altering artwork.
 pub fn frame_thumbnail_frame(
     request: &FrameThumbnailRequest,
-    surface: &FlattenedRgba8,
+    surface: FlattenedRgba8,
 ) -> Result<FrameThumbnailFrame, String> {
-    if surface.width > 48 || surface.height > 36 {
+    if !valid_frame(&surface) {
         return Err("Frame thumbnail size limit".into());
     }
-    let png = nyatidraw_png_io::encode_png_bytes(surface).map_err(|error| error.to_string())?;
     Ok(FrameThumbnailFrame {
         project_epoch: request.project_epoch,
         generation: request.generation,
         frame: request.frame,
-        width: u16::try_from(surface.width).map_err(|error| error.to_string())?,
-        height: u16::try_from(surface.height).map_err(|error| error.to_string())?,
-        data_uri: super::png_data_uri(&png, MAX_DATA_URI_BYTES, "frame-thumbnail")?,
+        surface: Arc::new(surface),
     })
 }

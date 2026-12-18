@@ -922,7 +922,8 @@ export function bindCanvas(canvas, callback) {
     if (phase === "begin" && canvasTool === "stroke" && event.pointerType === "mouse") {
       mouseGridOrigin = rect;
     }
-    const mouseGrid = mouseGridOrigin !== null && mouseGridOrigin.left === rect.left &&
+    const mouseGrid = Number.isInteger(event.clientX) && Number.isInteger(event.clientY) &&
+      mouseGridOrigin !== null && mouseGridOrigin.left === rect.left &&
       mouseGridOrigin.top === rect.top;
     if (!mouseGrid || phase === "end") mouseGridOrigin = null;
     const pressure = pen ? (penStroke?.pressure(phase, event) ?? event.pressure) : 1;

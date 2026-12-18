@@ -163,8 +163,7 @@ impl CachedPainter {
 }
 
 fn ink_color(srgb: [u8; 4]) -> [f32; 4] {
-    // Same quantization as the canonical CPU tile color and the native GPU
-    // painter. Invert only the premultiplication for the straight-alpha shader.
+    // Convert premultiplied tile bytes to straight-alpha shader input.
     let [r, g, b, alpha] = nyatidraw_tiles::color::srgb8_to_linear_premultiplied(srgb);
     if alpha == 0 {
         return [0.0; 4];
@@ -284,9 +283,30 @@ impl WebRenderer {
             let cached = self.ink.painters[mode as usize]
                 .get_or_insert_with(|| CachedPainter::new(&self.device, &self.queue, mode, color));
             cached.set_stroke(self.selection.as_ref(), color, mode);
-            self.scene
+            let token = self
+                .scene
                 .begin_live_stroke(layer)
-                .map_err(|error| format!("Begin WebGPU ink: {error:?}"))
+                .map_err(|error| format!("Begin WebGPU ink: {error:?}"))?;
+            let configured = if let Some((mask, color)) = doc.ink_mask() {
+                self.scene.set_mask_brush(
+                    token,
+                    mask,
+                    color,
+                    doc.tool() == WebTool::Eraser,
+                    self.selection.as_ref().map(|m| &m.gpu),
+                )
+            } else if let Some(effect) = doc.ink_effect() {
+                self.scene.set_brush_effect(token, effect, alpha_locked)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = configured {
+                let _ = self
+                    .scene
+                    .finish_live_stroke(token, LiveStrokeDisposition::Cancel);
+                return Err(format!("Configure WebGPU ink: {error:?}"));
+            }
+            Ok(token)
         });
         match setup {
             Ok(token) => {

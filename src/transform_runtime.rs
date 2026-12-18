@@ -1,9 +1,8 @@
 //! Disposable GPU preview adoption and native transform interaction.
 use super::{
-    ActiveCanvas, BTreeSet, CommandRejectReason, CpuSnapshotAdoption, DrawingConfig, DrawingTool,
-    EditCommand, LayerId, LayerTree, LayerTreeNode, PointerPhase, StrokePipeline, StylusSample,
-    TRANSPARENT_HISTORY_TILE, TileKey, TileSnapshot, TrySendError, WorkerRequest, empty_raster,
-    next_layer_node_id, sync_channel,
+    ActiveCanvas, BTreeSet, CommandRejectReason, DrawingConfig, DrawingTool, EditCommand, LayerId,
+    LayerTree, LayerTreeNode, PointerPhase, StrokePipeline, StylusSample, TileKey, TileSnapshot,
+    TrySendError, WorkerRequest, empty_raster, next_layer_node_id, sync_channel,
 };
 use nyatidraw_api::{
     AffineTransform, BrushMode, PencilTemplate, ToolCommand, TransformCommand, TransformProjection,
@@ -470,7 +469,7 @@ impl ActiveCanvas {
             self.authoritative_tree = outcome.tree.clone();
             self.adopt_mask_snapshot(&outcome.tiles)
                 .map_err(|error| format!("Transform mask adoption: {error:?}"))?;
-            CpuSnapshotAdoption::new(&mut self.cpu_tiles, &outcome.tiles).apply();
+            self.committed_tiles = outcome.tiles.clone();
             let mut current = self.projection.current().clone();
             current.dirty = true;
             self.projection.install_authoritative(current);
@@ -515,7 +514,7 @@ impl ActiveCanvas {
         tiles: &TileSnapshot,
         render_tree: LayerTree,
     ) -> Result<(), String> {
-        let mut keys: BTreeSet<TileKey> = self.cpu_tiles.keys().copied().collect();
+        let mut keys: BTreeSet<TileKey> = self.committed_tiles.keys().collect();
         if let Some(previous) = &self.transform_display {
             keys.extend(previous.iter().map(|(key, _)| key));
         }
@@ -532,12 +531,8 @@ impl ActiveCanvas {
             if self.scene.tree().raster(key.layer).is_none() {
                 continue;
             }
-            let pixels = tiles.get(key).map_or(
-                &TRANSPARENT_HISTORY_TILE[..],
-                nyatidraw_tiles::TileObject::pixels,
-            );
             self.scene
-                .upload_closed_tile(key, pixels)
+                .upload_snapshot_tile(key, tiles.get(key))
                 .map_err(|error| format!("Transform display pixels: {error:?}"))?;
         }
         Ok(())

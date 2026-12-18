@@ -76,6 +76,7 @@ fn expected() -> Result<TileSnapshot> {
         let session = HeadlessStrokeSession::new(SnapshotId(id - 1), tiles);
         let batch = session
             .prepare_round_stroke(
+                &nyatidraw_paint_gpu::HeadlessInk,
                 SnapshotId(id),
                 HistoryNodeId(id),
                 1,

@@ -56,33 +56,14 @@ impl Probe {
     }
 
     fn image_root(canvas: &ActiveCanvas) -> Result<ContentRootId, String> {
-        TileSnapshot::from_tiles(
+        TileSnapshot::from_objects(
             canvas
-                .cpu_tiles
+                .committed_tiles
                 .iter()
-                .map(|(key, pixels)| (*key, pixels.clone())),
+                .map(|(key, tile)| (key, tile.clone())),
         )
         .map(|tiles| tiles.root().id)
         .map_err(|error| format!("Probe source: {error:?}"))
-    }
-
-    fn snapshot(canvas: &ActiveCanvas) -> Result<TileSnapshot, String> {
-        let image = TileSnapshot::from_tiles(
-            canvas
-                .cpu_tiles
-                .iter()
-                .map(|(key, pixels)| (*key, pixels.clone())),
-        )
-        .map_err(|error| format!("Probe source: {error:?}"))?;
-        TileSnapshot::from_planes(
-            image.iter().map(|(key, tile)| (key, tile.clone())),
-            canvas
-                .mask_state
-                .authoritative
-                .coverage_iter()
-                .map(|(key, tile)| (key, tile.clone())),
-        )
-        .map_err(|error| format!("Probe planes: {error:?}"))
     }
 
     fn proof(canvas: &ActiveCanvas) -> Result<String, String> {
@@ -95,7 +76,7 @@ impl Probe {
         if timeline.frames().len() != 2 {
             return Err("Probe needs both cels".into());
         }
-        let snapshot = Self::snapshot(canvas)?;
+        let snapshot = canvas.committed_tiles.clone();
         let mask = canvas
             .authoritative_tree
             .raster(canvas.active_layer)
@@ -236,10 +217,10 @@ impl Probe {
                 return Ok(false);
             }
             14 => {
-                if canvas.mask_state.authoritative.coverage_len() == 0 {
+                if canvas.committed_tiles.coverage_len() == 0 {
                     return Ok(false);
                 }
-                self.painted = Some(canvas.mask_state.authoritative.root().id);
+                self.painted = Some(canvas.committed_tiles.root().id);
                 EditorCommand::Mask(MaskCommand::SetEnabled {
                     layer,
                     enabled: false,
@@ -254,7 +235,7 @@ impl Probe {
                 {
                     return Err("Disable mask failed".into());
                 }
-                let snapshot = Self::snapshot(canvas)?;
+                let snapshot = canvas.committed_tiles.clone();
                 let tree = canvas.animation.state.edit_tree(&canvas.authoritative_tree);
                 let page = flatten_layer_tree_rgba8(&snapshot, &tree, canvas.canvas_spec)
                     .map_err(|error| format!("Disabled probe render: {error:?}"))?;
@@ -276,14 +257,14 @@ impl Probe {
                     .authoritative_tree
                     .raster(layer)
                     .is_none_or(|node| node.mask.is_some())
-                    || canvas.mask_state.authoritative.coverage_len() != 0
+                    || canvas.committed_tiles.coverage_len() != 0
                 {
                     return Err("Remove mask retained its coverage".into());
                 }
                 EditorCommand::History(HistoryCommand::Undo)
             }
             18 => {
-                if Some(canvas.mask_state.authoritative.root().id) != self.painted {
+                if Some(canvas.committed_tiles.root().id) != self.painted {
                     return Err("Mask delete Undo did not restore exact coverage".into());
                 }
                 Self::proof(canvas)?;
@@ -354,7 +335,7 @@ impl ActiveCanvas {
         &self,
         viewport: nyatidraw_input::ViewportTransform,
     ) -> Result<String, String> {
-        let snapshot = Probe::snapshot(self)?;
+        let snapshot = self.committed_tiles.clone();
         let scene_mask = self
             .scene
             .tree()
@@ -362,12 +343,7 @@ impl ActiveCanvas {
             .and_then(|node| node.mask);
         let coverage =
             scene_mask.map(|mask| snapshot.coverage_at(mask.id, mask.default_coverage, [8, 8]));
-        let preview_active = self.mask_state.preview.is_some();
-        let display_coverage = scene_mask.map(|mask| {
-            self.mask_state
-                .trace_display()
-                .coverage_at(mask.id, mask.default_coverage, [8, 8])
-        });
+        let preview_active = self.scene.has_live_mask();
         let expected = nyatidraw_paint_cpu::sample_display_pixel(
             &snapshot,
             self.scene.tree(),
@@ -394,10 +370,10 @@ impl ActiveCanvas {
             .as_ref()
             .and_then(|pixels| trace_window_pixel(pixels, window));
         Ok(format!(
-            "scene_root={:?} source_root={:?} coverage_root={:?} coverage_tiles={} mask={scene_mask:?} coverage={coverage:?} preview_active={preview_active} display_coverage={display_coverage:?} cpu={expected:?} root_gpu={root_pixel:?} display_gpu={display_pixel:?} window={window:?} viewport={viewport:?}",
+            "scene_root={:?} source_root={:?} coverage_root={:?} coverage_tiles={} mask={scene_mask:?} coverage={coverage:?} preview_active={preview_active} cpu={expected:?} root_gpu={root_pixel:?} display_gpu={display_pixel:?} window={window:?} viewport={viewport:?}",
             self.scene.tree().root_id(),
             snapshot.root(),
-            self.mask_state.authoritative.root(),
+            self.committed_tiles.root(),
             snapshot.coverage_len()
         ))
     }

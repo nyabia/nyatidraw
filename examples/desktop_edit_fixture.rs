@@ -3,6 +3,7 @@ use nyatidraw_api::{CanvasSpec, ContentRootId, GroupId, HistoryNodeId, LayerId, 
 use nyatidraw_document::{GroupNode, LayerNode, LayerTree, LayerTreeNode};
 use nyatidraw_editor::HeadlessStrokeSession;
 use nyatidraw_project_redb::ProjectDb;
+use nyatidraw_stroke::StrokeMaterializer;
 use nyatidraw_tiles::{FlattenedRgba8, TILE_BYTE_LEN, TileKey, TileSnapshot};
 use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -279,12 +280,9 @@ fn verify_selection(project: &Path, stage: u128, nodes: usize) -> Result<()> {
                 }
             }
         }
-        let replay = nyatidraw_stroke::materialize_with_strategy(
-            nyatidraw_stroke::MaterializationStrategy::CpuReplay,
-            &batch.stroke,
-            &batch.before,
-        )
-        .map_err(|error| format!("replay: {error:?}"))?;
+        let replay = nyatidraw_paint_gpu::HeadlessInk
+            .materialize(&batch.stroke, &batch.before)
+            .map_err(|error| format!("replay: {error:?}"))?;
         if replay.after != *reopened.current_tiles() {
             return Err("stored stroke replay differs".into());
         }
@@ -371,12 +369,9 @@ fn verify_color_stroke(project: &Path) -> Result<()> {
     {
         return Err("native color/brush/before/history metadata differs".into());
     }
-    let replay = nyatidraw_stroke::materialize_with_strategy(
-        nyatidraw_stroke::MaterializationStrategy::CpuReplay,
-        &batch.stroke,
-        &batch.before,
-    )
-    .map_err(|error| format!("color stroke replay: {error:?}"))?;
+    let replay = nyatidraw_paint_gpu::HeadlessInk
+        .materialize(&batch.stroke, &batch.before)
+        .map_err(|error| format!("color stroke replay: {error:?}"))?;
     if replay.after != *reopened.current_tiles() || replay.after == batch.before {
         return Err("native stroke did not preserve its deterministic artwork".into());
     }
@@ -412,7 +407,7 @@ fn verify_color_stroke(project: &Path) -> Result<()> {
         return Err("native color stroke PNG differs from durable composite".into());
     }
     println!(
-        "native-color-stroke snapshot=2 history=2 color=3,146,206,255 size=3 samples={} tiles=exact outside=exact png=exact oracle=stored-sample-CPU-replay",
+        "native-color-stroke snapshot=2 history=2 color=3,146,206,255 size=3 samples={} tiles=exact outside=exact png=exact oracle=stored-sample-GPU-replay",
         batch.stroke.samples().len()
     );
     Ok(())

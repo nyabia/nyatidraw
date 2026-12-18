@@ -10,6 +10,7 @@ use std::{
     time::Instant,
 };
 
+mod ink;
 mod mouse_grid;
 
 #[cfg(test)]
@@ -67,9 +68,7 @@ use nyatidraw_editor::{
 use nyatidraw_input::{
     PenButtons, Point, PointerPhase, StrokePath, StylusSample, ViewportTransform,
 };
-use nyatidraw_paint_cpu::{
-    flatten_layer_tree_rgba8, render_cropped_raster_preview_rgba8, render_page_preview_rgba8,
-};
+use nyatidraw_paint_cpu::flatten_layer_tree_rgba8;
 use nyatidraw_paint_gpu::{
     CompositeRenderError, GpuCompositeScene, GpuRoundDabPainter, LayerUploadError,
     LiveStrokeDisposition, LiveStrokeError, LiveStrokeToken,
@@ -77,7 +76,11 @@ use nyatidraw_paint_gpu::{
 use nyatidraw_project::{ProjectOpenError, ReopenedProject};
 use nyatidraw_project_redb::{LockedProjectFile, ProjectDb};
 use nyatidraw_stroke::{MAX_SAMPLES_PER_STROKE, StrokeColor, StrokeCommitError};
-use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey, TileSnapshot};
+#[cfg(test)]
+use nyatidraw_tiles::TILE_BYTE_LEN;
+use nyatidraw_tiles::{TileKey, TileSnapshot};
+#[cfg(test)]
+static TRANSPARENT_HISTORY_TILE: [u8; TILE_BYTE_LEN] = [0; TILE_BYTE_LEN];
 
 use crate::{
     edit_worker::{EditFailure, EditOutcome},
@@ -87,11 +90,7 @@ use crate::{
         LiveInkBridge,
     },
     performance::{HistoryTiming, HistoryWorkerStep, HistoryWorkerTiming, Span, Stage},
-    preview::{
-        LAYER_THUMBNAIL_MAX_HEIGHT, LAYER_THUMBNAIL_MAX_WIDTH, MAX_LAYER_THUMBNAILS,
-        NAVIGATOR_MAX_HEIGHT, NAVIGATOR_MAX_WIDTH, NavigatorViewport, layer_thumbnail_frame,
-        navigator_frame,
-    },
+    preview::{MAX_LAYER_THUMBNAILS, NavigatorViewport, layer_thumbnail_frame},
 };
 
 const LIVE_DAB_LIMITS: LiveDabLimits = LiveDabLimits {
@@ -125,7 +124,6 @@ const LIVE_BRUSH_COLOR: StrokeColor = StrokeColor([26, 199, 232, 255]);
 const LIVE_LAYER: LayerId = LayerId(1);
 const BACKGROUND_LAYER: LayerId = LayerId(2);
 const ROOT_GROUP: GroupId = GroupId(100);
-static TRANSPARENT_HISTORY_TILE: [u8; TILE_BYTE_LEN] = [0; TILE_BYTE_LEN];
 const INK_GROUP: GroupId = GroupId(10);
 const MATERIALIZATION_QUEUE_CAPACITY: usize = 4;
 // A completion carries the exact CPU tile payload needed to retire the GPU
@@ -1053,23 +1051,11 @@ impl SharedGpuCanvas {
             .then_some([canvas.canvas_spec.width_px, canvas.canvas_spec.height_px])
     }
 
-    #[cfg(unix)]
-    pub(crate) fn read_display(&self) -> Result<nyatidraw_paint_gpu::Rgba8Readback, String> {
-        let CanvasState::Active(canvas) = &self.state else {
-            return Err("캔버스가 준비되지 않았습니다.".into());
-        };
-        canvas
-            .scene
-            .readback_display()
-            .map_err(|e| format!("캔버스 읽기 실패: {e:?}"))?
-            .ok_or_else(|| "표시할 그림이 없습니다.".into())
-    }
-
     pub(crate) fn overlay_viewport(
         &mut self,
         size: [u32; 2],
         scale: f64,
-    ) -> Result<nyatidraw_paint_gpu::Rgba8Readback, String> {
+    ) -> Result<wgpu::Texture, String> {
         let CanvasState::Active(canvas) = &mut self.state else {
             return Err("캔버스를 표시할 수 없습니다.".into());
         };
@@ -1077,11 +1063,7 @@ impl SharedGpuCanvas {
         // outside-page tiles, without presenting or publishing an input mapping.
         canvas
             .render(size[0], size[1], scale, self.geometry_epoch)
-            .ok_or("캔버스 보기를 그리지 못했습니다.")?;
-        canvas
-            .scene
-            .readback_display()
-            .map_err(|error| format!("캔버스 보기를 읽지 못했습니다: {error:?}"))?
+            .map(|frame| frame.texture)
             .ok_or_else(|| "캔버스 보기가 준비되지 않았습니다.".into())
     }
 
@@ -1150,6 +1132,8 @@ struct ActiveCanvas {
     eraser: GpuRoundDabPainter,
     background_painter: GpuRoundDabPainter,
     scene: GpuCompositeScene,
+    tiled_generation: Option<u64>,
+    tiled_pending: Option<u64>,
     authoritative_tree: LayerTree,
     animation: animation::Runtime,
     animation_probe: Option<animation_probe::Probe>,
@@ -1175,7 +1159,7 @@ struct ActiveCanvas {
     projection: ProjectionState,
     brush_presets: tool_state::PresetLibrary,
     color_adjustment: color_adjustment::Runtime,
-    cpu_tiles: BTreeMap<TileKey, Vec<u8>>,
+    committed_tiles: TileSnapshot,
     mask_state: masks::CanvasState,
     mask_probe: Option<mask_probe::Probe>,
     mask_trace: mask_probe::Trace,
@@ -1183,7 +1167,6 @@ struct ActiveCanvas {
     latest_preview_generation: BTreeMap<TileKey, u64>,
     deferred_uploads: Vec<DeferredTileUpload>,
     gpu_live_generation: Option<(u64, LiveStrokeToken, bool, bool)>,
-    wet: wet::Display,
     async_publication_base_revision: Option<Revision>,
     close_raw_probe_staged: bool,
     save_probe_step: u8,
@@ -1234,12 +1217,13 @@ impl ActiveCanvas {
             animation.state.timeline.is_some(),
         )?;
         let document_size = [canvas_spec.width_px, canvas_spec.height_px];
+        live_ink.attach_sample_device(device, queue);
         let mut scene = GpuCompositeScene::new(device, queue, document_size, render_tree)
             .map_err(|error| format!("layer-scene:{error:?}"))?;
         scene
             .replace_mask_tiles(&materialization.initial_tiles)
             .map_err(|error| format!("reopened-masks:{error:?}"))?;
-        let mask_state = masks::CanvasState::new(&materialization.initial_tiles);
+        let mask_state = masks::CanvasState::default();
         let mask_probe =
             mask_probe::Probe::open(project_location, materialization.initial_tiles.is_empty())?;
         let mask_trace_remaining =
@@ -1257,18 +1241,15 @@ impl ActiveCanvas {
                 continue;
             }
             scene
-                .upload_closed_tile(key, tile.pixels())
+                .upload_snapshot_tile(key, Some(tile))
                 .map_err(|error| format!("reopened-tile:{key:?}:{error:?}"))?;
         }
         println!(
-            "native-canvas event=reopened-tiles-uploaded root={:032x} tiles={} source=cpu-authoritative-before-first-render",
+            "native-canvas event=reopened-tiles-uploaded root={:032x} tiles={} source=committed-tiles",
             reopened_root.id.0, reopened_tile_count,
         );
 
-        let mut cpu_tiles = BTreeMap::new();
-        for (key, tile) in materialization.initial_tiles.iter() {
-            cpu_tiles.insert(key, tile.pixels().to_vec());
-        }
+        let committed_tiles = materialization.initial_tiles;
         let stroke = StrokePipeline::new(live_ink.clone(), materialization.worker);
         if std::env::var_os(DURABILITY_PROBE_ENV).is_some() {
             enqueue_synthetic_durability_probe(live_ink)?;
@@ -1361,6 +1342,8 @@ impl ActiveCanvas {
             eraser: GpuRoundDabPainter::new_eraser(device, queue),
             background_painter: GpuRoundDabPainter::new(device, queue, [0.50, 0.20, 0.84, 1.0]),
             scene,
+            tiled_generation: None,
+            tiled_pending: None,
             authoritative_tree: tree,
             animation,
             animation_probe,
@@ -1387,7 +1370,7 @@ impl ActiveCanvas {
             projection,
             brush_presets: tool_state::PresetLibrary::load(live_ink),
             color_adjustment: color_adjustment::Runtime::default(),
-            cpu_tiles,
+            committed_tiles,
             mask_state,
             mask_probe,
             mask_trace: mask_probe::Trace {
@@ -1398,7 +1381,6 @@ impl ActiveCanvas {
             latest_preview_generation: BTreeMap::new(),
             deferred_uploads: Vec::new(),
             gpu_live_generation: None,
-            wet: wet::Display::default(),
             async_publication_base_revision: None,
             close_raw_probe_staged: false,
             save_probe_step: if std::env::var_os(SAVE_PROBE_ENV).is_some()
@@ -2142,6 +2124,14 @@ impl ActiveCanvas {
             }
         };
         drop(composite_timing);
+        if self.scene.active_live_stroke().is_none() && self.tiled_pending.is_none() {
+            for (sample, reply) in self.stroke.live_ink.take_panel_requests().into_values() {
+                if !reply.is_closed() {
+                    let _timing = Span::new(Stage::Navigator);
+                    let _ = reply.try_send(self.scene.stage_panel(sample));
+                }
+            }
+        }
         self.trace_mask_render(viewport);
         if stats.group_tiles_rebuilt > 0 && self.gpu_batch_logs_remaining > 0 {
             println!(
@@ -3001,8 +2991,7 @@ impl ActiveCanvas {
             return Err(CommandRejectReason::CommandQueueBusy);
         }
         let result = self.stroke.materializer.clipboard.start(
-            &self.cpu_tiles,
-            &self.mask_state.authoritative,
+            &self.committed_tiles,
             self.animation.state.edit_tree(&self.authoritative_tree),
             self.canvas_spec,
             self.stroke.live_ink.clone(),
@@ -3136,7 +3125,7 @@ impl ActiveCanvas {
                 self.active_layer,
                 self.projection.current().raster_target,
             )));
-        let adoption = CpuSnapshotAdoption::new(&mut self.cpu_tiles, &snapshot);
+        let adoption = SnapshotAdoption::new(&mut self.committed_tiles, &snapshot);
         let retained = if rebuild_surfaces {
             0
         } else {
@@ -3156,12 +3145,8 @@ impl ActiveCanvas {
             {
                 continue;
             }
-            let pixels = snapshot.get(key).map_or(
-                &TRANSPARENT_HISTORY_TILE[..],
-                nyatidraw_tiles::TileObject::pixels,
-            );
             self.scene
-                .upload_closed_tile(key, pixels)
+                .upload_snapshot_tile(key, snapshot.get(key))
                 .map_err(|_| CommandRejectReason::WorkspaceFailed)?;
             uploaded += 1;
         }
@@ -3265,6 +3250,13 @@ impl ActiveCanvas {
             }
             _ => None,
         };
+        let move_offset = match &request {
+            WorkerRequest::Edit {
+                command: EditCommand::MoveArtwork { offset },
+                ..
+            } => Some(*offset),
+            _ => None,
+        };
         let color_adjustment = match &request {
             WorkerRequest::Edit {
                 command: EditCommand::ColorAdjustment(command),
@@ -3289,6 +3281,7 @@ impl ActiveCanvas {
             return Err(CommandRejectReason::CommandQueueBusy);
         }
         self.artwork_job = Some(ArtworkJob {
+            move_offset,
             color_adjustment: color_adjustment.clone(),
             transform: transform.clone(),
             temporary_picker,
@@ -3791,21 +3784,23 @@ impl ActiveCanvas {
         self.stroke.materializer.drain_completed(&mut completed);
         trace.add_completed(completed.len());
         for completion in &completed {
-            self.wet.completed = completion.ordinal;
-            if let Some(snapshot) = &completion.coverage
-                && let Err(error) =
-                    self.adopt_mask_completion(snapshot, completion.stroke_generation)
-            {
-                self.stroke.live_ink.publish_workspace_error(error);
-                return;
+            if self.tiled_pending == Some(completion.stroke_generation) {
+                self.tiled_pending = None;
+            }
+            if completion.mask {
+                self.adopt_mask_completion(completion.stroke_generation);
             }
         }
         let latest_history = adopt_materialized_completions(
-            &mut self.cpu_tiles,
+            &mut self.committed_tiles,
             &mut self.deferred_uploads,
             &self.latest_preview_generation,
             completed,
         );
+        if let Err(error) = self.retire_mask_surfaces() {
+            self.stroke.live_ink.publish_workspace_error(error);
+            return;
+        }
         let active_layer = self.scene.active_live_stroke().map(LiveStrokeToken::layer);
         self.deferred_uploads.retain_mut(|completion| {
             completion.tiles.retain(|&key| {
@@ -3823,12 +3818,15 @@ impl ActiveCanvas {
                 if self.scene.tree().raster(key.layer).is_none() {
                     return false;
                 }
+                let tile = self.committed_tiles.get(key);
+                if self.latest_preview_generation.get(&key) == Some(&completion.stroke_generation)
+                {
+                    self.scene.acknowledge_ink_tile(key, tile);
+                    self.latest_preview_generation.remove(&key);
+                    return false;
+                }
                 trace.add_upload_attempt();
-                let pixels = self
-                    .cpu_tiles
-                    .get(&key)
-                    .map_or(TRANSPARENT_HISTORY_TILE.as_slice(), Vec::as_slice);
-                match self.scene.upload_closed_tile(key, pixels) {
+                match self.scene.upload_snapshot_tile(key, tile) {
                     Ok(()) => {
                         trace.add_upload_success();
                         self.latest_preview_generation.remove(&key);
@@ -3846,13 +3844,6 @@ impl ActiveCanvas {
             });
             !completion.tiles.is_empty()
         });
-        if self.wet.preview.is_some()
-            && let Err(error) = self.apply_wet_preview(Vec::new())
-        {
-            self.stroke.live_ink.publish_workspace_error(error);
-            self.stroke.fail_closed("wet-preview-failed");
-            return;
-        }
         if let Some(history) = latest_history {
             self.projection.stage_history(history);
             self.publish_current_projection();
@@ -3903,8 +3894,16 @@ impl ActiveCanvas {
     )]
     fn execute_gpu_ops(&mut self, drained_samples: usize) {
         let _timing = (!self.stroke.gpu_ops.is_empty()).then(|| Span::new(Stage::GpuOps));
+        self.stroke.sealed_in_drain = 0;
         for op in std::mem::take(&mut self.stroke.gpu_ops) {
             match op {
+                GpuStrokeOp::Seal(request) => {
+                    let generation = request.stroke_generation;
+                    if let Err(error) = self.finish_ink(*request) {
+                        self.fail_gpu_transaction("seal", generation, None, &error);
+                        break;
+                    }
+                }
                 GpuStrokeOp::Replace {
                     generation,
                     layer,
@@ -3913,28 +3912,10 @@ impl ActiveCanvas {
                     alpha_locked,
                     mask,
                     mask_color,
-                    mask_selection,
                     wet,
                 } => {
-                    if let Some((mode, after_ordinal)) = wet {
-                        self.wet.preview = Some(wet::Preview::new(
-                            generation,
-                            after_ordinal,
-                            layer,
-                            alpha_locked,
-                            mask_selection,
-                            mode,
-                        ));
-                        continue;
-                    }
-                    if let Some(mask) = mask {
-                        self.begin_mask_preview(
-                            generation,
-                            mask,
-                            mask_color,
-                            eraser,
-                            mask_selection,
-                        );
+                    if self.tiled_pending.is_some() {
+                        self.tiled_generation = Some(generation);
                         continue;
                     }
                     if !eraser {
@@ -3943,6 +3924,38 @@ impl ActiveCanvas {
                     }
                     match self.scene.replace_live_stroke(layer) {
                         Ok(replacement) => {
+                            if let Some(mask) = mask
+                                && let Err(error) = self.scene.set_mask_brush(
+                                    replacement.active,
+                                    mask,
+                                    mask_color.0,
+                                    eraser,
+                                    self.selection_gpu.as_ref(),
+                                )
+                            {
+                                self.fail_gpu_transaction(
+                                    "mask",
+                                    generation,
+                                    Some(replacement.active),
+                                    &error,
+                                );
+                                break;
+                            }
+                            if let Some(mode) = wet
+                                && let Err(error) = self.scene.set_brush_effect(
+                                    replacement.active,
+                                    mode,
+                                    alpha_locked,
+                                )
+                            {
+                                self.fail_gpu_transaction(
+                                    "effect",
+                                    generation,
+                                    Some(replacement.active),
+                                    &error,
+                                );
+                                break;
+                            }
                             // A discontinuity can discard an admitted Begin
                             // before GPU submission. Semantic generations and
                             // device-local tokens therefore need not coincide.
@@ -3956,32 +3969,6 @@ impl ActiveCanvas {
                     }
                 }
                 GpuStrokeOp::Dabs { generation, dabs } => {
-                    if self
-                        .wet
-                        .preview
-                        .as_ref()
-                        .is_some_and(|p| p.generation == generation)
-                    {
-                        if let Err(error) = self.apply_wet_preview(dabs) {
-                            self.stroke.live_ink.publish_workspace_error(error);
-                            self.stroke.fail_closed("wet-preview-failed");
-                            break;
-                        }
-                        continue;
-                    }
-                    if self
-                        .mask_state
-                        .preview
-                        .as_ref()
-                        .is_some_and(|preview| preview.generation == generation)
-                    {
-                        if let Err(error) = self.apply_mask_preview(&dabs) {
-                            self.stroke.live_ink.publish_workspace_error(error);
-                            self.stroke.fail_closed("mask-preview-failed");
-                            break;
-                        }
-                        continue;
-                    }
                     let Some((active_generation, token, eraser, alpha_locked)) =
                         self.gpu_live_generation
                     else {
@@ -4031,11 +4018,6 @@ impl ActiveCanvas {
                     generation,
                     disposition,
                 } => {
-                    if self.finish_wet_preview(generation, disposition)
-                        || self.finish_mask_preview(generation, disposition)
-                    {
-                        continue;
-                    }
                     let Some((active_generation, token, eraser, alpha_locked)) =
                         self.gpu_live_generation.take()
                     else {
@@ -4046,19 +4028,9 @@ impl ActiveCanvas {
                             Some((active_generation, token, eraser, alpha_locked));
                         continue;
                     }
-                    match self.scene.finish_live_stroke(token, disposition) {
-                        Ok(outcome) if disposition == LiveStrokeDisposition::Commit => {
-                            // While active, the layer defers all closed uploads. Only a
-                            // committed preview can supersede an earlier durable payload.
-                            self.latest_preview_generation.extend(
-                                outcome.dirty_tiles.into_iter().map(|key| (key, generation)),
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            self.fail_gpu_transaction("finish", generation, Some(token), &error);
-                            break;
-                        }
+                    if let Err(error) = self.scene.finish_live_stroke(token, disposition) {
+                        self.fail_gpu_transaction("finish", generation, Some(token), &error);
+                        break;
                     }
                 }
             }
@@ -4079,8 +4051,7 @@ impl ActiveCanvas {
             self.fail_gpu_transaction("preview-rollback", generation, None, &error);
             return false;
         }
-        // Only the speculative GPU copy was cancelled. End and Cancel still
-        // act on the full input path, including samples before this rollback.
+        self.tiled_generation = Some(generation);
         self.stroke.live_ink.publish_activation_notice(
             "미리보기 공간이 부족합니다. 펜이나 마우스 버튼을 놓으면 획 전체가 표시됩니다.".into(),
         );
@@ -4315,33 +4286,28 @@ fn projection_rejection(error: ProjectionError) -> CommandRejectReason {
 
 pub(crate) use nyatidraw_editor::layer_edit::empty_raster;
 
-// Compare pixels once for GPU upload and CPU adoption. Borrowing both maps
-// keeps that decision valid until all GPU uploads succeed and apply consumes
-// the plan. Dropping a failed upload's plan leaves the CPU cache unchanged.
-struct CpuSnapshotAdoption<'a> {
-    cache: &'a mut BTreeMap<TileKey, Vec<u8>>,
-    snapshot: &'a TileSnapshot,
+// Advance the shared snapshot only after every required GPU upload succeeds.
+struct SnapshotAdoption<'a> {
+    current: &'a mut TileSnapshot,
+    next: &'a TileSnapshot,
     tiles: Vec<(TileKey, bool)>,
 }
 
-impl<'a> CpuSnapshotAdoption<'a> {
-    fn new(cache: &'a mut BTreeMap<TileKey, Vec<u8>>, snapshot: &'a TileSnapshot) -> Self {
-        let keys: BTreeSet<_> = cache
-            .keys()
-            .copied()
-            .chain(snapshot.iter().map(|(key, _)| key))
-            .collect();
+impl<'a> SnapshotAdoption<'a> {
+    fn new(current: &'a mut TileSnapshot, next: &'a TileSnapshot) -> Self {
+        let keys: BTreeSet<_> = current.keys().chain(next.keys()).collect();
         let tiles = keys
             .into_iter()
             .map(|key| {
-                let changed = cache.get(&key).map(Vec::as_slice)
-                    != snapshot.get(key).map(nyatidraw_tiles::TileObject::pixels);
-                (key, changed)
+                let hash = |snapshot: &TileSnapshot| {
+                    snapshot.get(key).map(nyatidraw_tiles::TileObject::hash)
+                };
+                (key, hash(current) != hash(next))
             })
             .collect();
         Self {
-            cache,
-            snapshot,
+            current,
+            next,
             tiles,
         }
     }
@@ -4355,18 +4321,7 @@ impl<'a> CpuSnapshotAdoption<'a> {
 
     fn apply(self) {
         let _timing = Span::new(Stage::HistoryCpuSnapshot);
-        for (key, changed) in self.tiles {
-            if !changed {
-                continue;
-            }
-            if let Some(tile) = self.snapshot.get(key) {
-                // Reuse surviving allocations; a new key starts with an empty Vec.
-                tile.pixels().clone_into(self.cache.entry(key).or_default());
-            } else {
-                // Undo to an empty layer must not retain deleted artwork.
-                self.cache.remove(&key);
-            }
-        }
+        *self.current = self.next.clone();
     }
 }
 
@@ -4501,6 +4456,9 @@ fn input_probe_sample(sequence: u64, phase: PointerPhase) -> StylusSample {
 // discontinuity/fatal/shutdown lifecycle flags; it is not another lifecycle state.
 #[allow(clippy::struct_excessive_bools)]
 struct StrokePipeline {
+    #[cfg(test)]
+    headless_fixture: bool,
+    sealed_in_drain: usize,
     /// Native-only pending Begin and one latest target; no sample enters UI.
     transform_starting: bool,
     transform_paste: bool,
@@ -4580,9 +4538,19 @@ impl StrokeDrain {
 }
 
 impl StrokePipeline {
+    #[cfg(test)]
+    fn fixture(live_ink: LiveInkBridge, worker: MaterializationWorker) -> Self {
+        let mut pipeline = Self::new(live_ink, worker);
+        pipeline.headless_fixture = true;
+        pipeline
+    }
+
     fn new(live_ink: LiveInkBridge, materializer: MaterializationWorker) -> Self {
         let materialization_backlog_capacity = live_ink.maximum_drain_len();
         Self {
+            #[cfg(test)]
+            headless_fixture: false,
+            sealed_in_drain: 0,
             live_ink,
             transform_starting: false,
             transform_paste: false,
@@ -4848,7 +4816,7 @@ impl StrokePipeline {
             for mut sample in evaluated.as_slice().iter().copied() {
                 match sample.phase {
                     PointerPhase::Begin => {
-                        if self.pending_materializations.len()
+                        if self.pending_materializations.len() + self.sealed_in_drain
                             >= self.materialization_backlog_capacity
                         {
                             self.live_ink.publish_workspace_error(
@@ -4942,8 +4910,7 @@ impl StrokePipeline {
                             alpha_locked: self.selected_layer_alpha_locked,
                             mask: self.selected_mask,
                             mask_color: color,
-                            mask_selection: self.selection.clone(),
-                            wet: wet_mode.map(|mode| (mode, self.closed_strokes)),
+                            wet: wet_mode,
                         });
                         append_gpu_dabs(&mut self.gpu_ops, generation, &mut self.scratch_dabs);
                         self.active = Some(LiveStroke {
@@ -5106,14 +5073,11 @@ impl StrokePipeline {
                                     self.closed_strokes,
                                 );
                             } else {
-                                self.gpu_ops.push(GpuStrokeOp::Finish {
-                                    generation: active.generation,
-                                    disposition: LiveStrokeDisposition::Commit,
-                                });
                                 let request = ClosedStrokeRequest {
+                                    result: None,
                                     mouse_grid_view: active
                                         .mouse_grid_view
-                                        .filter(|_| admitted.legacy_mouse_end),
+                                        .filter(|_| admitted.integer_mouse_end),
                                     mask: active.mask,
                                     wet: active.wet_work.map(|(mode, _)| mode),
                                     ordinal: self.closed_strokes,
@@ -5128,7 +5092,7 @@ impl StrokePipeline {
                                     end_timestamp_ns: sample.timestamp_ns,
                                     enqueued_at: Instant::now(),
                                 };
-                                self.queue_closed_stroke(request);
+                                self.submit_seal(request);
                                 artwork_closed = true;
                             }
                         } else {
@@ -5419,9 +5383,10 @@ impl StrokePipeline {
             );
             return;
         }
-        self.scratch_dabs.clear();
+        append_gpu_dabs(&mut self.gpu_ops, active.generation, &mut self.scratch_dabs);
         self.closed_strokes = self.closed_strokes.saturating_add(1);
         let request = ClosedStrokeRequest {
+            result: None,
             // Without a physical Up the input source is not yet sealed.
             mouse_grid_view: None,
             mask: active.mask,
@@ -5438,7 +5403,26 @@ impl StrokePipeline {
             end_timestamp_ns: end.timestamp_ns,
             enqueued_at: Instant::now(),
         };
-        self.enqueue_shutdown_stroke(request, sequence - 1);
+        self.submit_seal(request);
+    }
+
+    fn submit_seal(&mut self, request: ClosedStrokeRequest) {
+        #[cfg(test)]
+        if self.headless_fixture {
+            self.submit_to_writer(request);
+            return;
+        }
+        self.sealed_in_drain += 1;
+        self.gpu_ops.push(GpuStrokeOp::Seal(Box::new(request)));
+    }
+
+    fn submit_to_writer(&mut self, request: ClosedStrokeRequest) {
+        if self.shutdown_prepared {
+            let sequence = request.recorded.last_sample_sequence.saturating_sub(1);
+            self.enqueue_shutdown_stroke(request, sequence);
+        } else {
+            self.queue_closed_stroke(request);
+        }
     }
 
     fn enqueue_shutdown_stroke(&mut self, request: ClosedStrokeRequest, last_sequence: u64) {
@@ -5519,6 +5503,7 @@ impl Drop for ActiveCanvas {
             && self.stroke.selected_mask.is_none();
         self.stroke.drawing = self.drawing;
         self.stroke.prepare_shutdown();
+        self.execute_gpu_ops(0);
         // Temporary sampling changes UI color only. A transparent read cannot
         // become a closing artwork failure, and has nothing durable to flush.
         if let Some(sequence) = self.stroke.completed_temporary_picker.take() {
@@ -5612,11 +5597,11 @@ struct LiveStroke {
 }
 
 enum GpuStrokeOp {
+    Seal(Box<ClosedStrokeRequest>),
     Replace {
-        wet: Option<(wet::Mode, u64)>,
+        wet: Option<wet::Mode>,
         mask: Option<nyatidraw_document::LayerMask>,
         mask_color: StrokeColor,
-        mask_selection: Option<Arc<nyatidraw_paint_cpu::SelectionMask>>,
         generation: u64,
         layer: LayerId,
         color: [f32; 4],
@@ -5670,6 +5655,7 @@ impl LiveStroke {
 }
 
 struct ClosedStrokeRequest {
+    result: Option<Box<ink::RenderedInk>>,
     mouse_grid_view: Option<ViewportTransform>,
     wet: Option<wet::Mode>,
     mask: Option<nyatidraw_document::LayerMask>,
@@ -5767,7 +5753,6 @@ use nyatidraw_editor::layer_edit::LayerPixelChange;
     reason = "Keep closed strokes inline in the bounded writer queue"
 )]
 enum WorkerRequest {
-    MovePreview(artwork_move::Request),
     FrameThumbnail {
         request: nyatidraw_editor_ui::preview::FrameThumbnailRequest,
         reply: SyncSender<frame_previews::Result>,
@@ -5834,6 +5819,7 @@ enum ArtworkOutcome {
 }
 
 struct ArtworkJob {
+    move_offset: Option<[i32; 2]>,
     color_adjustment: Option<nyatidraw_api::ColorAdjustmentCommand>,
     transform: Option<nyatidraw_api::TransformCommand>,
     transform_cpu_fallback: bool,
@@ -6054,7 +6040,7 @@ fn publish_frame_previews(
     canvas: CanvasSpec,
     generation: u64,
 ) {
-    publish_navigator_frame(live_ink, tiles, tree, canvas);
+    live_ink.invalidate_navigator();
     publish_layer_thumbnail_frames(
         live_ink,
         generation,
@@ -6301,7 +6287,7 @@ impl MaterializationWorker {
     }
 
     /// Only the retiring canvas owner may waive display delivery. Closed
-    /// strokes still pass through CPU replay and the immediate transaction.
+    /// strokes still wait for their GPU copy and durable transaction.
     fn retire_display(&self) {
         self.display_retired.store(true, Ordering::Release);
     }
@@ -6349,14 +6335,15 @@ impl Drop for MaterializationWorker {
 }
 
 struct ClosedStrokeCompletion {
-    coverage: Option<TileSnapshot>,
+    snapshot: TileSnapshot,
+    mask: bool,
     ordinal: u64,
     stroke_generation: u64,
-    tiles: Vec<(TileKey, Vec<u8>)>,
+    tiles: Vec<TileKey>,
     history: Option<HistoryProjection>,
 }
 
-/// GPU-only retirement work; its CPU payload and history were already adopted.
+/// Deferred GPU uploads carry no pixels and cannot roll back committed artwork.
 struct DeferredTileUpload {
     ordinal: u64,
     stroke_generation: u64,
@@ -6365,9 +6352,9 @@ struct DeferredTileUpload {
 
 /// Adopt every fresh durable payload, even when a newer GPU preview hides it.
 /// Retire the union of authoritative changes and that generation's GPU-only
-/// tiles (including zero-coverage corners); an absent CPU tile is transparent.
+/// tiles (including zero-coverage corners); an absent tile is transparent.
 fn adopt_materialized_completions(
-    cpu_tiles: &mut BTreeMap<TileKey, Vec<u8>>,
+    committed_tiles: &mut TileSnapshot,
     pending_uploads: &mut Vec<DeferredTileUpload>,
     preview_generations: &BTreeMap<TileKey, u64>,
     completed: impl IntoIterator<Item = ClosedStrokeCompletion>,
@@ -6379,8 +6366,8 @@ fn adopt_materialized_completions(
         }
         let generation = completion.stroke_generation;
         let mut tiles = Vec::with_capacity(completion.tiles.len());
-        for (key, pixels) in completion.tiles {
-            cpu_tiles.insert(key, pixels);
+        *committed_tiles = completion.snapshot;
+        for key in completion.tiles {
             if preview_generations
                 .get(&key)
                 .is_none_or(|&latest| latest < generation)
@@ -6420,7 +6407,7 @@ fn publish_closed_completion(
     let tile_count = completion.tiles.len();
     if display_retired.load(Ordering::Acquire) {
         println!(
-            "live-ink event=closed-tile-completion-retired stroke={ordinal} tiles={tile_count} reason=display-owner-shutdown durable-cpu-authority=true"
+            "live-ink event=closed-tile-completion-retired stroke={ordinal} tiles={tile_count} reason=display-owner-shutdown durable-snapshot=true"
         );
         return true;
     }
@@ -6433,13 +6420,13 @@ fn publish_closed_completion(
             // Shutdown may race the non-blocking send. A retired display
             // cannot turn an otherwise successful commit into a drain failure.
             println!(
-                "live-ink event=closed-tile-completion-retired stroke={ordinal} tiles={tile_count} reason=display-owner-shutdown durable-cpu-authority=true"
+                "live-ink event=closed-tile-completion-retired stroke={ordinal} tiles={tile_count} reason=display-owner-shutdown durable-snapshot=true"
             );
             true
         }
         Err(TrySendError::Full(_)) => {
             eprintln!(
-                "live-ink event=closed-tile-completion-failed stroke={ordinal} tiles={tile_count} reason=completion-queue-full durable-cpu-authority=true worker=fail-stop"
+                "live-ink event=closed-tile-completion-failed stroke={ordinal} tiles={tile_count} reason=completion-queue-full durable-snapshot=true worker=fail-stop"
             );
             live_ink.publish_workspace_error(format!(
                 "Drawing stopped after stroke {ordinal} was saved because its exact tile update could not retire the GPU preview"
@@ -6448,7 +6435,7 @@ fn publish_closed_completion(
         }
         Err(TrySendError::Disconnected(_)) => {
             eprintln!(
-                "live-ink event=closed-tile-completion-failed stroke={ordinal} tiles={tile_count} reason=completion-receiver-disconnected durable-cpu-authority=true worker=fail-stop"
+                "live-ink event=closed-tile-completion-failed stroke={ordinal} tiles={tile_count} reason=completion-receiver-disconnected durable-snapshot=true worker=fail-stop"
             );
             live_ink.publish_workspace_error(format!(
                 "Drawing stopped after stroke {ordinal} was saved because its exact tile update lost its display receiver"
@@ -6536,17 +6523,6 @@ fn materialization_loop(
             WorkerRequest::TransformPose { .. } => {
                 unreachable!("handled before frame tree projection")
             }
-            WorkerRequest::MovePreview(request) => {
-                artwork_move::execute(
-                    request,
-                    &edit_tree,
-                    session.tiles(),
-                    selection.as_ref(),
-                    preview_canvas,
-                );
-                live_ink.request_redraw();
-                continue;
-            }
             WorkerRequest::FrameThumbnail { request, reply } => {
                 let result = frame_previews::render(
                     &request,
@@ -6598,7 +6574,7 @@ fn materialization_loop(
                         live_ink,
                     );
                     let edit_tree = animation_state.edit_tree(&preview_tree);
-                    publish_navigator_frame(live_ink, session.tiles(), &edit_tree, preview_canvas);
+                    live_ink.invalidate_navigator();
                     thumbnail_generation = thumbnail_generation.saturating_add(1);
                     publish_layer_thumbnail_frames(
                         live_ink,
@@ -6654,12 +6630,7 @@ fn materialization_loop(
                 }
                 if result.is_ok() {
                     last_export = None;
-                    publish_navigator_frame(
-                        live_ink,
-                        session.tiles(),
-                        &animation_state.edit_tree(&preview_tree),
-                        preview_canvas,
-                    );
+                    live_ink.invalidate_navigator();
                     thumbnail_generation = thumbnail_generation.saturating_add(1);
                     publish_layer_thumbnail_frames(
                         live_ink,
@@ -6735,12 +6706,7 @@ fn materialization_loop(
                     if let Ok(outcome) = &result
                         && outcome.committed
                     {
-                        publish_navigator_frame(
-                            live_ink,
-                            session.tiles(),
-                            &animation_state.edit_tree(&preview_tree),
-                            preview_canvas,
-                        );
+                        live_ink.invalidate_navigator();
                         thumbnail_generation = thumbnail_generation.saturating_add(1);
                         publish_layer_thumbnail_frames(
                             live_ink,
@@ -6791,12 +6757,7 @@ fn materialization_loop(
                             exit = WorkerExit::FailStop;
                             break;
                         }
-                        publish_navigator_frame(
-                            live_ink,
-                            session.tiles(),
-                            &animation_state.edit_tree(&preview_tree),
-                            preview_canvas,
-                        );
+                        live_ink.invalidate_navigator();
                         thumbnail_generation = thumbnail_generation.saturating_add(1);
                         publish_layer_thumbnail_frames(
                             live_ink,
@@ -6838,12 +6799,7 @@ fn materialization_loop(
                         if let Some(canvas) = outcome.canvas {
                             preview_canvas = canvas;
                         }
-                        publish_navigator_frame(
-                            live_ink,
-                            session.tiles(),
-                            &animation_state.edit_tree(&preview_tree),
-                            preview_canvas,
-                        );
+                        live_ink.invalidate_navigator();
                         thumbnail_generation = thumbnail_generation.saturating_add(1);
                         publish_layer_thumbnail_frames(
                             live_ink,
@@ -7081,12 +7037,7 @@ fn materialization_loop(
                 } else if let Err(EditFailure::Rejected(error)) = &result {
                     eprintln!("native-canvas event=history-move-rejected error={error}");
                 } else {
-                    publish_navigator_frame(
-                        live_ink,
-                        session.tiles(),
-                        &animation_state.edit_tree(&preview_tree),
-                        preview_canvas,
-                    );
+                    live_ink.invalidate_navigator();
                     thumbnail_generation = thumbnail_generation.saturating_add(1);
                     publish_layer_thumbnail_frames(
                         live_ink,
@@ -7135,31 +7086,12 @@ fn materialization_loop(
                     let next = next_id
                         .checked_add(1)
                         .ok_or("project identifier space exhausted")?;
-                    let kept: BTreeSet<_> = raster_layer_ids(&tree).into_iter().collect();
-                    let removed: BTreeSet<_> = raster_layer_ids(&preview_tree)
-                        .into_iter()
-                        .filter(|id| !kept.contains(id))
-                        .collect();
-                    let mut after = if removed.is_empty() {
-                        session.tiles().clone()
-                    } else {
-                        session
-                            .tiles()
-                            .with_replacements(
-                                session
-                                    .tiles()
-                                    .iter()
-                                    .filter(|(key, _)| removed.contains(&key.layer))
-                                    .map(|(key, _)| (key, vec![0; TILE_BYTE_LEN])),
-                            )
-                            .map_err(|error| format!("subtree tiles: {error:?}"))?
-                    };
+                    let mut after =
+                        nyatidraw_editor::layer_edit::retain_layer_tiles(session.tiles(), &tree);
                     if let Some(change) = pixel_change {
                         after =
                             change.apply_to_tree(&after, preview_canvas, &preview_tree, &tree)?;
                     }
-                    after = nyatidraw_paint_cpu::retain_owned_masks(&after, &tree)
-                        .map_err(|error| format!("retained masks: {error:?}"))?;
                     let batch = session
                         .prepare_structural_change(
                             SnapshotId(next_id),
@@ -7205,12 +7137,7 @@ fn materialization_loop(
                         "Layer change could not be saved: {error}"
                     ));
                 } else {
-                    publish_navigator_frame(
-                        live_ink,
-                        session.tiles(),
-                        &animation_state.edit_tree(&preview_tree),
-                        preview_canvas,
-                    );
+                    live_ink.invalidate_navigator();
                     thumbnail_generation = thumbnail_generation.saturating_add(1);
                     publish_layer_thumbnail_frames(
                         live_ink,
@@ -7243,10 +7170,17 @@ fn materialization_loop(
         let started_at = Instant::now();
         if request.mask.is_some() || request.wet.is_some() {
             let result = if let Some(mode) = request.wet {
-                wet::commit_stroke(mode, &request, &edit_tree, &mut session, &mut next_id, db)
+                wet::commit_stroke(
+                    mode,
+                    &mut request,
+                    &edit_tree,
+                    &mut session,
+                    &mut next_id,
+                    db,
+                )
             } else {
                 masks::commit_stroke(
-                    &request,
+                    &mut request,
                     &preview_tree,
                     &edit_tree,
                     &mut session,
@@ -7257,7 +7191,7 @@ fn materialization_loop(
             let keep_running = match result {
                 Ok(completion) => {
                     last_export = None;
-                    publish_navigator_frame(live_ink, session.tiles(), &edit_tree, preview_canvas);
+                    live_ink.invalidate_navigator();
                     thumbnail_generation = thumbnail_generation.saturating_add(1);
                     publish_layer_thumbnail_frames(
                         live_ink,
@@ -7299,37 +7233,10 @@ fn materialization_loop(
         let queue_wait_micros = started_at.duration_since(request.enqueued_at).as_micros();
         let snapshot_id = SnapshotId(next_id);
         let replay_timing = Span::new(Stage::Replay);
-        if let Some(view) = request.mouse_grid_view {
-            mouse_grid::refine(view, &request.brush.preset, &mut request.samples);
-        }
-        let result = session.prepare_round_stroke_with_options(
-            snapshot_id,
-            HistoryNodeId(next_id),
-            request.end_timestamp_ns,
-            request.layer,
-            request.brush,
-            request.recorded,
-            request.color,
-            request.samples,
-            request.selection,
-            request.alpha_locked,
-        );
+        let result = request.prepare(&session, snapshot_id, HistoryNodeId(next_id));
         drop(replay_timing);
         let keep_running = match result {
             Ok(batch) => {
-                let closed_tiles = batch
-                    .materialized
-                    .changed_tiles
-                    .iter()
-                    .map(|(key, _)| {
-                        let pixels = batch
-                            .materialized
-                            .after
-                            .get(*key)
-                            .map_or_else(|| vec![0; TILE_BYTE_LEN], |tile| tile.pixels().to_vec());
-                        (*key, pixels)
-                    })
-                    .collect();
                 let commit_timing = Span::new(Stage::Commit);
                 let durable_result = match sink {
                     ProjectSink::UntitledRecovery { db, .. }
@@ -7345,12 +7252,7 @@ fn materialization_loop(
                 drop(commit_timing);
                 match durable_result {
                     Ok(()) => {
-                        publish_navigator_frame(
-                            live_ink,
-                            session.tiles(),
-                            &animation_state.edit_tree(&preview_tree),
-                            preview_canvas,
-                        );
+                        live_ink.invalidate_navigator();
                         let changed_thumbnail_layers: BTreeSet<_> = batch
                             .materialized
                             .changed_tiles
@@ -7388,10 +7290,16 @@ fn materialization_loop(
                             display_retired,
                             live_ink,
                             ClosedStrokeCompletion {
-                                coverage: None,
+                                snapshot: batch.materialized.after.clone(),
+                                mask: false,
                                 ordinal: request.ordinal,
                                 stroke_generation: request.stroke_generation,
-                                tiles: closed_tiles,
+                                tiles: batch
+                                    .materialized
+                                    .changed_tiles
+                                    .iter()
+                                    .map(|(key, _)| *key)
+                                    .collect(),
                                 history: Some(session.history_projection()),
                             },
                         );
@@ -7433,7 +7341,8 @@ fn materialization_loop(
                     display_retired,
                     live_ink,
                     ClosedStrokeCompletion {
-                        coverage: None,
+                        snapshot: session.tiles().clone(),
+                        mask: false,
                         ordinal: request.ordinal,
                         stroke_generation: request.stroke_generation,
                         tiles: Vec::new(),
@@ -7443,7 +7352,7 @@ fn materialization_loop(
             }
             Err(error) => {
                 eprintln!(
-                    "live-ink event=stroke-materialization-failed source=native-input stroke={} stage=cpu-replay error={error:?} worker=fail-stop",
+                    "live-ink event=stroke-materialization-failed source=native-input stroke={} stage=ink-readback error={error:?} worker=fail-stop",
                     request.ordinal,
                 );
                 live_ink.publish_workspace_error(format!(
@@ -7480,34 +7389,6 @@ fn materialization_loop(
     exit
 }
 
-fn publish_navigator_frame(
-    live_ink: &LiveInkBridge,
-    tiles: &TileSnapshot,
-    tree: &LayerTree,
-    canvas: CanvasSpec,
-) {
-    live_ink.invalidate_frame_thumbnails();
-    let _timing = Span::new(Stage::Navigator);
-    let frame = render_page_preview_rgba8(
-        tiles,
-        tree,
-        canvas,
-        NAVIGATOR_MAX_WIDTH,
-        NAVIGATOR_MAX_HEIGHT,
-    )
-    .map_err(|error| format!("navigator-preview-render:{error:?}"))
-    .and_then(|surface| navigator_frame(tiles.root().id, &surface));
-    match frame {
-        Ok(frame) => live_ink.publish_navigator_frame(frame),
-        Err(error) => eprintln!(
-            "native-canvas event=navigator-preview-skipped error={error} prior-frame-retained=true"
-        ),
-    }
-}
-
-/// Publishes only the raster rows whose durable source pixels changed. The
-/// CPU renderer samples the finite page directly; it never flattens the full
-/// page or asks the GPU/UI path for image data.
 fn publish_layer_thumbnail_frames(
     live_ink: &LiveInkBridge,
     generation: u64,
@@ -7521,28 +7402,8 @@ fn publish_layer_thumbnail_frames(
         .into_iter()
         .take(MAX_LAYER_THUMBNAILS)
         .filter_map(|layer| {
-            render_cropped_raster_preview_rgba8(
-                tiles,
-                layer,
-                canvas,
-                LAYER_THUMBNAIL_MAX_WIDTH,
-                LAYER_THUMBNAIL_MAX_HEIGHT,
-            )
-            .map_err(|error| format!("layer-thumbnail-render:{error:?}"))
-            .and_then(|(surface, region)| {
-                let mut frame = layer_thumbnail_frame(layer, &surface)?;
-                if let Some(mask) = tree.raster(layer).and_then(|node| node.mask) {
-                    frame.mask = Some(Arc::new(crate::preview::mask_thumbnail_frame(
-                        mask.id,
-                        mask.default_coverage,
-                        tiles,
-                        canvas,
-                        [frame.width, frame.height],
-                        region,
-                    )?));
-                }
-                Ok(frame)
-            })
+            let mask=tree.raster(layer).and_then(|node| node.mask).map(|mask| (mask.id,mask.default_coverage));
+            layer_thumbnail_frame(layer, tiles, canvas, mask)
             .map_err(|error| {
                 eprintln!(
                     "native-canvas event=layer-thumbnail-skipped layer={} generation={} error={} prior-frame-retained=true",
@@ -7866,7 +7727,7 @@ mod tests {
                 x: -1,
                 y: 2,
             };
-            let mut cpu = BTreeMap::from([(key, vec![1; TILE_BYTE_LEN])]);
+            let mut cpu = TileSnapshot::from_tiles([(key, vec![1; TILE_BYTE_LEN])]).unwrap();
             let mut pending = vec![DeferredTileUpload {
                 ordinal: 1,
                 stroke_generation: 1,
@@ -7879,12 +7740,19 @@ mod tests {
             let fresh = (2..2 + fresh_count).map(|generation| {
                 let mut history = HistoryProjection::initial();
                 history.has_older_entries = generation == 3;
-                let mut tiles = vec![(key, vec![u8::try_from(generation).unwrap(); TILE_BYTE_LEN])];
-                if generation == 2 {
-                    tiles.push((superseded, vec![9; TILE_BYTE_LEN]));
-                }
+                let tiles = if generation == 2 {
+                    vec![key, superseded]
+                } else {
+                    vec![key]
+                };
+                let snapshot = TileSnapshot::from_tiles([
+                    (key, vec![u8::try_from(generation).unwrap(); TILE_BYTE_LEN]),
+                    (superseded, vec![9; TILE_BYTE_LEN]),
+                ])
+                .unwrap();
                 ClosedStrokeCompletion {
-                    coverage: None,
+                    snapshot,
+                    mask: false,
                     ordinal: generation,
                     stroke_generation: generation,
                     tiles,
@@ -7897,14 +7765,17 @@ mod tests {
                 let mut retire = pending[1].tiles.clone();
                 retire.sort_unstable();
                 assert_eq!(retire, [preview_only, key]);
-                assert!(!cpu.contains_key(&preview_only));
-                assert_eq!(cpu[&superseded], vec![9; TILE_BYTE_LEN]);
+                assert!(cpu.get(preview_only).is_none());
+                assert_eq!(
+                    cpu.get(superseded).unwrap().pixels(),
+                    vec![9; TILE_BYTE_LEN]
+                );
                 if fresh_count == 2 {
                     assert!(pending[2].tiles.contains(&superseded));
                 }
             }
             assert_eq!(
-                cpu[&key],
+                cpu.get(key).unwrap().pixels(),
                 vec![u8::try_from(1 + fresh_count).unwrap(); TILE_BYTE_LEN]
             );
             assert_eq!(
@@ -7950,7 +7821,7 @@ mod tests {
         )
         .unwrap();
         enqueue_synthetic_durability_probe(&live_ink).unwrap();
-        drop(StrokePipeline::new(live_ink.clone(), bootstrap.worker));
+        drop(StrokePipeline::fixture(live_ink.clone(), bootstrap.worker));
         assert!(!live_ink.workspace_failed());
         let (database, owner, _) = ProjectDb::open_owned(&source, || Ok(())).unwrap();
         let reopened = database.load_reopened().unwrap().unwrap();
@@ -7993,11 +7864,11 @@ mod tests {
     }
 
     #[test]
-    fn cpu_snapshot_adoption_cannot_retain_deleted_artwork_or_lose_restored_layers() {
+    fn snapshot_adoption_cannot_retain_deleted_artwork_or_lose_restored_layers() {
         let signed = TileKey::from_pixel(LayerId(1), 128, -129, -1);
         let retained = TileKey::from_pixel(LayerId(2), 128, 0, 0);
         let restored = TileKey::from_pixel(LayerId(3), 128, 129, 129);
-        let mut cache = BTreeMap::new();
+        let mut cache = TileSnapshot::empty();
         // Add, modify/retain/remove, restore a removed layer, then undo all ink.
         for (entries, changed_keys, all_keys) in [
             (
@@ -8022,7 +7893,7 @@ mod tests {
                 .map(|(key, value)| (key, vec![value; TILE_BYTE_LEN]))
                 .collect();
             let snapshot = TileSnapshot::from_tiles(expected.clone()).unwrap();
-            let adoption = CpuSnapshotAdoption::new(&mut cache, &snapshot);
+            let adoption = SnapshotAdoption::new(&mut cache, &snapshot);
             assert_eq!(
                 adoption.upload_keys(false).collect::<Vec<_>>(),
                 changed_keys,
@@ -8035,7 +7906,7 @@ mod tests {
             );
             adoption.apply();
             assert_eq!(
-                cache, expected,
+                cache, snapshot,
                 "renderer cache must equal all authoritative pixels"
             );
         }
@@ -8107,7 +7978,7 @@ mod tests {
             &ProjectLocation::UntitledRecovery(path.clone()),
         )
         .unwrap();
-        let mut pipeline = StrokePipeline::new(ink.clone(), bootstrap.worker);
+        let mut pipeline = StrokePipeline::fixture(ink.clone(), bootstrap.worker);
         let mut drawing = pipeline.drawing;
         let mut sequence = 0;
         for (mode, from, to) in [
@@ -8191,7 +8062,7 @@ mod tests {
                 &ProjectLocation::UntitledRecovery(path.clone()),
             )
             .unwrap();
-            let mut pipeline = StrokePipeline::new(ink.clone(), bootstrap.worker);
+            let mut pipeline = StrokePipeline::fixture(ink.clone(), bootstrap.worker);
             let mut drawing = pipeline.drawing;
             drawing.select_tool(DrawingTool::Pen);
             drawing.brush_settings.size_pressure = true;
@@ -8263,7 +8134,7 @@ mod tests {
                 &ProjectLocation::UntitledRecovery(path.clone()),
             )
             .unwrap();
-            let mut pipeline = StrokePipeline::new(ink.clone(), bootstrap.worker);
+            let mut pipeline = StrokePipeline::fixture(ink.clone(), bootstrap.worker);
             let mut drawing = pipeline.drawing;
             drawing.select_tool(tool);
             drawing.color = if tool == DrawingTool::Pencil {
@@ -8358,7 +8229,7 @@ mod tests {
                 &ProjectLocation::UntitledRecovery(path.clone()),
             )
             .unwrap();
-            let mut pipeline = StrokePipeline::new(ink.clone(), bootstrap.worker);
+            let mut pipeline = StrokePipeline::fixture(ink.clone(), bootstrap.worker);
             pipeline.selected_layer_locked = locked;
             let original = pipeline.drawing;
             ink.push_native_input(
@@ -8447,7 +8318,7 @@ mod tests {
             &ProjectLocation::UntitledRecovery(path.clone()),
         )
         .unwrap();
-        let mut pipeline = StrokePipeline::new(ink.clone(), bootstrap.worker);
+        let mut pipeline = StrokePipeline::fixture(ink.clone(), bootstrap.worker);
         pipeline.selected_layer_locked = true;
         let mut sequence = 0;
         for tool in [
@@ -9552,7 +9423,7 @@ mod tests {
             &ProjectLocation::UntitledRecovery(path.clone()),
         )
         .unwrap();
-        let mut pipeline = StrokePipeline::new(live_ink.clone(), bootstrap.worker);
+        let mut pipeline = StrokePipeline::fixture(live_ink.clone(), bootstrap.worker);
         let mut drawing = pipeline.drawing;
         drawing.brush_settings.smoothing = 100;
         live_ink.push(received[0]).unwrap();
@@ -9594,7 +9465,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             live_dabs, replay_dabs,
-            "GPU command stream and durable CPU replay use identical evaluated positions"
+            "GPU command stream and recorded samples use identical evaluated positions"
         );
         let root = format!("{:?}", reopened.current_tiles().root());
         let page = flatten_layer_tree_rgba8(
@@ -9659,6 +9530,7 @@ mod tests {
         let recorded = evaluator.end(stroke, &mut dabs);
         let batch = session
             .prepare_round_stroke(
+                &nyatidraw_paint_gpu::HeadlessInk,
                 SnapshotId(next_id),
                 HistoryNodeId(next_id),
                 end.timestamp_ns,
@@ -9724,12 +9596,8 @@ mod tests {
         canvas: CanvasSpec,
         path: &std::path::Path,
     ) {
-        let cpu_tiles = tiles
-            .iter()
-            .map(|(key, tile)| (key, tile.pixels().to_vec()))
-            .collect();
-        let copied_tiles = TileSnapshot::from_tiles(
-            crate::artwork_clipboard::page_tiles(&cpu_tiles, canvas).unwrap(),
+        let copied_tiles = TileSnapshot::from_objects(
+            crate::artwork_clipboard::page_tiles(tiles, canvas).unwrap(),
         )
         .unwrap();
         let mut clipboard = crate::artwork_clipboard::MemoryClipboard {
@@ -9769,7 +9637,8 @@ mod tests {
         let (sender, receiver) = sync_channel(1);
         sender
             .try_send(ClosedStrokeCompletion {
-                coverage: None,
+                snapshot: TileSnapshot::empty(),
+                mask: false,
                 ordinal: 1,
                 stroke_generation: 1,
                 tiles: Vec::new(),
@@ -9782,7 +9651,8 @@ mod tests {
             &AtomicBool::new(false),
             &live_ink,
             ClosedStrokeCompletion {
-                coverage: None,
+                snapshot: TileSnapshot::empty(),
+                mask: false,
                 ordinal: 2,
                 stroke_generation: 2,
                 tiles: Vec::new(),
@@ -9817,7 +9687,7 @@ mod tests {
             .expect("scratch writer starts");
         let pending = Arc::clone(&bootstrap.worker.pending);
         enqueue_synthetic_durability_probe(&live_ink).expect("32 closed strokes fit native lane");
-        drop(StrokePipeline::new(live_ink.clone(), bootstrap.worker));
+        drop(StrokePipeline::fixture(live_ink.clone(), bootstrap.worker));
 
         assert!(
             !live_ink.workspace_failed(),
@@ -9876,7 +9746,7 @@ mod tests {
                 &ProjectLocation::UntitledRecovery(path.clone()),
             )
             .expect("scratch writer");
-            let mut pipeline = StrokePipeline::new(live_ink.clone(), bootstrap.worker);
+            let mut pipeline = StrokePipeline::fixture(live_ink.clone(), bootstrap.worker);
             if matches!(
                 case,
                 "smoothing-invalid" | "smoothed-tail" | "smoothed-cancel"
@@ -9979,7 +9849,7 @@ mod tests {
                 clipboard: crate::artwork_clipboard::PageCopyWorker::default(),
                 live_ink: live_ink.clone(),
             };
-            let mut pipeline = StrokePipeline::new(live_ink.clone(), worker);
+            let mut pipeline = StrokePipeline::fixture(live_ink.clone(), worker);
             pipeline.selected_mask = Some(nyatidraw_document::LayerMask {
                 id: nyatidraw_api::MaskId(3),
                 enabled: true,
@@ -10045,6 +9915,7 @@ mod tests {
             let mut token = begin_round_stroke(&mut evaluator, &LIVE_BRUSH, begin, &mut dabs);
             evaluator.push(&mut token, &[end], &mut dabs);
             ClosedStrokeRequest {
+                result: None,
                 mouse_grid_view: None,
                 mask: None,
                 wet: None,
@@ -10077,7 +9948,7 @@ mod tests {
             clipboard: crate::artwork_clipboard::PageCopyWorker::default(),
             live_ink: live_ink.clone(),
         };
-        let mut pipeline = StrokePipeline::new(live_ink, worker);
+        let mut pipeline = StrokePipeline::fixture(live_ink, worker);
         pipeline.defer_materialization(request(1));
         pipeline.queue_closed_stroke(request(2));
         assert!(
@@ -10162,7 +10033,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let mut pipeline = StrokePipeline::new(ink.clone(), bootstrap.worker);
+            let mut pipeline = StrokePipeline::fixture(ink.clone(), bootstrap.worker);
             let output = directory.join("drawing.png");
             if early_save {
                 let generation = pipeline.materializer.reserve_export().unwrap();
@@ -10409,34 +10280,4 @@ mod hidden_command_acceptance {
         }
         std::fs::remove_file(path).unwrap();
     }
-}
-
-pub(crate) fn display_frame(
-    mut frame: nyatidraw_paint_gpu::Rgba8Readback,
-    encode_srgb: bool,
-) -> image::Frame {
-    // The native present shader samples an opaque linear RGBA8 viewport;
-    // sRGB surfaces encode RGB on write. GPUI wants those display bytes in BGRA.
-    if encode_srgb {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        static ENCODE: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| {
-            std::array::from_fn(|i| {
-                (nyatidraw_tiles::color::linear_to_srgb(f64::from(i as u8) / 255.) * 255.).round()
-                    as u8
-            })
-        });
-        let encode = &*ENCODE;
-        for pixel in frame.pixels.chunks_exact_mut(4) {
-            let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(|c| encode[usize::from(c)]);
-            pixel[..3].copy_from_slice(&[b, g, r]);
-        }
-    } else {
-        for pixel in frame.pixels.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-    }
-    image::Frame::new(
-        image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
-            .expect("GPU readback supplies tightly packed four-channel pixels"),
-    )
 }

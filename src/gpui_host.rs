@@ -1,5 +1,4 @@
-#[cfg(windows)]
-mod backdrop;
+pub(crate) mod backdrop;
 mod close;
 
 use std::{
@@ -11,13 +10,13 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncApp, Bounds, Entity, IntoElement as _, Styled as _,
-    StyledImage as _, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
+    AnyElement, App, AppContext as _, AsyncApp, Bounds, Entity, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, px, size,
 };
 #[cfg(windows)]
 use gpui_kit::{
-    InteractiveElement as _, ParentElement as _, Pixels, StatefulInteractiveElement as _, canvas,
-    div,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels,
+    StatefulInteractiveElement as _, Styled as _, canvas, div,
 };
 use nyatidraw_api::{
     CanvasSpec, EditCommand, EditorCommand, LayerId, ProjectCommand, Revision, TransformCommand,
@@ -134,77 +133,9 @@ struct DesktopHost {
     dialog: rfd::AsyncFileDialog,
     dialog_open: Rc<Cell<bool>>,
     app: AsyncApp,
-    navigator: RefCell<NavigatorImages>,
     palette: PalettePreferences,
     pins: Cell<Pins>,
     legacy_heights: Cell<Option<PanelHeights>>,
-}
-
-#[derive(Default)]
-struct NavigatorImages {
-    epoch: u64,
-    pending: Option<(Arc<str>, Arc<gpui_kit::Image>)>,
-    displayed: Option<(Arc<str>, Arc<gpui_kit::RenderImage>)>,
-}
-
-impl NavigatorImages {
-    fn clear_pending(&mut self, cx: &mut App) {
-        if let Some((_, source)) = self.pending.take() {
-            source.remove_asset(cx);
-        }
-    }
-
-    fn clear_displayed(&mut self, window: &mut Window, cx: &mut App) {
-        if let Some((_, image)) = self.displayed.take() {
-            cx.drop_image(image, Some(window));
-        }
-    }
-
-    fn image(
-        &mut self,
-        uri: Arc<str>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Arc<gpui_kit::RenderImage>> {
-        use base64::Engine as _;
-        if let Some((current, image)) = &self.displayed
-            && current == &uri
-        {
-            let image = image.clone();
-            self.clear_pending(cx);
-            return Some(image);
-        }
-        if self
-            .pending
-            .as_ref()
-            .is_none_or(|(current, _)| current != &uri)
-        {
-            self.clear_pending(cx);
-            let encoded = uri.strip_prefix("data:image/png;base64,")?;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .ok()?;
-            self.pending = Some((
-                uri.clone(),
-                Arc::new(gpui_kit::Image::from_bytes(
-                    gpui_kit::ImageFormat::Png,
-                    bytes,
-                )),
-            ));
-        }
-        if let Some(image) = self
-            .pending
-            .as_ref()?
-            .1
-            .clone()
-            .use_render_image(window, cx)
-        {
-            self.clear_displayed(window, cx);
-            self.displayed = Some((uri, image));
-            self.clear_pending(cx);
-        }
-        self.displayed.as_ref().map(|(_, image)| image.clone())
-    }
 }
 
 impl DesktopHost {
@@ -257,7 +188,6 @@ impl DesktopHost {
             dialog_open: Rc::default(),
             app: cx.to_async(),
             link: RefCell::default(),
-            navigator: RefCell::default(),
             palette,
             pins: Cell::new(pins),
         })
@@ -547,11 +477,20 @@ impl EditorHost for DesktopHost {
         Some(button.into_any_element())
     }
 
-    fn brush_preview(&self, projection: &UiProjection) -> Result<Arc<str>, String> {
-        nyatidraw_editor_ui::brush_preview::render(
+    fn brush_preview(
+        &self,
+        projection: &UiProjection,
+        cx: &mut App,
+    ) -> Option<nyatidraw_editor_gpui::PreviewTask> {
+        let device = self.ink.sample_device()?;
+        let sample = nyatidraw_editor_ui::brush_preview::prepare(
             crate::native_canvas::preset_for_ui_preview(projection),
             projection,
             self.ink.pressure_preset(),
+        );
+        Some(
+            cx.background_executor()
+                .spawn(async move { device.render(&sample) }),
         )
     }
     fn recent_projects(&self) -> Vec<String> {
@@ -611,9 +550,6 @@ impl EditorHost for DesktopHost {
         self.ink.set_workspace_appearance(native);
         #[cfg(windows)]
         self.backdrop.borrow_mut().invalidate();
-    }
-    fn menus_over_live_canvas(&self) -> bool {
-        cfg!(unix)
     }
     fn canvas_edge_limit(&self) -> Option<u32> {
         Some(wgpu::Limits::default().max_texture_dimension_2d)
@@ -850,22 +786,23 @@ impl EditorHost for DesktopHost {
             .map(|viewport| viewport.quad_page_10k)
     }
 
-    fn navigator_preview(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
-        let mut cache = self.navigator.borrow_mut();
-        let epoch = self.ink.project_epoch();
-        let frame = self.ink.navigator_snapshot().frame;
-        if cache.epoch != epoch || frame.is_none() {
-            cache.clear_pending(cx);
-            cache.clear_displayed(window, cx);
-            cache.epoch = epoch;
-        }
-        let image = cache.image(frame?.data_uri.clone(), window, cx)?;
-        Some(
-            gpui_kit::img(image)
-                .size_full()
-                .object_fit(gpui_kit::ObjectFit::Contain)
-                .into_any_element(),
-        )
+    fn navigator_revision(&self) -> Option<(u64, u64)> {
+        let revision = self.ink.navigator_snapshot().revision;
+        (revision != 0).then(|| (self.ink.project_epoch(), revision))
+    }
+
+    fn panel_preview(
+        &self,
+        sample: nyatidraw_api::PanelSample,
+        cx: &mut App,
+    ) -> Option<nyatidraw_editor_gpui::PreviewTask> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.ink.request_panel(sample, tx);
+        Some(cx.background_executor().spawn(async move {
+            let plane = rx.recv().await.map_err(|e| e.to_string())??;
+            let result = plane.resolve().map_err(|e| format!("{e:?}"))?;
+            Ok((result.width, result.height, result.pixels))
+        }))
     }
 
     fn file_action(&self, action: FileAction) -> Result<(), String> {

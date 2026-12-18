@@ -1,4 +1,4 @@
-use super::{CpuCanvas, PremultipliedRgba8};
+use crate::{GpuRoundDabPainter, HeadlessInk};
 use nyatidraw_brush::{
     ArtistTip, BrushEvaluator, BrushPreset, BrushPresetId, BrushSnapshot, PencilKind,
     ROUND_BRUSH_ENGINE_VERSION, ROUND_BRUSH_PRESET_SCHEMA_VERSION, RoundBrushEvaluator,
@@ -37,9 +37,20 @@ fn render(preset: BrushPreset, samples: &[StylusSample]) -> Vec<u8> {
         dabs, replay,
         "saved and differently batched input must agree"
     );
-    let mut canvas = CpuCanvas::new(32, 32);
-    canvas.apply_dabs(&dabs, PremultipliedRgba8::new(0, 0, 0, 255));
-    canvas.pixels_rgba8_premultiplied().to_vec()
+    thread_local! {
+        static PAINTER:std::cell::RefCell<GpuRoundDabPainter> = {
+            let gpu = HeadlessInk::renderer().unwrap();
+            std::cell::RefCell::new(GpuRoundDabPainter::new(&gpu.device,&gpu.queue,[0.,0.,0.,1.]))
+        };
+    }
+    PAINTER.with_borrow_mut(|painter| {
+        let target = painter.create_working_tile(32, 32);
+        painter.apply(&target, &dabs);
+        target
+            .readback_rgba8(&painter.device, &painter.queue)
+            .unwrap()
+            .pixels
+    })
 }
 
 fn has_ink(pixels: &[u8]) -> bool {

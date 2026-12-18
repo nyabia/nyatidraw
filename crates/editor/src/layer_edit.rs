@@ -2,7 +2,8 @@ use nyatidraw_api::{
     CanvasSpec, CommandRejectReason, ContentRootId, GroupId, LayerCommand, LayerId,
 };
 use nyatidraw_document::{GroupNode, LayerNode, LayerTree, LayerTreeNode};
-use nyatidraw_tiles::{TILE_BYTE_LEN, TILE_EDGE, TileKey, TileSnapshot};
+use nyatidraw_tiles::{TILE_BYTE_LEN, TILE_EDGE, TileKey, TileObject, TileSnapshot};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct PreparedLayerEdit {
     pub tree: LayerTree,
@@ -262,31 +263,43 @@ fn next_default_node_name(tree: &LayerTree, group_name: bool) -> String {
     }
 }
 
+#[must_use]
+pub fn retain_layer_tiles(tiles: &TileSnapshot, tree: &LayerTree) -> TileSnapshot {
+    let layers: BTreeSet<_> = raster_layer_ids(tree).into_iter().collect();
+    let masks = tree.mask_ids();
+    tiles.filtered_planes(
+        |layer| layers.contains(&layer),
+        |mask| masks.contains(&mask),
+    )
+}
+
 /// # Panics
 /// Panics if generated fixed-size tiles violate the canonical tile invariant.
 #[must_use]
 pub fn opaque_white_layer_tiles(canvas: CanvasSpec, layer: LayerId) -> TileSnapshot {
     let columns = canvas.width_px.div_ceil(TILE_EDGE);
     let rows = canvas.height_px.div_ceil(TILE_EDGE);
-    TileSnapshot::from_tiles((0..rows).flat_map(|y| {
-        (0..columns).map(move |x| {
+    let mut templates = BTreeMap::new();
+    let keys = (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y)));
+    TileSnapshot::from_objects(keys.map(|(x, y)| {
+        let width = (canvas.width_px - x * TILE_EDGE).min(TILE_EDGE) as usize;
+        let height = (canvas.height_px - y * TILE_EDGE).min(TILE_EDGE) as usize;
+        let tile = templates.entry((width, height)).or_insert_with(|| {
             let mut pixels = vec![0; TILE_BYTE_LEN];
-            let width = (canvas.width_px - x * TILE_EDGE).min(TILE_EDGE) as usize;
-            let height = (canvas.height_px - y * TILE_EDGE).min(TILE_EDGE) as usize;
-            for row in 0..height {
-                let start = row * TILE_EDGE as usize * 4;
-                pixels[start..start + width * 4].fill(u8::MAX);
+            for row in pixels.chunks_exact_mut(TILE_EDGE as usize * 4).take(height) {
+                row[..width * 4].fill(u8::MAX);
             }
-            (
-                TileKey {
-                    layer,
-                    mip: 0,
-                    x: i32::try_from(x).expect("document tile column fits i32"),
-                    y: i32::try_from(y).expect("document tile row fits i32"),
-                },
-                pixels,
-            )
-        })
+            TileObject::new(pixels).expect("fixed-size white tile")
+        });
+        (
+            TileKey {
+                layer,
+                mip: 0,
+                x: i32::try_from(x).expect("document tile column fits i32"),
+                y: i32::try_from(y).expect("document tile row fits i32"),
+            },
+            tile.clone(),
+        )
     }))
     .expect("white raster tiles are canonical")
 }
@@ -380,13 +393,18 @@ impl LayerPixelChange {
     /// Rejects occupied duplicate destinations or invalid tile replacements.
     pub fn apply(self, tiles: &TileSnapshot, canvas: CanvasSpec) -> Result<TileSnapshot, String> {
         match self {
-            Self::White(layer) => tiles
-                .with_replacements(
-                    opaque_white_layer_tiles(canvas, layer)
+            Self::White(layer) => {
+                let white = opaque_white_layer_tiles(canvas, layer);
+                TileSnapshot::from_planes(
+                    tiles
                         .iter()
-                        .map(|(key, tile)| (key, tile.pixels().to_vec())),
+                        .filter(|(key, _)| white.get(*key).is_none())
+                        .chain(white.iter())
+                        .map(|(key, tile)| (key, tile.clone())),
+                    tiles.coverage_iter().map(|(key, tile)| (key, tile.clone())),
                 )
-                .map_err(|error| format!("background tiles: {error:?}")),
+                .map_err(|error| format!("background tiles: {error:?}"))
+            }
             Self::Duplicate {
                 source,
                 destination,

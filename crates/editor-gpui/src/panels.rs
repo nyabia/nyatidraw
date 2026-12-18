@@ -28,7 +28,6 @@ fn icon(name: IconName) -> Svg {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Thumbnail {
-    Brush,
     Layer(LayerId),
     Mask(MaskId),
     Frame(FrameId),
@@ -290,7 +289,7 @@ pub(crate) struct PanelState {
     pub(super) input_error: Option<String>,
     pub(super) dock_height: Option<Pixels>,
     pub(super) expanded_dock: Option<PanelKind>,
-    thumbnails: BTreeMap<Thumbnail, (Arc<str>, Arc<RenderImage>)>,
+    thumbnails: BTreeMap<Thumbnail, (Arc<nyatidraw_tiles::FlattenedRgba8>, Arc<RenderImage>)>,
     frames_collapsed: bool,
     timeline_fps: bool,
     timeline_default_ms: Option<u32>,
@@ -303,8 +302,24 @@ pub(crate) struct PanelState {
     frames_focus: Option<FocusHandle>,
     last_frame: Option<FrameId>,
     requested: Option<(u64, u64, Vec<FrameId>)>,
-    brush_sample: Option<(BrushSampleKey, Result<Arc<str>, String>)>,
+    sampled: BTreeMap<Option<LayerId>, PanelSlot>,
+    brush_sample: Option<BrushSampleKey>,
+    pending_samples: Vec<BrushSampleKey>,
     preset_samples: Vec<(BrushSampleKey, Option<Arc<RenderImage>>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PanelKey {
+    Navigator(u64, u64),
+    Layer(u64, nyatidraw_tiles::ObjectHash, nyatidraw_api::PanelSample),
+}
+
+#[derive(Default)]
+struct PanelSlot {
+    requested: Option<PanelKey>,
+    latest: Option<PanelKey>,
+    pending: bool,
+    image: Option<Arc<RenderImage>>,
 }
 
 type BrushSampleKey = (BrushPresetValues, [u8; 4], nyatidraw_input::PressurePreset);
@@ -331,6 +346,12 @@ impl PanelState {
     }
 
     pub(crate) fn reset_document(&mut self, window: &mut Window, cx: &mut App) {
+        for image in std::mem::take(&mut self.sampled)
+            .into_values()
+            .filter_map(|slot| slot.image)
+        {
+            cx.drop_image(image, Some(window));
+        }
         for (_, pixels) in std::mem::take(&mut self.thumbnails).into_values() {
             cx.drop_image(pixels, Some(window));
         }
@@ -502,21 +523,18 @@ impl PanelUi<'_, '_> {
         Some(img(pixels.clone()).object_fit(ObjectFit::Contain))
     }
 
-    fn thumbnail(&mut self, key: Thumbnail, uri: &Arc<str>) -> Option<Img> {
-        use base64::Engine as _;
+    fn thumbnail(
+        &mut self,
+        key: Thumbnail,
+        frame: &Arc<nyatidraw_tiles::FlattenedRgba8>,
+    ) -> Option<Img> {
         let cache = &mut self.view.panels.thumbnails;
         if !cache
             .get(&key)
-            .is_some_and(|(cached, _)| Arc::ptr_eq(cached, uri) || cached == uri)
+            .is_some_and(|(cached, _)| Arc::ptr_eq(cached, frame) || cached == frame)
         {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(uri.strip_prefix("data:image/png;base64,")?)
-                .ok()?;
-            // These bounded panel previews are ready to paint on the frame that swaps them.
-            let pixels = Image::from_bytes(ImageFormat::Png, bytes)
-                .to_image_data(self.cx.svg_renderer())
-                .ok()?;
-            if let Some((_, old)) = cache.insert(key, (uri.clone(), pixels)) {
+            let pixels = panel_image((frame.width, frame.height, frame.pixels.clone()))?;
+            if let Some((_, old)) = cache.insert(key, (frame.clone(), pixels)) {
                 self.cx.drop_image(old, Some(self.window));
             }
         }
@@ -524,6 +542,15 @@ impl PanelUi<'_, '_> {
     }
 
     fn keep_thumbnails(&mut self, keep: impl Fn(Thumbnail) -> bool) {
+        self.view.panels.sampled.retain(|id, slot| {
+            if id.is_none_or(|id| keep(Thumbnail::Layer(id))) {
+                return true;
+            }
+            if let Some(image) = slot.image.take() {
+                self.cx.drop_image(image, Some(self.window));
+            }
+            false
+        });
         self.view.panels.thumbnails.retain(|key, (_, source)| {
             if keep(*key) {
                 true
@@ -1151,6 +1178,91 @@ fn navigator_controls(ui: &PanelUi, p: &UiProjection) -> Div {
         .child(mirror)
 }
 
+fn panel_image((w, h, mut pixels): (u32, u32, Vec<u8>)) -> Option<Arc<RenderImage>> {
+    let transfer = nyatidraw_tiles::color::layer_color_transfer_tables();
+    for bytes in pixels.chunks_exact_mut(4) {
+        let offset = usize::from(bytes[3]) * 256;
+        let channel =
+            |value: u8| u8::try_from(transfer[offset + usize::from(value)]).unwrap_or_default();
+        bytes.copy_from_slice(&[
+            channel(bytes[2]),
+            channel(bytes[1]),
+            channel(bytes[0]),
+            bytes[3],
+        ]);
+    }
+    let data = ::image::RgbaImage::from_raw(w, h, pixels)?;
+    Some(Arc::new(RenderImage::new([::image::Frame::new(data)])))
+}
+
+fn navigator_image(ui: &mut PanelUi) -> Option<Img> {
+    let (epoch, revision) = ui.view.host.navigator_revision()?;
+    let sample = nyatidraw_api::PanelSample::Navigator {
+        longest_edge: nyatidraw_editor_ui::preview::NAVIGATOR_MAX_EDGE,
+    };
+    let image = sampled_image(ui, sample, PanelKey::Navigator(epoch, revision))?;
+    Some(img(image).size_full().object_fit(ObjectFit::Fill))
+}
+
+fn layer_image(
+    ui: &mut PanelUi,
+    layer: LayerId,
+    frame: Option<&nyatidraw_editor_ui::preview::LayerThumbnailFrame>,
+) -> Option<Img> {
+    let image = if let Some(frame) = frame {
+        let sample = nyatidraw_api::PanelSample::Layer {
+            layer,
+            crop: frame.crop,
+            size: [frame.width, frame.height],
+        };
+        let key = PanelKey::Layer(ui.view.host.project_epoch(), frame.source, sample);
+        sampled_image(ui, sample, key)?
+    } else {
+        ui.view.panels.sampled.get(&Some(layer))?.image.clone()?
+    };
+    Some(img(image).object_fit(ObjectFit::Contain))
+}
+
+fn sampled_image(
+    ui: &mut PanelUi,
+    sample: nyatidraw_api::PanelSample,
+    key: PanelKey,
+) -> Option<Arc<RenderImage>> {
+    let id = sample.layer();
+    let slot = ui.view.panels.sampled.entry(id).or_default();
+    slot.latest = Some(key);
+    if !slot.pending
+        && slot.requested != Some(key)
+        && let Some(task) = ui.view.host.panel_preview(sample, ui.cx)
+    {
+        slot.pending = true;
+        slot.requested = Some(key);
+        ui.cx
+            .spawn(async move |view, cx| {
+                let image = task.await.ok().and_then(panel_image);
+                let _ = view.update(cx, |editor, cx| {
+                    let Some(slot) = editor.panels.sampled.get_mut(&id) else {
+                        return;
+                    };
+                    if slot.requested != Some(key) {
+                        return;
+                    }
+                    slot.pending = false;
+                    if slot.latest != Some(key) {
+                        slot.requested = None;
+                    } else if let Some(image) = image
+                        && let Some(old) = slot.image.replace(image)
+                    {
+                        cx.drop_image(old, None);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+    }
+    slot.image.clone()
+}
+
 fn navigator(ui: &mut PanelUi, p: &UiProjection) -> Div {
     let reference_tabs = reference::tabs(ui);
     if is_panel_rail(ui) {
@@ -1169,134 +1281,130 @@ fn navigator(ui: &mut PanelUi, p: &UiProjection) -> Div {
             .child(reference_tabs)
             .child(reference::panel(ui, p));
     }
-    let preview = ui
-        .view
-        .host
-        .navigator_preview(ui.window, ui.cx)
-        .map(|image| {
-            let ratio = p.canvas.width_px.max(1) as f32 / p.canvas.height_px.max(1) as f32;
-            let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
-            let capture = bounds.clone();
-            let press = bounds.clone();
-            let motion = bounds.clone();
-            let quad = ui.view.host.navigator_quad();
-            let center = EditorCommand::Viewport(ViewportCommand::CenterPageAt {
-                page_x_10k: 5000,
-                page_y_10k: 5000,
-            });
-            let frame = div()
-                .id("navigator-image")
-                .relative()
-                .overflow_hidden()
-                .child(checkerboard())
-                .child(image)
-                .child(
-                    canvas(
-                        move |r, _, _| capture.set(r),
-                        move |area, _, window, _| {
-                            let Some(points) = quad else {
-                                return;
-                            };
-                            let mut outline = PathBuilder::stroke(px(1.4));
-                            for (n, [x, y]) in points.into_iter().enumerate() {
-                                let point = area.origin
-                                    + gpui_kit::point(
-                                        area.size.width * (x as f32 / 10_000.),
-                                        area.size.height * (y as f32 / 10_000.),
-                                    );
-                                if n == 0 {
-                                    outline.move_to(point)
-                                } else {
-                                    outline.line_to(point)
-                                }
+    let preview = navigator_image(ui).map(|image| {
+        let ratio = p.canvas.width_px.max(1) as f32 / p.canvas.height_px.max(1) as f32;
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let capture = bounds.clone();
+        let press = bounds.clone();
+        let motion = bounds.clone();
+        let quad = ui.view.host.navigator_quad();
+        let center = EditorCommand::Viewport(ViewportCommand::CenterPageAt {
+            page_x_10k: 5000,
+            page_y_10k: 5000,
+        });
+        let frame = div()
+            .id("navigator-image")
+            .relative()
+            .overflow_hidden()
+            .child(checkerboard())
+            .child(image)
+            .child(
+                canvas(
+                    move |r, _, _| capture.set(r),
+                    move |area, _, window, _| {
+                        let Some(points) = quad else {
+                            return;
+                        };
+                        let mut outline = PathBuilder::stroke(px(1.4));
+                        for (n, [x, y]) in points.into_iter().enumerate() {
+                            let point = area.origin
+                                + gpui_kit::point(
+                                    area.size.width * (x as f32 / 10_000.),
+                                    area.size.height * (y as f32 / 10_000.),
+                                );
+                            if n == 0 {
+                                outline.move_to(point)
+                            } else {
+                                outline.line_to(point)
                             }
-                            outline.close();
-                            if let Ok(path) = outline.build() {
-                                window.paint_path(path, rgb(0xc94546));
-                            }
-                        },
-                    )
+                        }
+                        outline.close();
+                        if let Ok(path) = outline.build() {
+                            window.paint_path(path, rgb(0xc94546));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .child(
+                div()
                     .absolute()
                     .inset_0()
-                    .size_full(),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_1()
-                        .border_color(rgb(0x242424)),
-                )
-                .when(ui.view.host.supports_command(&center), |frame| {
-                    frame
-                        .cursor_crosshair()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            ui.cx.listener(move |v, e: &MouseDownEvent, window, cx| {
-                                v.panels.navigating = true;
-                                window.focus(&v.focus, cx);
-                                if let Some(cmd) = center_at(e.position, press.get()) {
-                                    v.send(EditorCommand::Viewport(cmd), cx);
-                                }
-                            }),
-                        )
-                        .on_mouse_move(ui.cx.listener(move |v, e: &MouseMoveEvent, window, cx| {
-                            if !v.panels.navigating || e.pressed_button != Some(MouseButton::Left) {
-                                return;
+                    .border_1()
+                    .border_color(rgb(0x242424)),
+            )
+            .when(ui.view.host.supports_command(&center), |frame| {
+                frame
+                    .cursor_crosshair()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        ui.cx.listener(move |v, e: &MouseDownEvent, window, cx| {
+                            v.panels.navigating = true;
+                            window.focus(&v.focus, cx);
+                            if let Some(cmd) = center_at(e.position, press.get()) {
+                                v.send(EditorCommand::Viewport(cmd), cx);
                             }
-                            let Some(cmd) = center_at(e.position, motion.get()) else {
-                                return;
-                            };
-                            if v.panels.pending_center.replace(cmd).is_none() {
-                                let view = cx.weak_entity();
-                                window.on_next_frame(move |_, cx| {
-                                    let _ = view.update(cx, |v, cx| {
-                                        if let Some(cmd) = v.panels.pending_center.take() {
-                                            v.send(EditorCommand::Viewport(cmd), cx);
-                                        }
-                                    });
-                                });
-                            }
-                        }))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            ui.cx.listener(move |v, e: &MouseUpEvent, _, cx| {
-                                if std::mem::take(&mut v.panels.navigating) {
-                                    v.panels.pending_center = None;
-                                    if let Some(cmd) = center_at(e.position, bounds.get()) {
+                        }),
+                    )
+                    .on_mouse_move(ui.cx.listener(move |v, e: &MouseMoveEvent, window, cx| {
+                        if !v.panels.navigating || e.pressed_button != Some(MouseButton::Left) {
+                            return;
+                        }
+                        let Some(cmd) = center_at(e.position, motion.get()) else {
+                            return;
+                        };
+                        if v.panels.pending_center.replace(cmd).is_none() {
+                            let view = cx.weak_entity();
+                            window.on_next_frame(move |_, cx| {
+                                let _ = view.update(cx, |v, cx| {
+                                    if let Some(cmd) = v.panels.pending_center.take() {
                                         v.send(EditorCommand::Viewport(cmd), cx);
                                     }
-                                }
-                            }),
-                        )
-                        .on_mouse_up_out(
-                            MouseButton::Left,
-                            ui.cx.listener(|v, _, _, _| {
-                                v.panels.navigating = false;
+                                });
+                            });
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        ui.cx.listener(move |v, e: &MouseUpEvent, _, cx| {
+                            if std::mem::take(&mut v.panels.navigating) {
                                 v.panels.pending_center = None;
-                            }),
-                        )
-                });
-            let pen_scroll = ui.view.host.pen_scroll().clone();
-            container_query(move |available, _, _| {
-                let width = available.width.min(available.height * ratio);
-                let height = width / ratio;
-                div()
-                    .w(available.width)
-                    .h(available.height)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(width > px(0.) && height > px(0.), |slot| {
-                        slot.child(crate::touch_regions::pen_control(
-                            frame.w(width).h(height).flex_shrink_0(),
-                            &pen_scroll,
-                        ))
-                    })
-            })
-            .flex_1()
-            .min_h_0()
-        });
+                                if let Some(cmd) = center_at(e.position, bounds.get()) {
+                                    v.send(EditorCommand::Viewport(cmd), cx);
+                                }
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        ui.cx.listener(|v, _, _, _| {
+                            v.panels.navigating = false;
+                            v.panels.pending_center = None;
+                        }),
+                    )
+            });
+        let pen_scroll = ui.view.host.pen_scroll().clone();
+        container_query(move |available, _, _| {
+            let width = available.width.min(available.height * ratio);
+            let height = width / ratio;
+            div()
+                .w(available.width)
+                .h(available.height)
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(width > px(0.) && height > px(0.), |slot| {
+                    slot.child(crate::touch_regions::pen_control(
+                        frame.w(width).h(height).flex_shrink_0(),
+                        &pen_scroll,
+                    ))
+                })
+        })
+        .flex_1()
+        .min_h_0()
+    });
     column()
         .size_full()
         .min_h_0()

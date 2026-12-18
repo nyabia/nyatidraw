@@ -12,8 +12,8 @@ use nyatidraw_input::{Point, StylusSample};
 mod pencil;
 pub use pencil::{
     CONTINUOUS_PENCIL_ENGINE_VERSION, PENCIL_ENGINE_VERSION, PENCIL_GRAIN_VERSION,
-    PENCIL_PAPER_SEED, PENCIL_PRESET_SCHEMA_VERSION, PencilGrain, PencilKind,
-    pencil_coverage_units, pencil_grain_version, pencil_preset,
+    PENCIL_PAPER_SEED, PENCIL_PRESET_SCHEMA_VERSION, PencilGrain, PencilKind, pencil_grain_version,
+    pencil_preset,
 };
 
 pub const ROUND_BRUSH_ENGINE_VERSION: u32 = 6;
@@ -1042,12 +1042,8 @@ mod tests {
             );
             let full = dab_for(&preset, sample(8, 130.0, 1.0));
             let local = full.to_local(128, 0);
-            for x in 128..134 {
-                assert_eq!(
-                    pencil_coverage_units(full, x, 0),
-                    pencil_coverage_units(local, x - 128, 0)
-                );
-            }
+            assert_eq!(local.center.x.to_bits(), (full.center.x - 128.0).to_bits());
+            assert_eq!(local.grain.unwrap().origin, [128, 0]);
             assert_eq!(full.to_local(-128, 0).to_local(128, 0), full);
             let invalid = BrushPreset {
                 id: BrushPresetId(0),

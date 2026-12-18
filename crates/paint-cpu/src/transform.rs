@@ -87,10 +87,13 @@ fn source_bounds(
         }
     } else {
         for (key, tile) in snapshot.iter().filter(|(key, _)| key.layer == target) {
-            for (index, color) in tile.pixels().chunks_exact(4).enumerate() {
-                if color != [0; 4] {
-                    Bounds::include(&mut bounds, point_at(key, index));
-                }
+            if let Some([left, top, right, bottom]) = tile.ink_bounds() {
+                let (x, y) = key.pixel_origin();
+                Bounds::include(&mut bounds, [x + i64::from(left), y + i64::from(top)]);
+                Bounds::include(
+                    &mut bounds,
+                    [x + i64::from(right) - 1, y + i64::from(bottom) - 1],
+                );
             }
         }
     }
@@ -141,6 +144,14 @@ pub(crate) struct Replacements<'a> {
 
 impl Replacements<'_> {
     pub(crate) fn tile(&mut self, key: TileKey) -> Result<&mut Vec<u8>, EditError> {
+        self.destination(key, true)
+    }
+
+    fn empty_tile(&mut self, key: TileKey) -> Result<&mut Vec<u8>, EditError> {
+        self.destination(key, false)
+    }
+
+    fn destination(&mut self, key: TileKey, preserve: bool) -> Result<&mut Vec<u8>, EditError> {
         if !self.tiles.contains_key(&key) {
             // Include construction of immutable replacement objects and root
             // metadata while scratch buffers and the original root coexist.
@@ -152,6 +163,7 @@ impl Replacements<'_> {
             let pixels = self
                 .before
                 .get(key)
+                .filter(|_| preserve)
                 .map_or_else(|| vec![0; TILE_BYTE_LEN], |tile| tile.pixels().to_vec());
             self.tiles.insert(key, pixels);
         }
@@ -229,60 +241,99 @@ pub fn translate_artwork(
     offset: [i32; 2],
     limits: EditLimits,
 ) -> Result<SelectionPaintResult, EditError> {
-    let limits = limits.bounded();
-    require_pixels(snapshot.len() as u64 * u64::from(TILE_EDGE).pow(2), limits)?;
-    if snapshot.iter().any(|(key, _)| key.mip != 0) {
-        return Err(EditError::InvalidTransform);
+    shifted_images(snapshot, None, offset, limits.bounded())
+}
+
+// Integer moves preserve stored bytes, including sparse off-page content.
+// Each immutable source row crosses at most one tile boundary.
+pub(crate) fn shifted_rows<const CHANNELS: usize>(
+    origin: (i64, i64),
+    offset: [i32; 2],
+    data: &[u8],
+    default: u8,
+    mut copy: impl FnMut([i32; 2], usize, &[u8]) -> Result<(), EditError>,
+) -> Result<(), EditError> {
+    const EDGE: usize = TILE_EDGE as usize;
+    let left = origin.0 + i64::from(offset[0]);
+    let top = origin.1 + i64::from(offset[1]);
+    let split = EDGE - usize::try_from(left.rem_euclid(i64::from(TILE_EDGE))).expect("tile column");
+    for (row, bytes) in data.chunks_exact(EDGE * CHANNELS).enumerate() {
+        let y = top + i64::try_from(row).expect("tile row");
+        let (first, second) = bytes.split_at(split * CHANNELS);
+        for (skip, part) in [(0, first), (split, second)] {
+            if part.iter().all(|&v| v == default) {
+                continue;
+            }
+            let x = left + i64::try_from(skip).expect("tile column");
+            let [Ok(x), Ok(y)] = [x, y].map(i32::try_from) else {
+                return Err(EditError::CoordinateOutOfRange);
+            };
+            let start =
+                usize::try_from(y.rem_euclid(128) * 128 + x.rem_euclid(128)).expect("tile offset");
+            copy([x, y], start * CHANNELS, part)?;
+        }
     }
-    if offset == [0, 0] {
+    Ok(())
+}
+
+fn shifted_images(
+    snapshot: &TileSnapshot,
+    target: Option<LayerId>,
+    offset: [i32; 2],
+    limits: EditLimits,
+) -> Result<SelectionPaintResult, EditError> {
+    let mut replacements = Replacements {
+        before: snapshot,
+        tiles: BTreeMap::new(),
+        baseline_bytes: snapshot.total_len() as u64 * 256,
+        limits,
+    };
+    let moved = || {
+        snapshot
+            .iter()
+            .filter(|(key, _)| target.is_none_or(|id| key.layer == id))
+    };
+    let mut count = 0_u64;
+    for (key, _) in moved() {
+        if key.mip != 0 {
+            return Err(EditError::InvalidTransform);
+        }
+        if [key.x, key.y]
+            .iter()
+            .any(|n| n.checked_mul(TILE_EDGE.cast_signed()).is_none())
+        {
+            return Err(EditError::CoordinateOutOfRange);
+        }
+        count += 1;
+    }
+    require_pixels(count * u64::from(TILE_EDGE).pow(2), limits)?;
+    let minimum = replacements.baseline_bytes + count * (TILE_BYTE_LEN as u64 * 2 + 256);
+    if minimum > limits.max_workspace_bytes {
+        return Err(EditError::LimitExceeded);
+    }
+    if count == 0 || offset == [0; 2] {
         return Ok(SelectionPaintResult {
             after: snapshot.clone(),
             changed_tiles: Vec::new(),
         });
     }
-    let mut tiles: BTreeMap<TileKey, Vec<u8>> = BTreeMap::new();
-    // Include zero replacements removing old keys, new objects and map copies.
-    let base_bytes = snapshot.len() as u64 * (TILE_BYTE_LEN as u64 * 2 + 256);
-    if base_bytes > limits.max_workspace_bytes {
-        return Err(EditError::LimitExceeded);
+    for (key, _) in moved() {
+        replacements.empty_tile(key)?;
     }
-    for (key, tile) in snapshot.iter() {
-        for (index, color) in tile.pixels().chunks_exact(4).enumerate() {
-            if color == [0; 4] {
-                continue;
-            }
-            let point = point_at(key, index);
-            let point = [
-                point[0] + i64::from(offset[0]),
-                point[1] + i64::from(offset[1]),
-            ];
-            if point.iter().any(|&v| i32::try_from(v).is_err()) {
-                return Err(EditError::CoordinateOutOfRange);
-            }
-            let (destination, at) = pixel_address(key.layer, point);
-            if !tiles.contains_key(&destination) {
-                let bytes =
-                    base_bytes + (tiles.len() as u64 + 1) * (TILE_BYTE_LEN as u64 * 2 + 256);
-                if bytes > limits.max_workspace_bytes {
-                    return Err(EditError::LimitExceeded);
-                }
-            }
-            tiles
-                .entry(destination)
-                .or_insert_with(|| vec![0; TILE_BYTE_LEN])[at..at + 4]
-                .copy_from_slice(color);
-        }
+    for (key, tile) in moved() {
+        shifted_rows::<4>(
+            key.pixel_origin(),
+            offset,
+            tile.pixels(),
+            0,
+            |[x, y], at, span| {
+                let dst = TileKey::from_pixel(key.layer, TILE_EDGE.cast_signed(), x, y);
+                replacements.empty_tile(dst)?[at..at + span.len()].copy_from_slice(span);
+                Ok(())
+            },
+        )?;
     }
-    for (key, _) in snapshot.iter() {
-        tiles.entry(key).or_insert_with(|| vec![0; TILE_BYTE_LEN]);
-    }
-    Replacements {
-        before: snapshot,
-        tiles,
-        baseline_bytes: base_bytes,
-        limits,
-    }
-    .finish()
+    replacements.finish()
 }
 
 /// Rebases both typed artwork planes with every mask's own sparse default.
@@ -347,6 +398,51 @@ pub fn move_raster(
     )
 }
 
+fn shift_layer(
+    snapshot: &TileSnapshot,
+    target: LayerId,
+    linked_mask: Option<nyatidraw_document::LayerMask>,
+    offset: [i32; 2],
+    limits: EditLimits,
+) -> Result<SelectionPaintResult, EditError> {
+    let mut result = shifted_images(snapshot, Some(target), offset, limits)?;
+    if let Some(linked) = linked_mask
+        && !result.changed_tiles.is_empty()
+    {
+        result.after = crate::masks_integer::translate_layer_mask(
+            snapshot,
+            &result.after,
+            linked,
+            offset,
+            limits,
+        )?;
+    }
+    Ok(result)
+}
+
+fn preflight_transform(
+    snapshot: &TileSnapshot,
+    mask: Option<&SelectionMask>,
+    transform: RasterTransform,
+    limits: EditLimits,
+) -> Result<u64, EditError> {
+    if transform.quarter_turns > 3 || transform.size.is_some_and(|size| size.contains(&0)) {
+        return Err(EditError::InvalidTransform);
+    }
+    if let Some([width, height]) = transform.size {
+        require_pixels(u64::from(width) * u64::from(height), limits)?;
+    }
+    let baseline_bytes = snapshot.len() as u64 * 256
+        + mask.map_or(0, |mask| {
+            let [w, h] = mask.dimensions();
+            u64::from(w) * u64::from(h)
+        });
+    if baseline_bytes > limits.max_workspace_bytes {
+        return Err(EditError::LimitExceeded);
+    }
+    Ok(baseline_bytes)
+}
+
 fn transform_raster_inner(
     snapshot: &TileSnapshot,
     tree: &LayerTree,
@@ -365,20 +461,7 @@ fn transform_raster_inner(
     if layer.alpha_locked && !allow_alpha_lock {
         return Err(EditError::AlphaLockedLayer);
     }
-    if transform.quarter_turns > 3 || transform.size.is_some_and(|size| size.contains(&0)) {
-        return Err(EditError::InvalidTransform);
-    }
-    if let Some([width, height]) = transform.size {
-        require_pixels(u64::from(width) * u64::from(height), limits)?;
-    }
-    let baseline_bytes = snapshot.len() as u64 * 256
-        + mask.map_or(0, |mask| {
-            let [w, h] = mask.dimensions();
-            u64::from(w) * u64::from(h)
-        });
-    if baseline_bytes > limits.max_workspace_bytes {
-        return Err(EditError::LimitExceeded);
-    }
+    let baseline_bytes = preflight_transform(snapshot, mask, transform, limits)?;
     let Some(bounds) = source_bounds(snapshot, target, mask, limits)? else {
         return Ok(SelectionPaintResult {
             after: snapshot.clone(),
@@ -386,6 +469,13 @@ fn transform_raster_inner(
         });
     };
     let source = bounds.size(limits)?;
+    let shift = RasterTransform {
+        offset: transform.offset,
+        ..RasterTransform::default()
+    };
+    if mask.is_none() && transform == shift {
+        return shift_layer(snapshot, target, layer.mask, transform.offset, limits);
+    }
     let output = transform
         .size
         .unwrap_or(if transform.quarter_turns.is_multiple_of(2) {

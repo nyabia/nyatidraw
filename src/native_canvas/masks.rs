@@ -1,52 +1,27 @@
 use super::{
-    ActiveCanvas, Arc, ArtworkOutcome, BrushDab, ClosedStrokeCompletion, ClosedStrokeRequest,
-    CommandRejectReason, EditCommand, EditFailure, HeadlessStrokeSession, HistoryMove,
-    HistoryNodeId, LayerTree, LiveStrokeDisposition, ProjectDb, SnapshotId, StrokeColor,
-    TileSnapshot, WorkerRequest, animation, next_layer_node_id, sync_channel, system_timestamp_ns,
+    ActiveCanvas, ArtworkOutcome, ClosedStrokeCompletion, ClosedStrokeRequest, CommandRejectReason,
+    EditCommand, EditFailure, HeadlessStrokeSession, HistoryMove, HistoryNodeId, LayerTree,
+    ProjectDb, SnapshotId, TileSnapshot, WorkerRequest, animation, ink::RenderedInk,
+    next_layer_node_id, sync_channel, system_timestamp_ns,
 };
 use nyatidraw_api::{MaskCommand, RasterEditTarget};
-use nyatidraw_document::LayerMask;
-use nyatidraw_paint_cpu::{EditLimits, PremultipliedRgba8, SelectionMask};
+use nyatidraw_paint_cpu::SelectionMask;
 
+#[derive(Default)]
 pub(super) struct CanvasState {
-    pub(super) authoritative: TileSnapshot,
-    display: TileSnapshot,
     generation: u64,
-    pub(super) preview: Option<Preview>,
+    retire: Option<MaskAdoption>,
 }
 
-pub(super) struct Preview {
-    pub(super) generation: u64,
-    mask: LayerMask,
-    color: StrokeColor,
-    erase: bool,
-    selection: Option<Arc<SelectionMask>>,
-    before: TileSnapshot,
-}
-
-fn coverage(snapshot: &TileSnapshot) -> TileSnapshot {
-    TileSnapshot::from_planes(
-        std::iter::empty(),
-        snapshot
-            .coverage_iter()
-            .map(|(key, tile)| (key, tile.clone())),
-    )
-    .expect("validated immutable coverage")
+enum MaskAdoption {
+    Capture,
+    Rebuild,
 }
 
 impl CanvasState {
-    pub(super) fn trace_display(&self) -> &TileSnapshot {
-        &self.display
-    }
-
-    pub(super) fn new(snapshot: &TileSnapshot) -> Self {
-        let authoritative = coverage(snapshot);
-        Self {
-            display: authoritative.clone(),
-            authoritative,
-            generation: 0,
-            preview: None,
-        }
+    pub(super) fn await_mask(&mut self, generation: u64) {
+        self.generation = generation;
+        self.retire = None;
     }
 }
 
@@ -107,92 +82,31 @@ impl ActiveCanvas {
         self.scene
             .replace_mask_tiles(snapshot)
             .map_err(|_| CommandRejectReason::WorkspaceFailed)?;
-        self.mask_state = CanvasState::new(snapshot);
+        self.mask_state = CanvasState::default();
         Ok(())
     }
 
-    pub(super) fn adopt_mask_completion(
-        &mut self,
-        snapshot: &TileSnapshot,
-        generation: u64,
-    ) -> Result<(), String> {
-        self.mask_state.authoritative = coverage(snapshot);
-        if self.mask_state.generation <= generation && self.mask_state.preview.is_none() {
-            self.mask_state
-                .display
-                .clone_from(&self.mask_state.authoritative);
-            self.scene
-                .replace_mask_tiles(&self.mask_state.display)
-                .map_err(|error| format!("Mask adoption: {error:?}"))?;
+    pub(super) fn adopt_mask_completion(&mut self, generation: u64) {
+        self.mask_state.retire = match generation.cmp(&self.mask_state.generation) {
+            std::cmp::Ordering::Less => None,
+            std::cmp::Ordering::Equal => Some(MaskAdoption::Capture),
+            std::cmp::Ordering::Greater => Some(MaskAdoption::Rebuild),
+        };
+    }
+
+    pub(super) fn retire_mask_surfaces(&mut self) -> Result<(), String> {
+        if self.scene.has_live_mask() {
+            return Ok(());
+        }
+        match self.mask_state.retire.take() {
+            Some(MaskAdoption::Capture) => self.scene.acknowledge_mask_ink(&self.committed_tiles),
+            Some(MaskAdoption::Rebuild) => self
+                .scene
+                .replace_mask_tiles(&self.committed_tiles)
+                .map_err(|error| format!("Mask adoption: {error:?}"))?,
+            None => {}
         }
         Ok(())
-    }
-
-    pub(super) fn begin_mask_preview(
-        &mut self,
-        generation: u64,
-        mask: LayerMask,
-        color: StrokeColor,
-        erase: bool,
-        selection: Option<Arc<SelectionMask>>,
-    ) {
-        self.mask_state.generation = generation;
-        self.mask_state.preview = Some(Preview {
-            generation,
-            mask,
-            color,
-            erase,
-            selection,
-            before: self.mask_state.display.clone(),
-        });
-    }
-
-    pub(super) fn apply_mask_preview(&mut self, dabs: &[BrushDab]) -> Result<(), String> {
-        let preview = self
-            .mask_state
-            .preview
-            .as_ref()
-            .ok_or("Missing mask preview")?;
-        let after = nyatidraw_paint_cpu::paint_mask_dabs(
-            &self.mask_state.display,
-            preview.mask,
-            dabs,
-            PremultipliedRgba8(preview.color.0),
-            preview.erase,
-            preview.selection.as_deref(),
-            EditLimits::default(),
-        )
-        .map_err(|error| format!("Mask preview: {error:?}"))?;
-        self.scene
-            .replace_mask_tiles(&after)
-            .map_err(|error| format!("Mask preview upload: {error:?}"))?;
-        self.mask_state.display = after;
-        Ok(())
-    }
-
-    pub(super) fn finish_mask_preview(
-        &mut self,
-        generation: u64,
-        disposition: LiveStrokeDisposition,
-    ) -> bool {
-        if self
-            .mask_state
-            .preview
-            .as_ref()
-            .is_none_or(|preview| preview.generation != generation)
-        {
-            return false;
-        }
-        let preview = self.mask_state.preview.take().expect("matched preview");
-        if disposition == LiveStrokeDisposition::Cancel {
-            self.mask_state.display = preview.before;
-            if let Err(error) = self.scene.replace_mask_tiles(&self.mask_state.display) {
-                self.stroke
-                    .live_ink
-                    .publish_workspace_error(format!("Mask cancellation: {error:?}"));
-            }
-        }
-        true
     }
 }
 
@@ -274,7 +188,7 @@ fn commit(
 }
 
 pub(super) fn commit_stroke(
-    request: &ClosedStrokeRequest,
+    request: &mut ClosedStrokeRequest,
     tree: &LayerTree,
     editable: &LayerTree,
     session: &mut HeadlessStrokeSession,
@@ -288,25 +202,46 @@ pub(super) fn commit_stroke(
     if owner.locked || owner.mask != Some(mask) {
         return Err("Captured mask target changed before commit".into());
     }
-    let mut dabs = Vec::new();
-    nyatidraw_brush::replay_round_stroke(
-        &request.brush,
-        &request.recorded,
-        &request.samples,
-        &mut dabs,
-    )
-    .map_err(|error| format!("Mask replay: {error:?}"))?;
-    let erase = request.samples.first().is_some_and(|sample| sample.eraser);
-    let after = nyatidraw_paint_cpu::paint_mask_dabs(
+    let render = |renderer: &nyatidraw_paint_gpu::TileRenderer| {
+        let mut dabs = Vec::new();
+        nyatidraw_brush::replay_round_stroke(
+            &request.brush,
+            &request.recorded,
+            &request.samples,
+            &mut dabs,
+        )
+        .map_err(|e| format!("Mask samples: {e:?}"))?;
+        renderer.render_mask(
+            session.tiles(),
+            editable,
+            request.layer,
+            &dabs,
+            request.color.0,
+            request.samples.first().is_some_and(|s| s.eraser),
+            request
+                .selection
+                .as_deref()
+                .map(|m| (m.origin(), m.dimensions(), m.coverage_bytes())),
+        )
+    };
+    let tiles = match request.result.take().map(|ink| *ink) {
+        Some(RenderedInk::Captured(pending)) => pending
+            .resolve()
+            .map_err(|e| format!("Mask transfer: {e:?}"))?,
+        Some(RenderedInk::Tiled(renderer)) => render(&renderer)?,
+        #[cfg(test)]
+        None => render(nyatidraw_paint_gpu::HeadlessInk::renderer()?)?,
+        #[cfg(not(test))]
+        None => return Err("Missing GPU mask result".into()),
+    };
+    let after = nyatidraw_paint_cpu::apply_rendered_mask(
         session.tiles(),
+        request.layer,
         mask,
-        &dabs,
-        PremultipliedRgba8(request.color.0),
-        erase,
         request.selection.as_deref(),
-        EditLimits::default(),
+        tiles,
     )
-    .map_err(|error| format!("Mask paint: {error:?}"))?;
+    .map_err(|e| format!("Mask validation: {e:?}"))?;
     let changed = after.root() != session.tiles().root();
     if changed {
         commit(
@@ -322,7 +257,8 @@ pub(super) fn commit_stroke(
         ordinal: request.ordinal,
         stroke_generation: request.stroke_generation,
         tiles: Vec::new(),
-        coverage: Some(coverage(&after)),
+        mask: true,
+        snapshot: after,
         history: changed.then(|| session.history_projection()),
     })
 }

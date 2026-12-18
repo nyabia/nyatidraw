@@ -160,6 +160,7 @@ fn edit(project: &Path, operation: &str) -> Result<()> {
     let recorded = evaluator.end(token, &mut dabs);
     let batch = session
         .prepare_round_stroke_with_selection(
+            &nyatidraw_paint_gpu::HeadlessInk,
             SnapshotId(id),
             HistoryNodeId(id),
             10,

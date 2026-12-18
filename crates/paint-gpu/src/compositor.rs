@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
+    sync::Arc,
 };
 
 use nyatidraw_api::{
@@ -16,12 +17,25 @@ use nyatidraw_input::{Point, ViewportTransform, ViewportValidationError};
 use nyatidraw_tiles::{CompositeCache, TILE_BYTE_LEN, TILE_EDGE, TileKey, TileObject};
 #[path = "compositor_affine.rs"]
 mod affine;
+#[path = "move_preview.rs"]
+mod movement;
+#[path = "panel_images.rs"]
+mod panel_images;
+#[path = "samples.rs"]
+mod samples;
+pub use samples::BrushSamplePainter;
+#[path = "effects.rs"]
+mod effects;
 #[path = "compositor_ink.rs"]
 mod ink;
+pub use effects::BrushEffect;
+
 #[path = "compositor_masks.rs"]
 mod masks;
 
 pub use ink::{GpuInkReadback, GpuInkReadbackError};
+#[cfg(not(target_arch = "wasm32"))]
+pub use ink::{PendingInkReadback, TileRenderer};
 
 use crate::presentation::{self, AreaReducer};
 use crate::{
@@ -56,8 +70,7 @@ pub enum LayerUploadError {
 
 /// Opaque identity of one renderer-owned live stroke.
 ///
-/// The monotonically increasing ordinal lets the editor reject a late CPU
-/// materialization belonging to an older, cancelled, or replaced stroke.
+/// The ordinal rejects late results from cancelled or replaced strokes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LiveStrokeToken {
     ordinal: u64,
@@ -106,11 +119,14 @@ pub enum LiveStrokeError {
         actual: LiveStrokeToken,
     },
     OrdinalExhausted,
+    EffectLimit,
     SparseAtlasExhausted,
     LayerTree(LayerTreeError),
 }
 
 struct ActiveLiveStroke {
+    effect: Option<effects::Stroke>,
+    mask: Option<masks::LiveMask>,
     token: LiveStrokeToken,
     dirty_tiles: std::collections::BTreeSet<TileKey>,
 }
@@ -285,18 +301,10 @@ impl SparseAtlas {
     }
 }
 
-enum ClosedSparseTile {
-    Uploaded(Box<[u8]>),
-    Materialized(TileObject),
-}
+static EMPTY_TILE: [u8; TILE_BYTE_LEN] = [0; TILE_BYTE_LEN];
 
-impl AsRef<[u8]> for ClosedSparseTile {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Uploaded(bytes) => bytes,
-            Self::Materialized(tile) => tile.pixels(),
-        }
-    }
+fn nonempty_bytes(pixels: &[u8]) -> Option<Arc<[u8]>> {
+    pixels.iter().any(|&v| v != 0).then(|| pixels.into())
 }
 
 impl CompositeSurface {
@@ -332,12 +340,13 @@ enum StackInput {
     Sparse(SparseSurfaceKey),
     Scratch(usize),
     Transparent,
+    Translation,
     Affine,
 }
 
 impl StackInput {
     fn source_origin(self, page_origin: [u32; 2]) -> [u32; 2] {
-        if matches!(self, Self::Affine) {
+        if matches!(self, Self::Affine | Self::Translation) {
             [0; 2]
         } else {
             page_origin
@@ -376,6 +385,10 @@ fn blend_operation(node: &LayerTreeNode) -> u32 {
         LayerTreeNode::Raster(layer) => layer.blend_mode,
         LayerTreeNode::Group(group) => group.blend_mode,
     };
+    blend_code(mode)
+}
+
+fn blend_code(mode: LayerBlendMode) -> u32 {
     match mode {
         LayerBlendMode::Normal => 0,
         LayerBlendMode::Multiply => 1,
@@ -564,8 +577,13 @@ pub struct GpuCompositeScene {
     source_layout: wgpu::BindGroupLayout,
     opacity_layout: wgpu::BindGroupLayout,
     composite_pipeline: wgpu::RenderPipeline,
+    effects: Option<effects::Pipelines>,
+    mask_painter: Option<GpuRoundDabPainter>,
+    #[cfg(not(target_arch = "wasm32"))]
+    ink_in_flight: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    mask_surfaces: BTreeMap<nyatidraw_tiles::CoverageTileKey, crate::GpuWorkingTile>,
     mask_buffers: masks::MaskBuffers,
-    mask_tiles: BTreeMap<nyatidraw_tiles::CoverageTileKey, Vec<u8>>,
+    mask_tiles: BTreeMap<nyatidraw_tiles::CoverageTileKey, Arc<[u8]>>,
     composite_scratch: [CompositeSurface; 4],
     opacity: DynamicOpacityBuffer,
     viewport_pipeline: wgpu::RenderPipeline,
@@ -579,19 +597,21 @@ pub struct GpuCompositeScene {
     workspace_resolve_pipeline: wgpu::RenderPipeline,
     workspace_accumulation: Option<CompositeSurface>,
     area_reducer: AreaReducer,
+    thumbnail: Option<panel_images::Thumbnail>,
     page_mips_dirty: bool,
     workspace_params: DynamicWorkspaceParams,
     sparse_atlas: SparseAtlas,
-    sparse_closed_tiles: BTreeMap<TileKey, ClosedSparseTile>,
+    sparse_closed_tiles: BTreeMap<TileKey, Arc<[u8]>>,
     sparse_preview_tiles: BTreeSet<TileKey>,
     sparse_coordinates: BTreeSet<TileCoordinate>,
     display: Option<GpuWorkingTile>,
     live_backup: GpuWorkingTile,
     live_stroke: Option<ActiveLiveStroke>,
     affine_pipeline: Option<affine::AffinePipeline>,
+    move_pipeline: Option<movement::Pipeline>,
+    move_preview: Option<movement::Preview>,
     affine_preview: Option<affine::AffinePreview>,
     next_live_ordinal: u64,
-    zero_tile: Vec<u8>,
 }
 
 impl GpuCompositeScene {
@@ -674,10 +694,12 @@ impl GpuCompositeScene {
         tree: LayerTree,
     ) -> Result<(), CompositeRenderError> {
         self.validate_document_replacement(size, &tree)?;
+        self.end_artwork_move();
         self.end_affine_preview();
         self.rasters.clear();
         self.groups.clear();
         self.sparse_closed_tiles.clear();
+        self.mask_surfaces.clear();
         self.mask_tiles.clear();
         self.sparse_preview_tiles.clear();
         self.sparse_coordinates.clear();
@@ -698,6 +720,7 @@ impl GpuCompositeScene {
     /// Returns the same checks as `validate_tree_replacement` before mutation.
     pub fn replace_tree(&mut self, tree: LayerTree) -> Result<(), CompositeRenderError> {
         let atlas_slots = self.replacement_atlas_slots(&tree)?;
+        self.end_artwork_move();
         self.end_affine_preview();
         if atlas_slots != self.sparse_atlas.slots.len() {
             self.sparse_atlas = SparseAtlas::new(
@@ -932,6 +955,11 @@ impl GpuCompositeScene {
             source_layout,
             opacity_layout,
             composite_pipeline,
+            effects: None,
+            mask_painter: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            ink_in_flight: std::sync::Arc::default(),
+            mask_surfaces: BTreeMap::new(),
             mask_buffers,
             mask_tiles: BTreeMap::new(),
             composite_scratch,
@@ -947,6 +975,7 @@ impl GpuCompositeScene {
             workspace_resolve_pipeline,
             workspace_accumulation: None,
             area_reducer,
+            thumbnail: None,
             page_mips_dirty: true,
             workspace_params,
             sparse_atlas,
@@ -957,9 +986,10 @@ impl GpuCompositeScene {
             live_backup,
             live_stroke: None,
             affine_pipeline: None,
+            move_pipeline: None,
+            move_preview: None,
             affine_preview: None,
             next_live_ordinal: 1,
-            zero_tile: vec![0; TILE_BYTE_LEN],
         })
     }
 
@@ -1001,6 +1031,7 @@ impl GpuCompositeScene {
 
     /// Session chrome only: never changes raster, composite, or export pixels.
     pub fn set_selection_overlay(&mut self, mask: Option<&crate::GpuSelectionMask>) {
+        self.end_artwork_move();
         self.selection_overlay
             .replace(&self.device, &self.queue, mask);
     }
@@ -1055,6 +1086,7 @@ impl GpuCompositeScene {
                 self.live_stroke.as_ref().expect("checked above").token,
             ));
         }
+        self.end_artwork_move();
         self.end_affine_for_layer(layer);
         let submission = {
             let surface = self
@@ -1103,6 +1135,7 @@ impl GpuCompositeScene {
         if !self.rasters.contains_key(&layer) {
             return Err(LiveStrokeError::UnknownLayer(layer));
         }
+        self.end_artwork_move();
         self.end_affine_preview();
         let ordinal = self.next_live_ordinal;
         self.next_live_ordinal = ordinal
@@ -1110,6 +1143,8 @@ impl GpuCompositeScene {
             .ok_or(LiveStrokeError::OrdinalExhausted)?;
         let token = LiveStrokeToken { ordinal, layer };
         self.live_stroke = Some(ActiveLiveStroke {
+            effect: None,
+            mask: None,
             token,
             dirty_tiles: std::collections::BTreeSet::new(),
         });
@@ -1163,7 +1198,9 @@ impl GpuCompositeScene {
         token: LiveStrokeToken,
         dabs: &[BrushDab],
     ) -> Result<PaintSubmission, LiveStrokeError> {
-        self.validate_live_token(token)?;
+        if self.validate_live_token(token)?.mask.is_some() {
+            return self.apply_mask_dabs(token, dabs);
+        }
         let batch = bin_live_dabs(
             token.layer,
             dabs,
@@ -1172,6 +1209,14 @@ impl GpuCompositeScene {
             self.sparse_atlas.slots.len() / 2,
         )?;
         if batch.is_empty() {
+            if let Some(effect) = self
+                .live_stroke
+                .as_mut()
+                .and_then(|live| live.effect.as_mut())
+                && let Some(last) = dabs.last()
+            {
+                effect.previous = Some(last.center);
+            }
             return Ok(PaintSubmission::default());
         }
 
@@ -1251,18 +1296,6 @@ impl GpuCompositeScene {
             .dirty_tiles
             .extend(new_coordinates.iter().map(|(key, _)| *key));
 
-        let mut submission = if batch
-            .keys()
-            .any(|key| tile_region(key.coordinate(), self.document_size).is_some())
-        {
-            let surface = self
-                .rasters
-                .get(&token.layer)
-                .ok_or(LiveStrokeError::UnknownLayer(token.layer))?;
-            painter.apply(&surface.tile, dabs)
-        } else {
-            PaintSubmission::default()
-        };
         for (&key, indices) in &batch {
             if indices.is_empty() {
                 continue;
@@ -1276,22 +1309,45 @@ impl GpuCompositeScene {
                 self.backup_sparse_live_tile(key, &protected)
                     .map_err(|()| LiveStrokeError::SparseAtlasExhausted)?;
             }
-            let sparse_submission = {
-                let surface = self
-                    .sparse_atlas
-                    .surface(SparseSurfaceKey::Raster(key))
-                    .expect("sparse raster ensured above");
-                let (x, y) = key.pixel_origin();
-                let prepared = crate::PreparedDabs::new(
-                    &surface.tile,
-                    indices.iter().map(|&index| dabs[index].to_local(x, y)),
-                );
-                painter.apply_prepared_at_origin(&surface.tile, &prepared, [x, y])
-            };
-            submission.dab_count = submission
-                .dab_count
-                .saturating_add(sparse_submission.dab_count);
         }
+        let effect = self.live_stroke.as_ref().and_then(|live| live.effect);
+        let mut submission = if let Some(effect) = effect {
+            self.paint_effect(effect, painter, token, dabs, &batch, protected)?
+        } else {
+            let mut submission = if batch
+                .keys()
+                .any(|key| tile_region(key.coordinate(), self.document_size).is_some())
+            {
+                let surface = self
+                    .rasters
+                    .get(&token.layer)
+                    .ok_or(LiveStrokeError::UnknownLayer(token.layer))?;
+                painter.apply(&surface.tile, dabs)
+            } else {
+                PaintSubmission::default()
+            };
+            for (&key, indices) in &batch {
+                if indices.is_empty() {
+                    continue;
+                }
+                let sparse_submission = {
+                    let surface = self
+                        .sparse_atlas
+                        .surface(SparseSurfaceKey::Raster(key))
+                        .expect("sparse raster ensured above");
+                    let (x, y) = key.pixel_origin();
+                    let prepared = crate::PreparedDabs::new(
+                        &surface.tile,
+                        indices.iter().map(|&index| dabs[index].to_local(x, y)),
+                    );
+                    painter.apply_prepared_at_origin(&surface.tile, &prepared, [x, y])
+                };
+                submission.dab_count = submission
+                    .dab_count
+                    .saturating_add(sparse_submission.dab_count);
+            }
+            submission
+        };
         if has_sparse {
             self.copy_live_boundary_to_page(token.layer, &batch)?;
         }
@@ -1329,6 +1385,16 @@ impl GpuCompositeScene {
         disposition: LiveStrokeDisposition,
     ) -> Result<LiveStrokeOutcome, LiveStrokeError> {
         let active = self.take_live_stroke(token)?;
+        if let Some(mask) = active.mask {
+            if disposition == LiveStrokeDisposition::Cancel {
+                self.cancel_mask_tiles(token.layer, mask)?;
+            }
+            return Ok(LiveStrokeOutcome {
+                token,
+                disposition,
+                dirty_tiles: active.dirty_tiles.into_iter().collect(),
+            });
+        }
         if disposition == LiveStrokeDisposition::Cancel && !active.dirty_tiles.is_empty() {
             let destination = self
                 .rasters
@@ -1453,8 +1519,8 @@ impl GpuCompositeScene {
     }
 
     /// Diagnostic readback of an already rendered group tile, without page
-    /// checkerboard or workspace chrome. Boundary/signed coordinates use the
-    /// complete sparse product; fully in-page coordinates use the page product.
+    /// checkerboard or workspace chrome. Page edges without off-page content
+    /// use the resident page product, padded to a full transparent tile.
     /// Never called by the input/render loop or used as durable artwork.
     /// # Errors
     /// Returns device-copy/mapping failures, or None for a nonresident or invalidated product.
@@ -1470,7 +1536,7 @@ impl GpuCompositeScene {
             group,
             tile: coordinate,
         };
-        if tile_requires_sparse(coordinate, self.document_size) {
+        if self.sparse_coordinates.contains(&coordinate) || self.sparse_cache.get(key).is_some() {
             if self.sparse_cache.get(key).is_none() {
                 return Ok(None);
             }
@@ -1489,7 +1555,7 @@ impl GpuCompositeScene {
         let Some((origin, extent)) = tile_region(coordinate, self.document_size) else {
             return Ok(None);
         };
-        GpuWorkingTile {
+        let mut image = GpuWorkingTile {
             texture: surface.tile.texture.clone(),
             view: surface.tile.view.clone(),
             copy_origin: wgpu::Origin3d {
@@ -1500,8 +1566,24 @@ impl GpuCompositeScene {
             width: extent[0],
             height: extent[1],
         }
-        .readback_rgba8(&self.device, &self.queue)
-        .map(Some)
+        .readback_rgba8(&self.device, &self.queue)?;
+        if extent != [TILE_EDGE; 2] {
+            let mut full = vec![0; TILE_BYTE_LEN];
+            let stride = (TILE_EDGE * RGBA8_BYTES_PER_PIXEL) as usize;
+            let width = (extent[0] * RGBA8_BYTES_PER_PIXEL) as usize;
+            for (row, source) in full
+                .chunks_exact_mut(stride)
+                .zip(image.pixels.chunks_exact(width))
+            {
+                row[..width].copy_from_slice(source);
+            }
+            image = crate::Rgba8Readback {
+                width: TILE_EDGE,
+                height: TILE_EDGE,
+                pixels: full,
+            };
+        }
+        Ok(Some(image))
     }
 
     fn take_live_stroke(
@@ -1528,7 +1610,7 @@ impl GpuCompositeScene {
         Ok(active)
     }
 
-    /// Uploads one CPU-authoritative closed tile and invalidates only its
+    /// Uploads one verified closed tile and invalidates only its
     /// ancestor composites at the same coordinate.
     ///
     /// # Errors
@@ -1541,11 +1623,34 @@ impl GpuCompositeScene {
     ///
     /// Panics only if a clipped 128px tile offset cannot fit `usize`/`u32` on
     /// a WGPU-supported target.
-    #[allow(clippy::too_many_lines)]
     pub fn upload_closed_tile(
         &mut self,
         key: TileKey,
         pixels: &[u8],
+    ) -> Result<(), LayerUploadError> {
+        self.upload_tile(key, pixels, None)
+    }
+
+    /// Shares immutable edge pixels for sparse eviction. A missing tile clears the coordinate.
+    /// # Errors
+    /// Returns the same layer and mip errors as `upload_closed_tile`.
+    pub fn upload_snapshot_tile(
+        &mut self,
+        key: TileKey,
+        tile: Option<&TileObject>,
+    ) -> Result<(), LayerUploadError> {
+        self.upload_tile(
+            key,
+            tile.map_or(EMPTY_TILE.as_slice(), TileObject::pixels),
+            tile,
+        )
+    }
+
+    fn upload_tile(
+        &mut self,
+        key: TileKey,
+        pixels: &[u8],
+        tile: Option<&TileObject>,
     ) -> Result<(), LayerUploadError> {
         if self
             .live_stroke
@@ -1565,6 +1670,7 @@ impl GpuCompositeScene {
                 actual: pixels.len(),
             });
         }
+        self.end_artwork_move();
         self.end_affine_for_layer(key.layer);
         let page_texture = self
             .rasters
@@ -1581,25 +1687,10 @@ impl GpuCompositeScene {
         let end_x = (origin_x + i64::from(TILE_EDGE)).min(doc_width);
         let end_y = (origin_y + i64::from(TILE_EDGE)).min(doc_height);
 
-        let has_workspace_pixels = origin_x < 0
-            || origin_y < 0
-            || origin_x + i64::from(TILE_EDGE) > doc_width
-            || origin_y + i64::from(TILE_EDGE) > doc_height;
-        if has_workspace_pixels {
-            self.sparse_preview_tiles.remove(&key);
-            // Keep the complete tile as a blend source if another layer crosses the edge.
-            if pixels.iter().all(|byte| *byte == 0) {
-                self.sparse_closed_tiles.remove(&key);
-                self.prune_sparse_coordinate(key.coordinate());
-            } else {
-                self.sparse_closed_tiles
-                    .insert(key, ClosedSparseTile::Uploaded(pixels.into()));
-                if has_off_page_ink(key.coordinate(), self.document_size, pixels) {
-                    self.sparse_coordinates.insert(key.coordinate());
-                } else {
-                    self.prune_sparse_coordinate(key.coordinate());
-                }
-            }
+        if tile_requires_sparse(key.coordinate(), self.document_size) {
+            let source =
+                tile.map_or_else(|| nonempty_bytes(pixels), |tile| Some(tile.shared_pixels()));
+            self.retain_sparse_ink(key, source);
             if let Some(surface) = self.sparse_atlas.surface(SparseSurfaceKey::Raster(key)) {
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -1656,33 +1747,27 @@ impl GpuCompositeScene {
         self.invalidate_raster_tile(key.layer, key.coordinate())
     }
 
-    /// Uploads a tightly packed full-document raster snapshot.
-    ///
-    /// Uploads disposable R8 coverage; source RGBA surfaces remain untouched.
+    /// Updates disposable R8 coverage without changing the image plane.
     /// # Errors
-    /// Rejects unknown masks, malformed tiles and bounded coverage residency.
+    /// Rejects unknown masks, invalid mip levels and excess coverage residency.
     pub fn upload_mask_tile(
         &mut self,
         key: nyatidraw_tiles::CoverageTileKey,
-        pixels: &[u8],
+        tile: &nyatidraw_tiles::CoverageTileObject,
     ) -> Result<(), LayerUploadError> {
         let owner = mask_owner(self.tree.root(), key.mask)
             .ok_or(LayerUploadError::UnknownLayer(LayerId(key.mask.0)))?;
         if key.mip != 0 {
             return Err(LayerUploadError::UnsupportedMip(key.mip));
         }
-        if pixels.len() != nyatidraw_tiles::COVERAGE_TILE_BYTE_LEN {
-            return Err(LayerUploadError::InvalidByteLength {
-                expected: nyatidraw_tiles::COVERAGE_TILE_BYTE_LEN,
-                actual: pixels.len(),
-            });
-        }
         if !self.mask_tiles.contains_key(&key)
-            && (self.mask_tiles.len() + 1).saturating_mul(pixels.len()) > masks::MAX_MASK_BYTES
+            && (self.mask_tiles.len() + 1).saturating_mul(nyatidraw_tiles::COVERAGE_TILE_BYTE_LEN)
+                > masks::MAX_MASK_BYTES
         {
             return Err(LayerUploadError::SparseAtlasExhausted);
         }
-        self.mask_tiles.insert(key, pixels.to_vec());
+        self.end_artwork_move();
+        self.mask_tiles.insert(key, tile.shared_pixels());
         self.invalidate_raster_tile(owner, key.coordinate())
     }
 
@@ -1693,6 +1778,7 @@ impl GpuCompositeScene {
         &mut self,
         snapshot: &nyatidraw_tiles::TileSnapshot,
     ) -> Result<(), LayerUploadError> {
+        self.end_artwork_move();
         let owned = self.tree.mask_ids();
         let count = snapshot
             .coverage_iter()
@@ -1707,13 +1793,12 @@ impl GpuCompositeScene {
         {
             return Err(LayerUploadError::UnsupportedMip(key.mip));
         }
-        self.mask_tiles.clear();
-        for (key, tile) in snapshot
+        self.mask_surfaces.clear();
+        self.mask_tiles = snapshot
             .coverage_iter()
             .filter(|(key, _)| owned.contains(&key.mask))
-        {
-            self.upload_mask_tile(key, tile.pixels())?;
-        }
+            .map(|(key, tile)| (key, tile.shared_pixels()))
+            .collect();
         self.page_cache.clear();
         self.sparse_cache.clear();
         self.page_mips_dirty = true;
@@ -1754,6 +1839,7 @@ impl GpuCompositeScene {
                 actual: pixels.len(),
             });
         }
+        self.end_artwork_move();
         self.end_affine_for_layer(layer);
         let surface = self
             .rasters
@@ -1855,6 +1941,7 @@ impl GpuCompositeScene {
         index: usize,
     ) -> Result<(), LayerTreeError> {
         let invalidation = self.tree.reorder(node, new_parent, index)?;
+        self.end_artwork_move();
         self.end_affine_preview();
         self.page_cache.apply_invalidation(&invalidation);
         self.sparse_cache.apply_invalidation(&invalidation);
@@ -1876,6 +1963,7 @@ impl GpuCompositeScene {
         node: LayerTreeNode,
     ) -> Result<(), CompositeRenderError> {
         self.validate_empty_node_insert(parent, index, &node)?;
+        self.end_artwork_move();
         self.end_affine_preview();
         let node_id = node.id();
         let invalidation = self
@@ -2123,7 +2211,7 @@ impl GpuCompositeScene {
         let pixels = self
             .sparse_closed_tiles
             .get(&key)
-            .map_or(self.zero_tile.as_slice(), AsRef::as_ref);
+            .map_or(EMPTY_TILE.as_slice(), AsRef::as_ref);
         let surface = self
             .sparse_atlas
             .surface(SparseSurfaceKey::Raster(key))
@@ -2185,6 +2273,7 @@ impl GpuCompositeScene {
                     y: coordinate.y,
                 };
                 self.sparse_raster_has_original(key)
+                    || self.move_touches(layer.id, coordinate)
                     || self
                         .affine_preview
                         .as_ref()
@@ -2448,25 +2537,27 @@ impl GpuCompositeScene {
             .filter(|tile| !self.sparse_coordinates.contains(tile));
         let sparse_coordinates = visible_sparse_coordinates(
             viewport,
-            self.sparse_coordinates.iter().copied().chain(affine_sparse),
+            self.sparse_coordinates
+                .iter()
+                .copied()
+                .chain(affine_sparse)
+                .chain(
+                    self.move_preview
+                        .iter()
+                        .flat_map(|p| p.sparse_tiles(self.document_size))
+                        .filter(|c| !self.sparse_coordinates.contains(c)),
+                ),
         );
         self.write_viewport_uniform(viewport)?;
 
+        if minifying {
+            self.refresh_page_mips();
+        }
         let display = self.display.as_ref().expect("display ensured above");
         let root = self
             .groups
             .get(&self.tree.root_id())
             .ok_or(CompositeRenderError::UnknownGroup(self.tree.root_id()))?;
-        if minifying && self.page_mips_dirty {
-            self.area_reducer.rebuild(
-                &self.device,
-                &self.queue,
-                &self.source_layout,
-                &root.tile.texture,
-                0,
-            );
-            self.page_mips_dirty = false;
-        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2648,6 +2739,56 @@ impl GpuCompositeScene {
         self.queue.submit([encoder.finish()]);
     }
 
+    fn refresh_page_mips(&mut self) {
+        if self.page_mips_dirty {
+            self.area_reducer.rebuild(
+                &self.device,
+                &self.queue,
+                &self.source_layout,
+                &self.groups[&self.tree.root_id()].tile.texture,
+                0,
+            );
+            self.page_mips_dirty = false;
+        }
+    }
+
+    /// Capture a bounded, area-filtered page without workspace chrome or overlays.
+    ///
+    /// # Errors
+    /// Reports a missing page composite or an invalid readback layout.
+    fn stage_navigator(&mut self, longest_edge: u32) -> Result<crate::StagedPlane, String> {
+        if longest_edge == 0 {
+            return Err("empty navigator".into());
+        }
+        let root = self.tree.root_id();
+        for coordinate in page_tile_coordinates(self.document_size) {
+            self.ensure_group_tile(root, coordinate)
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        self.refresh_page_mips();
+        let texture = &self
+            .groups
+            .get(&root)
+            .ok_or("missing navigator root")?
+            .tile
+            .texture;
+        let mut size = self.document_size;
+        let mut level = 0;
+        while size[0].max(size[1]) > longest_edge && level + 1 < texture.mip_level_count() {
+            level += 1;
+            size = size.map(|side| (side / 2).max(1));
+        }
+        crate::stage_level(
+            &self.device,
+            &self.queue,
+            texture,
+            wgpu::Origin3d::ZERO,
+            size,
+            level,
+        )
+        .map_err(|e| format!("{e:?}"))
+    }
+
     fn ensure_group_tile(
         &mut self,
         group_id: GroupId,
@@ -2689,6 +2830,11 @@ impl GpuCompositeScene {
         coordinate: TileCoordinate,
         sparse: bool,
     ) -> StackInput {
+        if let LayerTreeNode::Raster(layer) = node
+            && self.move_touches(layer.id, coordinate)
+        {
+            return StackInput::Translation;
+        }
         if let LayerTreeNode::Raster(layer) = node
             && self
                 .affine_preview
@@ -2739,6 +2885,12 @@ impl GpuCompositeScene {
                 .ok_or(CompositeRenderError::SparseAtlasExhausted),
             StackInput::Scratch(index) => Ok(&self.composite_scratch[index].source_bind_group),
             StackInput::Transparent => Ok(&self.composite_scratch[0].source_bind_group),
+            StackInput::Translation => Ok(&self
+                .move_pipeline
+                .as_ref()
+                .expect("translation pipeline")
+                .image
+                .source_bind_group),
             StackInput::Affine => Ok(&self
                 .affine_preview
                 .as_ref()
@@ -2823,7 +2975,32 @@ impl GpuCompositeScene {
             accumulated = next;
         }
         let mut coverage = Vec::new();
+        let mut live_masks = Vec::new();
+        let mut moving = false;
         for operation in &mut passes {
+            if matches!(operation.input, StackInput::Translation) {
+                moving = true;
+                if let Some(preview) = &self.move_preview
+                    && preview.masked
+                {
+                    let offset = u32::try_from(coverage.len() / 4)
+                        .map_err(|_| CompositeRenderError::TooManyChildren)?;
+                    if offset > 0x003f_ffff {
+                        return Err(CompositeRenderError::TooManyChildren);
+                    }
+                    operation.params[7] = 0xc000_0001 | (offset << 8);
+                    live_masks.push((
+                        coverage.len() as u64,
+                        &self
+                            .move_pipeline
+                            .as_ref()
+                            .expect("translation pipeline")
+                            .mask,
+                    ));
+                    coverage.resize(coverage.len() + masks::PADDED_BYTES, 0);
+                }
+                continue;
+            }
             let owner = match operation.input {
                 StackInput::Page(LayerTreeNodeId::Raster(layer))
                 | StackInput::Sparse(SparseSurfaceKey::Raster(TileKey { layer, .. })) => {
@@ -2839,21 +3016,24 @@ impl GpuCompositeScene {
                 continue;
             };
             operation.params[7] = 0x8000_0000 | u32::from(mask.default_coverage);
-            if let Some(tile) = self.mask_tiles.get(&nyatidraw_tiles::CoverageTileKey {
+            let key = nyatidraw_tiles::CoverageTileKey {
                 mask: mask.id,
                 mip: 0,
                 x: coordinate.x,
                 y: coordinate.y,
-            }) {
-                if coverage.len().saturating_add(tile.len()) > masks::MAX_MASK_BYTES {
-                    return Err(CompositeRenderError::TooManyChildren);
-                }
-                let offset = u32::try_from(coverage.len() / 4)
-                    .map_err(|_| CompositeRenderError::TooManyChildren)?;
-                if offset > 0x003f_ffff {
-                    return Err(CompositeRenderError::TooManyChildren);
-                }
-                operation.params[7] |= 0x4000_0000 | (offset << 8);
+            };
+            let offset = u32::try_from(coverage.len() / 4)
+                .map_err(|_| CompositeRenderError::TooManyChildren)?;
+            if offset > 0x003f_ffff {
+                return Err(CompositeRenderError::TooManyChildren);
+            }
+            if let Some(tile) = self.mask_surfaces.get(&key) {
+                let len = coverage.len();
+                live_masks.push((len as u64, &tile.texture));
+                coverage.resize(len + masks::PADDED_BYTES, 0);
+                operation.params[7] = 0xc000_0001 | (offset << 8);
+            } else if let Some(tile) = self.mask_tiles.get(&key) {
+                operation.params[7] = 0xc000_0000 | (offset << 8);
                 coverage.extend_from_slice(tile);
             }
         }
@@ -2870,6 +3050,12 @@ impl GpuCompositeScene {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("nyatidraw-isolated-clipping-stack-tile"),
             });
+        if moving {
+            self.render_moved_tile(&mut encoder, coordinate);
+        }
+        for (offset, texture) in live_masks {
+            masks::copy_mask(&mut encoder, texture, &self.mask_buffers.coverage, offset);
+        }
         {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nyatidraw-stack-clear"),
@@ -3047,7 +3233,13 @@ fn create_composite_pipeline(
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nayati-composite-shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("stack_composite.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(
+            concat!(
+                include_str!("blend.wgsl"),
+                include_str!("stack_composite.wgsl")
+            )
+            .into(),
+        ),
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("nayati-composite-pipeline-layout"),
@@ -3199,20 +3391,37 @@ fn create_workspace_pipeline(
     format: wgpu::TextureFormat,
     blend: wgpu::BlendState,
 ) -> wgpu::RenderPipeline {
+    create_tile_pipeline(
+        device,
+        "nayati-workspace-tile",
+        [source_layout, workspace_layout],
+        shader_source,
+        &[Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(blend),
+            write_mask: wgpu::ColorWrites::ALL,
+        })],
+    )
+}
+
+fn create_tile_pipeline<const N: usize>(
+    device: &wgpu::Device,
+    label: &str,
+    layouts: [&wgpu::BindGroupLayout; N],
+    shader_source: &str,
+    targets: &[Option<wgpu::ColorTargetState>],
+) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("nayati-workspace-tile-shader"),
+        label: Some(label),
         source: wgpu::ShaderSource::Wgsl(shader_source.into()),
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("nayati-workspace-tile-pipeline-layout"),
-        bind_group_layouts: &[
-            crate::pipeline_slot(source_layout),
-            crate::pipeline_slot(workspace_layout),
-        ],
+        label: Some(label),
+        bind_group_layouts: &layouts.map(crate::pipeline_slot),
         ..Default::default()
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("nayati-workspace-tile-pipeline"),
+        label: Some(label),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
@@ -3227,11 +3436,7 @@ fn create_workspace_pipeline(
             module: &shader,
             entry_point: Some("fragment_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(blend),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets,
         }),
         #[cfg(not(target_arch = "wasm32"))]
         multiview: None,
@@ -3708,8 +3913,6 @@ fn has_off_page_ink(coordinate: TileCoordinate, document_size: [u32; 2], pixels:
 }
 
 fn sparse_slot_limit(device: &wgpu::Device) -> u32 {
-    // Browser limits are per texture, not per scene. Atlas banks let WebGPU
-    // reach the existing total budget even on devices exposing 256 layers.
     if cfg!(target_arch = "wasm32") {
         MAX_SPARSE_ATLAS_SLOTS
     } else {

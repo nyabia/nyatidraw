@@ -37,13 +37,6 @@ fn dispatch(canvas: &mut ActiveCanvas, command: TransformCommand) {
     settle(canvas);
 }
 
-fn cpu(snapshot: &TileSnapshot) -> BTreeMap<TileKey, Vec<u8>> {
-    snapshot
-        .iter()
-        .map(|(key, tile)| (key, tile.pixels().to_vec()))
-        .collect()
-}
-
 fn compare_gpu(canvas: &ActiveCanvas, expected: &TileSnapshot, checked: &BTreeSet<TileKey>) {
     for &key in checked {
         let actual = canvas.scene.readback_resident_raster_tile(key).unwrap();
@@ -244,8 +237,8 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
         .unwrap();
     settle(&mut canvas);
     let selection = canvas.selection.clone().unwrap();
-    let before_cpu = cpu(&before);
-    assert_eq!(canvas.cpu_tiles, before_cpu);
+    let original_tiles = before.clone();
+    assert_eq!(canvas.committed_tiles, original_tiles);
     let mut checked: BTreeSet<_> = before.iter().map(|(key, _)| key).collect();
     let before_history = canvas.projection.current().history.clone();
     canvas
@@ -278,7 +271,7 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
             "selecting a tool must not capture artwork"
         );
     }
-    assert_eq!(canvas.cpu_tiles, before_cpu);
+    assert_eq!(canvas.committed_tiles, original_tiles);
     assert_eq!(canvas.projection.current().history, before_history);
     // A switch out of an unchanged explicit draft is a discard with no new
     // history node. A cancelled asynchronous Begin cannot resurrect the draft.
@@ -311,7 +304,7 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
     settle(&mut canvas);
     assert!(!canvas.transform_active());
     assert_eq!(canvas.selection.as_deref(), Some(selection.as_ref()));
-    assert_eq!(canvas.cpu_tiles, before_cpu);
+    assert_eq!(canvas.committed_tiles, original_tiles);
     // One more independent Escape clears only the completed selection.
     canvas
         .apply_editor_command(
@@ -327,7 +320,7 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
     );
     settle(&mut canvas);
     assert!(canvas.selection.is_none());
-    assert_eq!(canvas.cpu_tiles, before_cpu);
+    assert_eq!(canvas.committed_tiles, original_tiles);
     canvas
         .enqueue_edit(EditCommand::SelectLasso {
             vertices: vec![[-8, -8], [8, -8], [8, 8], [-8, 8]],
@@ -398,7 +391,7 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
         canvas.scene.has_affine_preview(),
         "native gesture did not use the affine shader"
     );
-    assert_eq!(canvas.cpu_tiles, before_cpu);
+    assert_eq!(canvas.committed_tiles, original_tiles);
     // A preview already executing must be discarded before its cancellation
     // response, while preserving the source selection and durable artwork.
     canvas
@@ -418,7 +411,7 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
     settle(&mut canvas);
     assert!(!canvas.transform_active());
     assert_eq!(canvas.selection.as_deref(), Some(selection.as_ref()));
-    assert_eq!(canvas.cpu_tiles, before_cpu);
+    assert_eq!(canvas.committed_tiles, original_tiles);
     dispatch(&mut canvas, TransformCommand::Begin);
     let chosen = AffineTransform {
         offset_milli: [266_000, 7000],
@@ -450,13 +443,13 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
     assert_eq!(canvas.transform_display.as_ref(), Some(&before));
     assert!(Arc::ptr_eq(canvas.selection.as_ref().unwrap(), &selection));
     assert_eq!(
-        canvas.cpu_tiles, before_cpu,
+        canvas.committed_tiles, original_tiles,
         "preview overwrote durable CPU cache"
     );
     compare_gpu(&canvas, &before, &checked);
     compare_affine_composite(&mut canvas, &preview, &checked);
     dispatch(&mut canvas, TransformCommand::Cancel);
-    assert_eq!(canvas.cpu_tiles, before_cpu);
+    assert_eq!(canvas.committed_tiles, original_tiles);
     assert_eq!(canvas.selection.as_deref(), Some(selection.as_ref()));
     assert!(canvas.transform_display.is_none());
     compare_gpu(&canvas, &before, &checked);
@@ -477,7 +470,7 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
     compare_gpu(&canvas, &fallback, &checked);
     compare_affine_composite(&mut canvas, &fallback, &checked);
     dispatch(&mut canvas, TransformCommand::Cancel);
-    assert_eq!(canvas.cpu_tiles, before_cpu);
+    assert_eq!(canvas.committed_tiles, original_tiles);
     compare_gpu(&canvas, &before, &checked);
 
     dispatch(&mut canvas, TransformCommand::Begin);
@@ -516,7 +509,7 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
         canvas.projection.current().history.entries.len(),
         before_history.entries.len() + 1
     );
-    assert_eq!(canvas.cpu_tiles, cpu(&preview));
+    assert_eq!(canvas.committed_tiles, preview);
     assert!(canvas.stroke.transform_projection.is_none());
     assert!(
         canvas
@@ -559,7 +552,7 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
         )
         .unwrap();
     settle(&mut canvas);
-    assert_eq!(canvas.cpu_tiles, cpu(&valid));
+    assert_eq!(canvas.committed_tiles, valid);
     assert_eq!(canvas.drawing.tool, DrawingTool::Brush);
     canvas
         .apply_editor_command(
@@ -570,7 +563,7 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
         )
         .unwrap();
     settle(&mut canvas);
-    assert_eq!(canvas.cpu_tiles, cpu(&preview));
+    assert_eq!(canvas.committed_tiles, preview);
     canvas
         .apply_editor_command(
             EditorCommand::Project(ProjectCommand::Save),

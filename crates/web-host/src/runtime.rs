@@ -534,7 +534,7 @@ impl Editor {
             if runtime.gpu_failed {
                 return Err("화면이 중단되었습니다. 작업 저장 후 새로고침해주세요.".into());
             }
-            runtime.cancel_artwork_move()?;
+            runtime.cancel_artwork_move();
             runtime.clear_transform_drag();
             let draft_before = runtime.has_edit_draft();
             let edited = operation(runtime);
@@ -678,7 +678,7 @@ impl Editor {
             let point = Point { x, y };
             match phase {
                 "resize" => {
-                    runtime.cancel_artwork_move()?;
+                    runtime.cancel_artwork_move();
                     runtime.pan_start = None;
                     runtime.rotation_start = None;
                     runtime.touch_view_start = None;
@@ -788,7 +788,7 @@ impl Editor {
                 "cancel" | "overflow" => {
                     runtime.touch_view_start = None;
                     if runtime.artwork_move.is_some() {
-                        runtime.cancel_artwork_move()?;
+                        runtime.cancel_artwork_move();
                         refresh = true;
                         return Ok(());
                     }
@@ -2241,6 +2241,14 @@ impl Runtime {
 
     fn apply_stroke(&mut self, update: &CanvasUpdate) -> Result<(), String> {
         self.apply_update(update, true)
+    }
+
+    pub(crate) fn stage_panel(
+        &mut self,
+        sample: nyatidraw_api::PanelSample,
+    ) -> Result<nyatidraw_paint_gpu::StagedPlane, String> {
+        self.flush_pending_uploads()?;
+        self.renderer.stage_panel(sample)
     }
 
     fn flush_pending_uploads(&mut self) -> Result<(), String> {

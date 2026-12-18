@@ -63,7 +63,10 @@ fn fit_span(points: &mut [[f64; 2]], depth: u32) -> bool {
         remember_split(&mut split, sample_index, error[0].hypot(error[1]));
     }
     if let Some((_, pivot)) = split {
-        if !major_reversed && !visible_corner(points, pivot) && fit_rows(points, major) {
+        if !major_reversed
+            && !visible_corner(points, pivot)
+            && ((depth == 0 && fit_quantized_line(points, major)) || fit_rows(points, major))
+        {
             return true;
         }
         return fit_span(&mut points[..=pivot], depth + 1)
@@ -90,6 +93,52 @@ fn fit_span(points: &mut [[f64; 2]], depth: u32) -> bool {
         previous = chord_fraction;
     }
     changed
+}
+
+// A rounded release can tilt the endpoint chord enough to miss intermediate cells.
+// Intersect all admissible slopes from the press, without moving either endpoint.
+fn fit_quantized_line(points: &mut [[f64; 2]], major: usize) -> bool {
+    let minor = 1 - major;
+    let end = points.len() - 1;
+    let start = points[0];
+    let delta = sub(points[end], start);
+    let direction = delta.map(f64::signum);
+    let chart = |p: [f64; 2]| [major, minor].map(|i| (p[i] - start[i]) * direction[i]);
+    let [width, height] = chart(points[end]);
+    if width <= 1.0 || height <= GRID_EPSILON {
+        return false;
+    }
+    let mut previous = [0.0; 2];
+    let mut low = 0.0_f64;
+    let mut high = f64::INFINITY;
+    for &point in &points[1..] {
+        let [x, y] = chart(point);
+        if x < previous[0] || y < previous[1] {
+            return false;
+        }
+        previous = [x, y];
+        low = low.max((y - 0.5) / (x + 0.5).min(width));
+        if x > 0.5 {
+            high = high.min((y + 0.5).min(height) / (x - 0.5));
+        }
+        if low > high {
+            return false;
+        }
+    }
+    let slope = f64::midpoint(low, high);
+    for point in &mut points[1..end] {
+        let [x, y] = chart(*point);
+        if (width - x).abs() < GRID_EPSILON && (height - y).abs() < GRID_EPSILON {
+            continue;
+        }
+        let projected = (x + y * slope) / (1.0 + slope * slope);
+        let t = projected
+            .clamp((y - 0.5) / slope, (y + 0.5).min(height) / slope)
+            .clamp(x - 0.5, (x + 0.5).min(width));
+        point[major] = direction[major].mul_add(t, start[major]);
+        point[minor] = direction[minor].mul_add(t * slope, start[minor]);
+    }
+    true
 }
 
 fn visible_corner(points: &[[f64; 2]], pivot: usize) -> bool {
@@ -344,6 +393,34 @@ mod tests {
             for segment in points.windows(2) {
                 assert!((segment[1][1] - 0.625 - 0.1 * (segment[1][0] - 0.375)).abs() < 1e-9);
                 assert!((segment[1][0] - segment[0][0]) * sign >= 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_integer_motion_with_a_rounded_release_does_not_saw_back_and_forth() {
+        for (span, samples) in [(520., 62), (113., 125)] {
+            for swapped in [false, true] {
+                let orient = |[x, y]: [f64; 2]| if swapped { [-y, x] } else { [x, -y] };
+                let raw: Vec<_> = (0..=samples)
+                    .chain([samples])
+                    .map(|i| {
+                        let x = span * f64::from(i) / f64::from(samples);
+                        orient([x.round(), (0.13 * x).round()])
+                    })
+                    .collect();
+                let mut points = raw.clone();
+                assert!(reconstruct(&mut points));
+                within_cells(&raw, &points);
+                for &point in &points[1..points.len() - 2] {
+                    let [x, y] = point.map(f64::abs);
+                    let (x, y) = if swapped { (y, x) } else { (x, y) };
+                    assert!((0.13 * x - y).abs() < 0.1);
+                }
+                assert_eq!(
+                    points[points.len() - 2].map(f64::to_bits),
+                    raw.last().unwrap().map(f64::to_bits)
+                );
             }
         }
     }

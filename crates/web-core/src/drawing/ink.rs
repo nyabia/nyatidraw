@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nyatidraw_api::RasterEditTarget;
+use nyatidraw_api::BrushEffect;
 use nyatidraw_input::{PointerPhase, ViewportTransform};
 
 use super::{ActiveStroke, MAX_UPDATE_RASTER_WORK, MAX_UPDATE_TILES, grid_view_for};
@@ -27,7 +27,7 @@ pub(super) struct InkFootprint {
 
 impl InkFootprint {
     #[allow(clippy::cast_possible_truncation)]
-    fn new(stroke: &ActiveStroke) -> Self {
+    pub(super) fn new(stroke: &ActiveStroke) -> Self {
         let mut footprint = Self {
             keys: BTreeMap::new(),
             min: [i32::MIN; 2],
@@ -44,7 +44,12 @@ impl InkFootprint {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn admit(&mut self, layer: LayerId, sequence: u64, dabs: &[BrushDab]) -> Result<(), WebError> {
+    pub(super) fn admit(
+        &mut self,
+        layer: LayerId,
+        sequence: u64,
+        dabs: &[BrushDab],
+    ) -> Result<(), WebError> {
         let mut work = 0.0;
         let mut count = 0;
         let edge = f64::from(TILE_EDGE);
@@ -96,28 +101,27 @@ impl InkFootprint {
 }
 
 impl WebDocument {
-    /// Whether this tool and target use image dabs, independent of layer editability.
     #[must_use]
-    pub fn supports_gpu_ink(&self) -> bool {
-        !self.brush_settings().mode.is_wet()
-            && (self.tool != crate::WebTool::SoftBrush
-                || self.brush_blend_mode() == nyatidraw_api::LayerBlendMode::Normal)
-            && self.raster_target() == RasterEditTarget::Image(self.active_layer())
+    pub fn ink_effect(&self) -> Option<BrushEffect> {
+        self.stroke.as_ref()?.effect
+    }
+
+    #[must_use]
+    pub fn ink_mask(&self) -> Option<(nyatidraw_document::LayerMask, [u8; 4])> {
+        let stroke = self.stroke.as_ref()?;
+        Some((stroke.mask?, stroke.color))
     }
 
     /// Captures a stroke without modifying the document's pixels. The host must
     /// retain the same mouse grid view or invalidate it before Move and End.
     /// # Errors
-    /// Rejects wet tools, mask targets and the normal stroke-start errors.
+    /// Rejects non-editable targets, invalid tool combinations and invalid samples.
     pub fn begin_ink(
         &mut self,
         point: StrokePoint,
         view: ViewportTransform,
         mouse_grid: bool,
     ) -> Result<InkBatch, WebError> {
-        if !self.supports_gpu_ink() {
-            return Err(WebError::InvalidBrush);
-        }
         let grid = if mouse_grid {
             grid_view_for(view)
         } else {
@@ -175,8 +179,12 @@ impl WebDocument {
 
     fn admit_ink(&mut self, dabs: Vec<BrushDab>) -> Result<InkBatch, WebError> {
         let stroke = self.stroke.as_mut().ok_or(WebError::NoStroke)?;
-        let ink = stroke.ink.as_mut().ok_or(WebError::NoStroke)?;
-        ink.admit(stroke.before.active, stroke.evaluation.last.sequence, &dabs)
+        stroke
+            .admit_work(&dabs)
+            .and_then(|()| {
+                let ink = stroke.ink.as_mut().ok_or(WebError::NoStroke)?;
+                ink.admit(stroke.before.active, stroke.evaluation.last.sequence, &dabs)
+            })
             .inspect_err(|_| {
                 self.cancel_stroke();
             })?;
@@ -211,6 +219,20 @@ impl WebDocument {
 }
 
 impl ActiveStroke {
+    pub(super) fn admit_work(&mut self, dabs: &[BrushDab]) -> Result<(), WebError> {
+        if self.mask.is_some() {
+            self.mask_work.admit(dabs).map_err(|_|WebError::EditRejected(
+                "마스크 획의 작업 한도를 넘어 현재 선을 취소했습니다. 더 짧게 나누어 그려주세요.".into()
+            ))?;
+        }
+        if self.effect.is_some() {
+            self.wet_work
+                .admit(self.before.active, dabs)
+                .map_err(|_| WebError::LimitExceeded)?;
+        }
+        Ok(())
+    }
+
     fn readback(
         &mut self,
         mut tiles: Vec<(TileKey, Vec<u8>)>,
@@ -223,11 +245,30 @@ impl ActiveStroke {
             return Err(WebError::InvalidPixels);
         }
         let before = &self.before.tiles;
+        let expected_bytes = if self.mask.is_some() {
+            nyatidraw_tiles::COVERAGE_TILE_BYTE_LEN
+        } else {
+            TILE_BYTE_LEN
+        };
         for (key, bytes) in &tiles {
             // Removing also detects duplicate unchanged or transparent entries.
-            if keys.remove(key).is_none() || bytes.len() != TILE_BYTE_LEN {
+            if keys.remove(key).is_none() || bytes.len() != expected_bytes {
                 return Err(WebError::InvalidPixels);
             }
+        }
+        if let Some(mask) = self.mask {
+            let next = nyatidraw_paint_cpu::apply_rendered_mask(
+                before,
+                self.before.active,
+                mask,
+                self.selection.as_deref(),
+                tiles,
+            )
+            .map_err(|_| WebError::InvalidPixels)?;
+            if !within_resident_tile_budget(&next) {
+                return Err(WebError::LimitExceeded);
+            }
+            return Ok((next.root() != before.root()).then_some(next));
         }
         tiles.retain(|(key, bytes)| match before.get(*key) {
             Some(old) => old.pixels() != bytes.as_slice(),
@@ -237,7 +278,15 @@ impl ActiveStroke {
             return Ok(None);
         }
         for (key, bytes) in &tiles {
-            self.validate_ink_tile(*key, bytes)?;
+            nyatidraw_stroke::validate_ink_tile(
+                before,
+                *key,
+                bytes,
+                self.selection.as_deref(),
+                self.alpha_locked,
+                self.erase,
+            )
+            .map_err(|_| WebError::InvalidPixels)?;
         }
         let next = before
             .with_replacements(tiles)
@@ -246,39 +295,5 @@ impl ActiveStroke {
             return Err(WebError::LimitExceeded);
         }
         Ok(Some(next))
-    }
-
-    fn validate_ink_tile(&self, key: TileKey, bytes: &[u8]) -> Result<(), WebError> {
-        let old = self
-            .before
-            .tiles
-            .get(key)
-            .map(nyatidraw_tiles::TileObject::pixels);
-        let (ox, oy) = key.pixel_origin();
-        for (index, pixel) in bytes.chunks_exact(4).enumerate() {
-            let alpha = pixel[3];
-            if pixel[0] > alpha || pixel[1] > alpha || pixel[2] > alpha {
-                return Err(WebError::InvalidPixels);
-            }
-            if self.alpha_locked || self.erase {
-                let prior = old.map_or(0, |pixels| pixels[index * 4 + 3]);
-                if alpha > prior || (self.alpha_locked && alpha != prior) {
-                    return Err(WebError::InvalidPixels);
-                }
-            }
-            if let Some(selection) = &self.selection {
-                let prior = old.map_or(&[0; 4][..], |pixels| &pixels[index * 4..][..4]);
-                if prior != pixel {
-                    let i = i64::try_from(index).map_err(|_| WebError::InvalidPixels)?;
-                    let edge = i64::from(TILE_EDGE);
-                    let x = i32::try_from(ox + i % edge).map_err(|_| WebError::InvalidPixels)?;
-                    let y = i32::try_from(oy + i / edge).map_err(|_| WebError::InvalidPixels)?;
-                    if selection.coverage_signed(x, y) == 0 {
-                        return Err(WebError::InvalidPixels);
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }

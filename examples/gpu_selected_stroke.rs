@@ -1,4 +1,4 @@
-//! Real GPU/CPU selected stroke comparison, including sparse padding and Cancel.
+//! Real Live/standalone GPU stroke comparison, including sparse padding and Cancel.
 use nyatidraw_api::{ContentRootId, GroupId, LayerId, SnapshotId};
 use nyatidraw_brush::{
     BrushEvaluator, BrushPreset, BrushPresetId, BrushSnapshot, RoundBrushEvaluator,
@@ -7,9 +7,8 @@ use nyatidraw_brush::{
 use nyatidraw_document::{GroupNode, LayerNode, LayerTree, LayerTreeNode};
 use nyatidraw_input::{PenButtons, Point, PointerPhase, StylusSample};
 use nyatidraw_paint_gpu::{GpuCompositeScene, GpuRoundDabPainter, LiveStrokeDisposition};
-use nyatidraw_stroke::{
-    MaterializationStrategy, StrokeColor, StrokeCommit, StrokeSelection, materialize_with_strategy,
-};
+use nyatidraw_stroke::StrokeMaterializer;
+use nyatidraw_stroke::{StrokeColor, StrokeCommit, StrokeSelection};
 use nyatidraw_tiles::{TILE_BYTE_LEN, TileKey, TileSnapshot};
 use std::sync::Arc;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -370,13 +369,10 @@ fn main() -> Result<()> {
                 )
                 .map_err(debug_error)
             };
-            let expected = materialize_with_strategy(
-                MaterializationStrategy::CpuReplay,
-                &seal(Some(mask.clone()))?,
-                &before,
-            )
-            .map_err(debug_error)?
-            .after;
+            let expected = nyatidraw_paint_gpu::HeadlessInk
+                .materialize(&seal(Some(mask.clone()))?, &before)
+                .map_err(debug_error)?
+                .after;
             if !empty && expected == before {
                 return Err("nonempty selected stroke fixture did not change artwork".into());
             }
@@ -436,13 +432,10 @@ fn main() -> Result<()> {
                     .map_err(debug_error)?;
             }
             painter.set_selection_mask(None);
-            let all = materialize_with_strategy(
-                MaterializationStrategy::CpuReplay,
-                &seal(None)?,
-                &before,
-            )
-            .map_err(debug_error)?
-            .after;
+            let all = nyatidraw_paint_gpu::HeadlessInk
+                .materialize(&seal(None)?, &before)
+                .map_err(debug_error)?
+                .after;
             let token = scene.begin_live_stroke(LayerId(1)).map_err(debug_error)?;
             scene
                 .apply_live_dabs(&mut painter, token, &dabs)

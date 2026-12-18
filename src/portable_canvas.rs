@@ -1,10 +1,16 @@
 use crate::{
+    gpui_host::backdrop,
     live_ink::{CloseStatus, LiveInkBridge, NativeInputIntent},
     native_canvas::SharedGpuCanvas,
+    performance::{FrameBatch, FrameMark, Span, Stage, frame_mark},
+    texture_presenter::BackdropRequest,
 };
-use gpui_kit::{prelude::*, *};
+use gpui_kit::{
+    AnyElement, App, Bounds, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollEvent, Window, canvas, div, prelude::*, px,
+};
 use nyatidraw_editor_gpui::PenScroll;
-use nyatidraw_input::{PointerPhase, StylusSample, ViewportTransform};
+use nyatidraw_input::{PenButtons, PointerPhase, StylusSample, ViewportTransform};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -17,8 +23,23 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+#[path = "portable_canvas/linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "portable_canvas/macos.rs"]
+mod platform;
+#[path = "portable_canvas/present.rs"]
+mod present;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Placement {
+    origin: [f32; 2],
+    size: [f32; 2],
+    scale: f32,
+}
+
 struct Frame {
-    pixels: image::Frame,
     viewport: Option<ViewportTransform>,
     epoch: u64,
 }
@@ -26,8 +47,11 @@ struct Frame {
 #[derive(Default)]
 struct Mailbox {
     latest: Mutex<Option<Frame>>,
+    backdrop: Mutex<Option<BackdropRequest>>,
     reopen: AtomicBool,
     stopped: AtomicBool,
+    hidden: AtomicBool,
+    present: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -37,11 +61,16 @@ struct Canvas {
     scroll: PenScroll,
     pending: Arc<Mailbox>,
     wake: SyncSender<()>,
-    displayed: RefCell<Option<Arc<RenderImage>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    child: RefCell<platform::Child>,
+    placement: Cell<Option<Placement>>,
+    backdrop: RefCell<backdrop::Backdrop>,
     origin: Cell<Point<Pixels>>,
     visible: Cell<bool>,
     drag: Cell<Option<Drag>>,
+    coordinates: PointerSpace,
     motion_trace: Option<RefCell<MotionTrace>>,
+    integer_mouse: Cell<bool>,
     sequence: Cell<u64>,
     clock: Instant,
 }
@@ -52,31 +81,67 @@ enum Drag {
     Pan(MouseButton, Point<Pixels>),
 }
 
+#[derive(Clone, Copy)]
+enum PointerSpace {
+    Wayland,
+    X11,
+    AppKit,
+    Other,
+}
+
+impl PointerSpace {
+    fn new(window: &Window) -> Self {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+            Ok(RawWindowHandle::Wayland(_)) => Self::Wayland,
+            Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)) => Self::X11,
+            Ok(RawWindowHandle::AppKit(_)) => Self::AppKit,
+            _ => Self::Other,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Wayland => "wayland",
+            Self::X11 => "x11",
+            Self::AppKit => "appkit",
+            Self::Other => "unknown",
+        }
+    }
+
+    fn physical(self, position: Point<Pixels>, scale: f64) -> [f64; 2] {
+        [position.x, position.y].map(|v| {
+            let logical = f32::from(v);
+            match self {
+                Self::X11 => nyatidraw_input_platform::x11_physical_pixel(logical, scale),
+                _ => f64::from(logical) * scale,
+            }
+        })
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn local(self, position: [f64; 2], origin: Point<Pixels>, scale: f64) -> [f64; 2] {
+        let start = [origin.x, origin.y].map(|v| {
+            let v = f32::from(v);
+            match self {
+                Self::X11 => f64::from((v * scale as f32).round()),
+                Self::Wayland => f64::from(v.round()) * scale,
+                _ => f64::from(v) * scale,
+            }
+        });
+        [0, 1].map(|axis| position[axis] - start[axis])
+    }
+}
+
 struct MotionTrace {
     backend: &'static str,
-    last: Option<Point<Pixels>>,
+    last: Option<[f64; 2]>,
     moves: u64,
     fractional: u64,
 }
 
 impl MotionTrace {
-    fn new(window: &Window) -> Self {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let backend = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
-            Ok(RawWindowHandle::Wayland(_)) => "wayland",
-            Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)) => "x11",
-            Ok(RawWindowHandle::AppKit(_)) => "appkit",
-            _ => "unknown",
-        };
-        Self {
-            backend,
-            last: None,
-            moves: 0,
-            fractional: 0,
-        }
-    }
-
-    fn record(&mut self, phase: PointerPhase, position: Point<Pixels>, zoom: f64, scale: f64) {
+    fn record(&mut self, phase: PointerPhase, position: [f64; 2], zoom: f64, scale: f64) {
         if phase == PointerPhase::Begin {
             self.last = Some(position);
             self.moves = 0;
@@ -84,15 +149,13 @@ impl MotionTrace {
             return;
         }
         if let Some(previous) = self.last.replace(position)
-            && position != previous
+            && position.map(f64::to_bits) != previous.map(f64::to_bits)
         {
-            let delta = position - previous;
             self.moves += 1;
-            // Ignore fixed-point conversion noise in diagnostics only.
-            if [delta.x, delta.y].into_iter().any(|axis| {
-                let distance = f32::from(axis);
-                (distance - distance.round()).abs() >= 1.0 / 1024.0
-            }) {
+            if [0, 1]
+                .into_iter()
+                .any(|axis| (position[axis] - previous[axis]).fract().abs() > f64::EPSILON)
+            {
                 self.fractional += 1;
             }
         }
@@ -109,11 +172,17 @@ impl Drop for Canvas {
     fn drop(&mut self) {
         self.pending.stopped.store(true, Ordering::Release);
         let _ = self.wake.try_send(());
+        // The renderer must release its surface before the native child is destroyed.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
 impl DesktopCanvasHandle {
     pub(crate) fn create(ink: &LiveInkBridge, window: &Window) -> Result<Self, String> {
+        let instance = wgpu::Instance::default();
+        let (child, surface) = platform::Child::new(window, &instance)?;
         let (wake, rx) = sync_channel(1);
         let notify = wake.clone();
         ink.set_redraw_notifier(Arc::new(move || {
@@ -122,29 +191,42 @@ impl DesktopCanvasHandle {
         let pending = Arc::new(Mailbox::default());
         let worker = pending.clone();
         let bridge = ink.clone();
-        std::thread::Builder::new()
+        let renderer = std::thread::Builder::new()
             .name("nyatidraw-portable-render".into())
             .spawn(move || {
-                if let Err(reason) = render_worker(&bridge, &worker, rx) {
+                if let Err(reason) = render_worker(&bridge, &worker, &rx, &instance, surface) {
                     worker.stopped.store(true, Ordering::Release);
                     bridge.publish_workspace_error(reason);
                     if bridge.is_closing() {
                         bridge.publish_close_status(CloseStatus::Ready);
                     }
                 }
+                crate::performance::flush("render");
             })
             .map_err(|e| e.to_string())?;
+        let coordinates = PointerSpace::new(window);
         Ok(Self(Rc::new(Canvas {
             ink: ink.clone(),
             scroll: PenScroll::default(),
             pending,
             wake,
-            displayed: RefCell::default(),
+            worker: Some(renderer),
+            child: RefCell::new(child),
+            placement: Cell::default(),
+            backdrop: RefCell::default(),
             origin: Cell::default(),
             visible: Cell::new(true),
             drag: Cell::default(),
-            motion_trace: std::env::var_os("NAYATI_MOUSE_INPUT_TRACE")
-                .map(|_| RefCell::new(MotionTrace::new(window))),
+            coordinates,
+            motion_trace: std::env::var_os("NAYATI_MOUSE_INPUT_TRACE").map(|_| {
+                RefCell::new(MotionTrace {
+                    backend: coordinates.name(),
+                    last: None,
+                    moves: 0,
+                    fractional: 0,
+                })
+            }),
+            integer_mouse: Cell::new(false),
             sequence: Cell::new(1),
             clock: Instant::now(),
         })))
@@ -186,7 +268,7 @@ impl DesktopCanvasHandle {
                 state.send(
                     StylusSample {
                         phase: PointerPhase::End,
-                        buttons: Default::default(),
+                        buttons: PenButtons::default(),
                         ..last
                     },
                     false,
@@ -211,10 +293,30 @@ impl DesktopCanvasHandle {
         }
     }
 
+    pub(crate) fn request_backdrop(&self, request: BackdropRequest) {
+        self.0.pending.backdrop.lock().unwrap().replace(request);
+        self.0.ink.request_redraw();
+    }
+
     pub(crate) fn set_visible(&self, visible: bool) {
-        if self.0.visible.replace(visible) && !visible {
-            self.0.end_drag(None);
+        let canvas = &self.0;
+        let visible = visible && !canvas.ink.workspace_failed();
+        if canvas.visible.replace(visible) == visible {
+            return;
         }
+        if !visible {
+            canvas.end_drag(None);
+            canvas.ink.set_brush_hover(None);
+            canvas.pending.hidden.store(true, Ordering::Release);
+            let _present = canvas
+                .pending
+                .present
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            canvas.child.borrow_mut().hide();
+        }
+        canvas.placement.set(None);
+        canvas.ink.request_redraw();
     }
 
     pub(crate) fn element(&self, window: &mut Window, _: &mut App) -> AnyElement {
@@ -223,8 +325,9 @@ impl DesktopCanvasHandle {
             state.end_drag(None);
         }
         let mut area = div().size_full().flex().flex_col().overflow_hidden();
-        if let nyatidraw_api::WorkspaceProjection::Error { summary } =
-            state.ink.protocol_snapshot().0.workspace
+        if state.ink.workspace_failed()
+            && let nyatidraw_api::WorkspaceProjection::Error { summary } =
+                state.ink.protocol_snapshot().0.workspace
         {
             return area.child(summary).into_any_element();
         }
@@ -235,7 +338,7 @@ impl DesktopCanvasHandle {
         {
             area = area.child(notice);
         }
-        let draw = state.clone();
+        let draw = self.clone();
         let mut surface = div()
             .id("native-canvas")
             .flex_1()
@@ -250,10 +353,16 @@ impl DesktopCanvasHandle {
                 .on_mouse_up(button, move |e, _, _| up.release(e))
                 .on_mouse_up_out(button, move |e, _, _| outside.release(e));
         }
+        let hover = state.clone();
         let motion = state.clone();
         let wheel = state.clone();
         area.child(
             surface
+                .on_hover(move |inside, _, _| {
+                    if !inside {
+                        hover.ink.set_brush_hover(None);
+                    }
+                })
                 .on_mouse_move(move |e, _, _| motion.motion(e))
                 .on_scroll(move |e, _, cx| {
                     wheel.wheel(e);
@@ -261,21 +370,18 @@ impl DesktopCanvasHandle {
                 })
                 .child(
                     canvas(
-                        move |bounds, window, cx| draw.frame(bounds, window, cx),
-                        |bounds, frame, window, _| {
-                            if let Some(image) = frame {
-                                if let Err(err) = window.paint_image(
-                                    bounds,
-                                    bounds,
-                                    Corners::default(),
-                                    image,
-                                    0,
-                                    false,
-                                ) {
-                                    eprintln!("canvas paint: {err}");
-                                }
+                        move |bounds, window, cx| {
+                            let state = &draw.0;
+                            state.frame(bounds, window);
+                            let mut backdrop = state.backdrop.borrow_mut();
+                            if state.visible.get() {
+                                backdrop.clear(window, cx);
+                                None
+                            } else {
+                                backdrop.prepaint(bounds, &draw, &state.ink, true, window, cx)
                             }
                         },
+                        backdrop::paint,
                     )
                     .size_full(),
                 ),
@@ -286,17 +392,23 @@ impl DesktopCanvasHandle {
 
 impl Canvas {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn frame(
-        &self,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Arc<RenderImage>> {
+    fn frame(&self, bounds: Bounds<Pixels>, window: &Window) {
         let scale = window.scale_factor();
         let [w, h] = [bounds.size.width, bounds.size.height]
             .map(|v| (f32::from(v) * scale).round().max(1.) as u32);
         if self.origin.replace(bounds.origin) != bounds.origin {
             self.end_drag(None);
+        }
+        let placement = Placement {
+            origin: [bounds.origin.x, bounds.origin.y].map(f32::from),
+            size: [bounds.size.width, bounds.size.height].map(f32::from),
+            scale,
+        };
+        if self.visible.get() && self.placement.replace(Some(placement)) != Some(placement) {
+            self.child.borrow_mut().position(placement);
+            self.pending.hidden.store(false, Ordering::Release);
+            self.ink.set_canvas_client_css_origin(Some([0., 0.]));
+            self.ink.request_redraw();
         }
         if self.ink.publish_canvas_surface(w, h, f64::from(scale)) {
             self.end_drag(None);
@@ -305,22 +417,16 @@ impl Canvas {
         let latest = self.pending.latest.lock().unwrap().take();
         if let Some(frame) = latest
             && frame.epoch == self.ink.canvas_viewport_snapshot().geometry_epoch
+            && let Some(v) = frame.viewport
         {
-            if let Some(v) = frame.viewport {
-                let _ = self.ink.publish_renderer_view(
-                    v.pan,
-                    v.zoom,
-                    v.rotation_radians,
-                    v.mirrored_horizontal,
-                    frame.epoch,
-                );
-            }
-            let image = Arc::new(RenderImage::new([frame.pixels]));
-            if let Some(old) = self.displayed.replace(Some(image)) {
-                cx.drop_image(old, Some(window));
-            }
+            let _ = self.ink.publish_renderer_view(
+                v.pan,
+                v.zoom,
+                v.rotation_radians,
+                v.mirrored_horizontal,
+                frame.epoch,
+            );
         }
-        self.displayed.borrow().clone()
     }
 
     fn start(&self, e: &MouseDownEvent) {
@@ -361,6 +467,11 @@ impl Canvas {
             self.end_drag(None);
             return;
         }
+        let scale = self.ink.canvas_viewport_snapshot().scale;
+        let physical = self.coordinates.physical(e.position, scale);
+        let local = self.coordinates.local(physical, self.origin.get(), scale);
+        self.ink
+            .set_brush_hover(Some(local.map(|v| v.round() as i32)));
         match self.drag.get() {
             Some(Drag::Draw(_)) => self.sample(e.position, PointerPhase::Move, false, false),
             Some(Drag::Pan(button, previous)) => {
@@ -410,7 +521,7 @@ impl Canvas {
                 self.send(
                     StylusSample {
                         phase: PointerPhase::Cancel,
-                        buttons: Default::default(),
+                        buttons: PenButtons::default(),
                         ..last
                     },
                     false,
@@ -425,16 +536,19 @@ impl Canvas {
         let Some(transform) = view.window_viewport_transform() else {
             return;
         };
+        let physical = self.coordinates.physical(position, view.scale);
+        let integral = physical.iter().all(|v| v.fract().abs() < f64::EPSILON);
+        self.integer_mouse
+            .set(integral && (phase == PointerPhase::Begin || self.integer_mouse.get()));
         if let Some(trace) = &self.motion_trace {
             trace
                 .borrow_mut()
-                .record(phase, position, view.zoom, view.scale);
+                .record(phase, physical, view.zoom, view.scale);
         }
-        let origin = self.origin.get();
-        let Some(point) = transform.logical_to_document(nyatidraw_input::Point {
-            x: f64::from(f32::from(position.x)) - f64::from(f32::from(origin.x)),
-            y: f64::from(f32::from(position.y)) - f64::from(f32::from(origin.y)),
-        }) else {
+        let [x, y] = self
+            .coordinates
+            .local(physical, self.origin.get(), view.scale);
+        let Some(point) = transform.window_to_document(nyatidraw_input::Point { x, y }) else {
             return;
         };
         self.send(
@@ -449,7 +563,7 @@ impl Canvas {
                 twist_radians: None,
                 tangential_pressure: None,
                 buttons: if phase == PointerPhase::End {
-                    Default::default()
+                    PenButtons::default()
                 } else {
                     nyatidraw_input_platform::PEN_BUTTON_PRIMARY
                 },
@@ -468,7 +582,7 @@ impl Canvas {
         let intent = NativeInputIntent {
             temporary_picker: alt,
             shift_at_begin: shift,
-            legacy_mouse_end: false,
+            integer_mouse_end: sample.phase == PointerPhase::End && self.integer_mouse.get(),
         };
         if self.ink.push_native_input(sample, intent).is_ok()
             && matches!(sample.phase, PointerPhase::Begin | PointerPhase::Move)
@@ -478,14 +592,23 @@ impl Canvas {
     }
 }
 
-fn render_worker(ink: &LiveInkBridge, mailbox: &Mailbox, rx: Receiver<()>) -> Result<(), String> {
-    let instance = wgpu::Instance::default();
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .map_err(|e| e.to_string())?;
+fn render_worker(
+    ink: &LiveInkBridge,
+    mailbox: &Mailbox,
+    rx: &Receiver<()>,
+    instance: &wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+) -> Result<(), String> {
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        compatible_surface: Some(&surface),
+        ..Default::default()
+    }))
+    .map_err(|e| e.to_string())?;
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .map_err(|e| e.to_string())?;
+    let mut presenter = present::Output::new(&adapter, &device, surface)?;
+    let mut last_view = None;
     let mut canvas = SharedGpuCanvas::new(ink.clone());
     canvas.resume(&adapter, &device, &queue);
     let mut closing = false;
@@ -501,6 +624,12 @@ fn render_worker(ink: &LiveInkBridge, mailbox: &Mailbox, rx: Receiver<()>) -> Re
         } else if rx.recv().is_err() {
             break;
         }
+        let _batch = FrameBatch::begin(
+            ink.is_closing()
+                || ink.is_saving_as()
+                || mailbox.stopped.load(Ordering::Acquire)
+                || mailbox.reopen.load(Ordering::Acquire),
+        );
         ink.begin_redraw();
         let view = ink.canvas_viewport_snapshot();
         let [w, h] = [view.width_px.max(1), view.height_px.max(1)];
@@ -538,16 +667,29 @@ fn render_worker(ink: &LiveInkBridge, mailbox: &Mailbox, rx: Receiver<()>) -> Re
         if view.width_px == 0 || view.height_px == 0 || ink.workspace_failed() {
             continue;
         }
-        if let Some(display) = canvas.render(w, h, scale) {
-            let readback = match canvas.read_display() {
-                Ok(frame) => frame,
-                Err(reason) => {
-                    ink.publish_workspace_error(reason);
-                    continue;
-                }
-            };
+        if mailbox.hidden.load(Ordering::Acquire) {
+            if !presenter.capture_if_requested(ink, mailbox, &device, &queue, &mut canvas) {
+                canvas.apply_hidden_commands(w, h, scale);
+            }
+            continue;
+        }
+
+        frame_mark(FrameMark::Render);
+        let _frame = Span::new(Stage::Frame);
+        frame_mark(FrameMark::SceneBegin);
+        let result = canvas.render(w, h, scale);
+        frame_mark(FrameMark::SceneEnd);
+        let Some(display) = result else { continue };
+        if ink.canvas_viewport_snapshot().geometry_epoch != display.geometry_epoch
+            || mailbox.hidden.load(Ordering::Acquire)
+            || !presenter.show(ink, mailbox, &device, &queue, &display, scale)?
+        {
+            continue;
+        }
+        let key = (display.geometry_epoch, display.viewport);
+        if last_view != Some(key) {
+            last_view = Some(key);
             mailbox.latest.lock().unwrap().replace(Frame {
-                pixels: crate::native_canvas::display_frame(readback, true),
                 viewport: display.viewport,
                 epoch: display.geometry_epoch,
             });

@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
-//! WGPU-backed working texture for the first visible-ink vertical slice.
-//!
-//! The caller supplies the application's existing [`wgpu::Device`] and
-//! [`wgpu::Queue`]. This crate never creates an instance, adapter, device,
-//! queue, surface, or persistent CPU readback buffer.
+//! GPU painting and composition. Interactive painting reuses the host device and queue.
+
+#[cfg(not(target_arch = "wasm32"))]
+mod sealed;
+#[cfg(not(target_arch = "wasm32"))]
+pub use sealed::HeadlessInk;
 
 mod compositor;
 mod gesture_preview;
@@ -12,10 +13,12 @@ mod selection;
 pub use selection::{GpuSelectionError, GpuSelectionMask};
 
 pub use compositor::{
-    CompositeRenderError, CompositeRenderStats, GpuCompositeScene, GpuInkReadback,
-    GpuInkReadbackError, LayerUploadError, LiveStrokeDisposition, LiveStrokeError,
+    BrushEffect, BrushSamplePainter, CompositeRenderError, CompositeRenderStats, GpuCompositeScene,
+    GpuInkReadback, GpuInkReadbackError, LayerUploadError, LiveStrokeDisposition, LiveStrokeError,
     LiveStrokeOutcome, LiveStrokeReplacement, LiveStrokeToken, MAX_PERSISTENT_SCENE_BYTES,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use compositor::{PendingInkReadback, TileRenderer};
 
 use std::sync::mpsc;
 
@@ -193,55 +196,186 @@ impl GpuWorkingTile {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<Rgba8Readback, GpuReadbackError> {
-        let layout = ReadbackLayout::new(self.width, self.height)?;
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nayati-working-tile-readback"),
-            size: layout.staging_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("nayati-working-tile-readback-copy"),
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: self.copy_origin,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(layout.padded_bytes_per_row),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit([encoder.finish()]);
+        readback_plane(
+            device,
+            queue,
+            &self.texture,
+            self.copy_origin,
+            self.width,
+            self.height,
+        )
+    }
+}
 
-        let slice = staging.slice(..);
+/// Copies one sRGB overlay into the window system's tightly packed BGRA order.
+///
+/// # Errors
+/// Returns staging, mapping or device errors.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn readback_overlay(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Result<Vec<u8>, GpuReadbackError> {
+    debug_assert_eq!(texture.format(), wgpu::TextureFormat::Bgra8UnormSrgb);
+    readback_plane(
+        device,
+        queue,
+        texture,
+        wgpu::Origin3d::ZERO,
+        texture.width(),
+        texture.height(),
+    )
+    .map(|frame| frame.pixels)
+}
+
+fn readback_plane(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    origin: wgpu::Origin3d,
+    width: u32,
+    height: u32,
+) -> Result<Rgba8Readback, GpuReadbackError> {
+    let pending = stage_plane(device, queue, texture, origin, width, height)?;
+    pending.read(device)
+}
+
+pub struct StagedPlane {
+    staging: wgpu::Buffer,
+    layout: ReadbackLayout,
+    width: u32,
+    height: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    submitted: wgpu::SubmissionIndex,
+    #[cfg(not(target_arch = "wasm32"))]
+    device: wgpu::Device,
+}
+
+fn stage_plane(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    origin: wgpu::Origin3d,
+    width: u32,
+    height: u32,
+) -> Result<StagedPlane, GpuReadbackError> {
+    stage_level(device, queue, texture, origin, [width, height], 0)
+}
+
+fn stage_level(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    origin: wgpu::Origin3d,
+    [width, height]: [u32; 2],
+    mip_level: u32,
+) -> Result<StagedPlane, GpuReadbackError> {
+    let layout = ReadbackLayout::new(width, height)?;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nayati-working-tile-readback"),
+        size: layout.staging_bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("nayati-working-tile-readback-copy"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level,
+            origin,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(layout.padded_bytes_per_row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let submitted = queue.submit([encoder.finish()]);
+    #[cfg(target_arch = "wasm32")]
+    let _ = submitted;
+    Ok(StagedPlane {
+        staging,
+        layout,
+        width,
+        height,
+        #[cfg(not(target_arch = "wasm32"))]
+        submitted,
+        #[cfg(not(target_arch = "wasm32"))]
+        device: device.clone(),
+    })
+}
+
+impl StagedPlane {
+    /// # Errors
+    /// Returns copy or mapping errors. Call from the worker, outside the UI loop.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resolve(self) -> Result<Rgba8Readback, GpuReadbackError> {
+        let device = self.device.clone();
+        self.read(&device)
+    }
+
+    fn read(self, device: &wgpu::Device) -> Result<Rgba8Readback, GpuReadbackError> {
         let (sender, receiver) = mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
+        self.staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
         #[cfg(target_arch = "wasm32")]
         let wait = wgpu::PollType::wait_indefinitely();
         #[cfg(not(target_arch = "wasm32"))]
-        let wait = wgpu::PollType::Wait;
+        let wait = wgpu::PollType::WaitForSubmissionIndex(self.submitted.clone());
         device.poll(wait).map_err(GpuReadbackError::Poll)?;
         receiver
             .recv()
             .map_err(|_| GpuReadbackError::CallbackDisconnected)?
             .map_err(GpuReadbackError::Map)?;
+        self.unpack()
+    }
 
-        let mapped = slice.get_mapped_range();
+    /// # Errors
+    /// Returns a mapping error if the device failed while staging the pixels.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn resolve(self) -> Result<Rgba8Readback, GpuReadbackError> {
+        let (sender, receiver) = async_channel::bounded(1);
+        self.staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.try_send(result);
+            });
+        receiver
+            .recv()
+            .await
+            .map_err(|_| GpuReadbackError::CallbackDisconnected)?
+            .map_err(GpuReadbackError::Map)?;
+        self.unpack()
+    }
+
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        allow(clippy::unnecessary_wraps, reason = "WebGPU maps ranges fallibly")
+    )]
+    fn unpack(self) -> Result<Rgba8Readback, GpuReadbackError> {
+        let Self {
+            staging,
+            layout,
+            width,
+            height,
+            ..
+        } = self;
+        let mapped = staging.slice(..).get_mapped_range();
         #[cfg(target_arch = "wasm32")]
         let mapped = mapped.map_err(GpuReadbackError::MapRange)?;
         let mut pixels = Vec::with_capacity(layout.tight_bytes);
@@ -253,10 +387,9 @@ impl GpuWorkingTile {
         }
         drop(mapped);
         staging.unmap();
-
         Ok(Rgba8Readback {
-            width: self.width,
-            height: self.height,
+            width,
+            height,
             pixels,
         })
     }
@@ -323,7 +456,7 @@ impl GpuRoundDabPainter {
     ///
     /// `brush_rgba` is straight-alpha, linear-light RGBA. Fixed-function
     /// source-over blending stores premultiplied linear-light RGBA8 in the
-    /// working texture, matching the CPU reference colour convention.
+    /// working texture in the document’s linear-light colour space.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, brush_rgba: [f32; 4]) -> Self {
@@ -333,6 +466,7 @@ impl GpuRoundDabPainter {
             brush_rgba,
             wgpu::BlendState::ALPHA_BLENDING,
             false,
+            WORKING_TEXTURE_FORMAT,
         )
     }
 
@@ -356,7 +490,14 @@ impl GpuRoundDabPainter {
                 operation: wgpu::BlendOperation::Add,
             },
         };
-        Self::new_with_blend(device, queue, brush_rgba, source_atop, true)
+        Self::new_with_blend(
+            device,
+            queue,
+            brush_rgba,
+            source_atop,
+            true,
+            WORKING_TEXTURE_FORMAT,
+        )
     }
 
     /// Builds a destination-out painter for alpha erasing.
@@ -374,7 +515,14 @@ impl GpuRoundDabPainter {
                 operation: wgpu::BlendOperation::Add,
             },
         };
-        Self::new_with_blend(device, queue, [0.0, 0.0, 0.0, 1.0], destination_out, false)
+        Self::new_with_blend(
+            device,
+            queue,
+            [0.0, 0.0, 0.0, 1.0],
+            destination_out,
+            false,
+            WORKING_TEXTURE_FORMAT,
+        )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -384,6 +532,7 @@ impl GpuRoundDabPainter {
         brush_rgba: [f32; 4],
         blend: wgpu::BlendState,
         alpha_locked: bool,
+        format: wgpu::TextureFormat,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nayati-round-dab-shader"),
@@ -485,7 +634,7 @@ impl GpuRoundDabPainter {
                 }),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: WORKING_TEXTURE_FORMAT,
+                    format,
                     blend: Some(blend),
                     write_mask: if alpha_locked {
                         wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE

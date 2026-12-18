@@ -399,12 +399,12 @@ impl ActiveCanvas {
             .replace_tree(tree)
             .map_err(|_| CommandRejectReason::WorkspaceFailed)?;
         self.scene
-            .replace_mask_tiles(&self.mask_state.authoritative)
+            .replace_mask_tiles(&self.committed_tiles)
             .map_err(|_| CommandRejectReason::WorkspaceFailed)?;
-        for (key, pixels) in &self.cpu_tiles {
+        for (key, tile) in self.committed_tiles.iter() {
             if self.scene.tree().raster(key.layer).is_some() {
                 self.scene
-                    .upload_closed_tile(*key, pixels)
+                    .upload_snapshot_tile(key, Some(tile))
                     .map_err(|_| CommandRejectReason::WorkspaceFailed)?;
             }
         }
@@ -576,7 +576,7 @@ impl ActiveCanvas {
             .filter(|(key, _)| self.authoritative_tree.raster(key.layer).is_none())
         {
             self.scene
-                .upload_closed_tile(key, tile.pixels())
+                .upload_snapshot_tile(key, Some(tile))
                 .map_err(|error| format!("Onion tile: {error:?}"))?;
         }
         Ok(())

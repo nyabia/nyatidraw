@@ -97,6 +97,28 @@ pub enum CanvasSpecError {
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Revision(pub u64);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PanelSample {
+    Navigator {
+        longest_edge: u32,
+    },
+    Layer {
+        layer: LayerId,
+        crop: [u32; 4],
+        size: [u16; 2],
+    },
+}
+
+impl PanelSample {
+    #[must_use]
+    pub const fn layer(self) -> Option<LayerId> {
+        match self {
+            Self::Navigator { .. } => None,
+            Self::Layer { layer, .. } => Some(layer),
+        }
+    }
+}
+
 impl Revision {
     /// Returns the next UI-visible revision, or `None` after `u64::MAX`.
     #[must_use]
@@ -172,4 +194,13 @@ impl CompositeInvalidation {
     pub fn is_empty(&self) -> bool {
         self.exact_tiles.is_empty() && self.all_tiles.is_empty()
     }
+}
+
+/// Per-stroke operations that read pixels already on the target layer.
+/// Blend color is linear, premultiplied RGBA8.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrushEffect {
+    Smudge,
+    Blur,
+    Blend(LayerBlendMode, [u8; 4]),
 }

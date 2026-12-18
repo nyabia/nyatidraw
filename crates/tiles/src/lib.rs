@@ -4,6 +4,7 @@
 
 pub mod color;
 mod coverage;
+mod crop;
 pub use coverage::{COVERAGE_TILE_BYTE_LEN, CoverageTileKey, CoverageTileObject};
 
 use std::{collections::BTreeMap, sync::Arc};
@@ -229,11 +230,20 @@ pub enum FlattenError {
 /// encoder buffers are created.
 pub const MAX_FLATTENED_PIXELS: u64 = 64 * 1024 * 1024;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct TileObject {
     hash: ObjectHash,
     pixels: Arc<[u8]>,
+    bounds: std::sync::OnceLock<Option<[u32; 4]>>,
 }
+
+impl PartialEq for TileObject {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.pixels == other.pixels
+    }
+}
+
+impl Eq for TileObject {}
 
 impl TileObject {
     /// Creates one immutable premultiplied linear-light RGBA8 tile.
@@ -251,6 +261,7 @@ impl TileObject {
         Ok(Self {
             hash,
             pixels: pixels.into(),
+            bounds: std::sync::OnceLock::new(),
         })
     }
 
@@ -263,14 +274,19 @@ impl TileObject {
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
+
+    #[must_use]
+    pub fn shared_pixels(&self) -> Arc<[u8]> {
+        Arc::clone(&self.pixels)
+    }
 }
 
 /// Canonical immutable tile map. Fully transparent tiles are omitted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TileSnapshot {
     root: ContentRoot,
-    tiles: BTreeMap<TileKey, Arc<TileObject>>,
-    coverage: BTreeMap<CoverageTileKey, Arc<CoverageTileObject>>,
+    tiles: Arc<BTreeMap<TileKey, Arc<TileObject>>>,
+    coverage: Arc<BTreeMap<CoverageTileKey, Arc<CoverageTileObject>>>,
 }
 
 impl TileSnapshot {
@@ -323,7 +339,7 @@ impl TileSnapshot {
         &self,
         replacements: impl IntoIterator<Item = (TileKey, Vec<u8>)>,
     ) -> Result<Self, TileSnapshotError> {
-        let mut tiles = self.tiles.clone();
+        let mut tiles = (*self.tiles).clone();
         let mut seen = std::collections::BTreeSet::new();
         for (key, pixels) in replacements {
             if !seen.insert(key) {
@@ -340,7 +356,10 @@ impl TileSnapshot {
                 tiles.insert(key, Arc::new(TileObject::new(pixels)?));
             }
         }
-        Ok(Self::from_canonical_planes(tiles, self.coverage.clone()))
+        Ok(Self::from_canonical_planes(
+            Arc::new(tiles),
+            Arc::clone(&self.coverage),
+        ))
     }
 
     #[must_use]
@@ -351,6 +370,10 @@ impl TileSnapshot {
     #[must_use]
     pub fn get(&self, key: TileKey) -> Option<&TileObject> {
         self.tiles.get(&key).map(Arc::as_ref)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = TileKey> + '_ {
+        self.tiles.keys().copied()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (TileKey, &TileObject)> {
@@ -576,12 +599,12 @@ impl TileSnapshot {
     }
 
     fn from_canonical_tiles(tiles: BTreeMap<TileKey, Arc<TileObject>>) -> Self {
-        Self::from_canonical_planes(tiles, BTreeMap::new())
+        Self::from_canonical_planes(Arc::new(tiles), Arc::default())
     }
 
     fn from_canonical_planes(
-        tiles: BTreeMap<TileKey, Arc<TileObject>>,
-        coverage: BTreeMap<CoverageTileKey, Arc<CoverageTileObject>>,
+        tiles: Arc<BTreeMap<TileKey, Arc<TileObject>>>,
+        coverage: Arc<BTreeMap<CoverageTileKey, Arc<CoverageTileObject>>>,
     ) -> Self {
         let hash = hash_root(&tiles, &coverage);
         Self {

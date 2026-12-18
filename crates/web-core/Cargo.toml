@@ -11,8 +11,12 @@ nyatidraw-document.workspace = true
 nyatidraw-editor.workspace = true
 nyatidraw-input.workspace = true
 nyatidraw-paint-cpu.workspace = true
+nyatidraw-stroke.workspace = true
 nyatidraw-tiles.workspace = true
 blake3.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+nyatidraw-paint-gpu.workspace = true
 
 [lints]
 workspace = true

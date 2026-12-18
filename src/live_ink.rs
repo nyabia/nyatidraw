@@ -13,10 +13,11 @@ use nyatidraw_input_queue::{InputQueue, PushError, QueuedSample};
 
 use crate::native_canvas::PickerSnapshot;
 use crate::preview::{
-    LayerThumbnailFrame, LayerThumbnailSnapshot, NavigatorFrame, NavigatorSnapshot,
-    NavigatorViewport,
+    LayerThumbnailFrame, LayerThumbnailSnapshot, NavigatorSnapshot, NavigatorViewport,
 };
 
+mod backdrop;
+pub(crate) use backdrop::BackdropView;
 mod frame_previews;
 
 /// Canvas geometry shared between the render actor and native input.
@@ -160,7 +161,39 @@ pub(crate) struct LiveInkBridge {
     inner: Arc<LiveInkInner>,
 }
 
+pub(crate) struct SampleDevice {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    painter: Mutex<Option<nyatidraw_paint_gpu::BrushSamplePainter>>,
+}
+
+impl SampleDevice {
+    pub(crate) fn render(
+        &self,
+        sample: &nyatidraw_editor_ui::brush_preview::Sample,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let copy = self
+            .painter
+            .lock()
+            .map_err(|_| "brush sample busy")?
+            .get_or_insert_with(|| {
+                nyatidraw_paint_gpu::BrushSamplePainter::new(&self.device, &self.queue)
+            })
+            .paint(&sample.dabs, sample.color, sample.erase, sample.effect)?;
+        let frame = copy.resolve().map_err(|e| format!("{e:?}"))?;
+        Ok((frame.width, frame.height, frame.pixels))
+    }
+}
+
+type PanelReply = async_channel::Sender<Result<nyatidraw_paint_gpu::StagedPlane, String>>;
+type PanelRequests = std::collections::BTreeMap<
+    Option<nyatidraw_api::LayerId>,
+    (nyatidraw_api::PanelSample, PanelReply),
+>;
+
 struct LiveInkInner {
+    panel_requests: Mutex<PanelRequests>,
+    sample_device: Mutex<Option<Arc<SampleDevice>>>,
     canvas_input_mode: AtomicU8,
     canvas_input_mode_writable: bool,
     pressure_preset: AtomicU8,
@@ -269,7 +302,7 @@ struct RawInputState {
     pending_transitions: VecDeque<StylusSample>,
     transition_capacity: usize,
     begins: VecDeque<BeginMetadata>,
-    legacy_mouse_ends: VecDeque<u64>,
+    integer_mouse_ends: VecDeque<u64>,
     admission_layer: LayerId,
     admitted_active: bool,
     admitted_temporary_picker: bool,
@@ -292,7 +325,7 @@ struct BeginMetadata {
 pub(crate) struct NativeInputIntent {
     pub(crate) temporary_picker: bool,
     pub(crate) shift_at_begin: bool,
-    pub(crate) legacy_mouse_end: bool,
+    pub(crate) integer_mouse_end: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -316,7 +349,7 @@ pub(crate) struct AdmittedSample {
     /// The authoritative active layer observed when this Begin was admitted.
     /// Non-Begin samples intentionally carry no UI/editor state.
     pub(crate) begin_layer: Option<LayerId>,
-    pub(crate) legacy_mouse_end: bool,
+    pub(crate) integer_mouse_end: bool,
     /// Begin-only intent, ordered with the raw sample rather than UI commands.
     pub(crate) temporary_picker: bool,
     pub(crate) picker_epoch: u64,
@@ -422,7 +455,7 @@ impl LiveInkBridge {
                     pending_transitions: VecDeque::with_capacity(capacity),
                     transition_capacity: capacity,
                     begins: VecDeque::with_capacity(capacity.saturating_mul(2)),
-                    legacy_mouse_ends: VecDeque::new(),
+                    integer_mouse_ends: VecDeque::new(),
                     admission_layer: initial_layer,
                     admitted_active: false,
                     admitted_temporary_picker: false,
@@ -446,7 +479,9 @@ impl LiveInkBridge {
                 export: Mutex::new(ExportMailbox {
                     status: ExportStatus::Idle,
                 }),
+                panel_requests: Mutex::default(),
                 navigator: Mutex::new(NavigatorSnapshot::default()),
+                sample_device: Mutex::new(None),
                 layer_thumbnails: Mutex::new(LayerThumbnailSnapshot::default()),
                 frame_thumbnails: Mutex::new(
                     nyatidraw_editor_ui::preview::FrameThumbnailCache::default(),
@@ -619,8 +654,8 @@ impl LiveInkBridge {
                     .with_shift(intent.shift_at_begin),
             });
         } else if matches!(sample.phase, PointerPhase::End | PointerPhase::Cancel) {
-            if intent.legacy_mouse_end {
-                raw.legacy_mouse_ends.push_back(sample.sequence);
+            if intent.integer_mouse_end {
+                raw.integer_mouse_ends.push_back(sample.sequence);
             }
             raw.admitted_active = false;
             raw.temporary_read_pending = (sample.phase == PointerPhase::End
@@ -879,29 +914,6 @@ impl LiveInkBridge {
         self.notify_ui();
     }
 
-    pub(crate) fn is_unsmoothed_brush(&self) -> bool {
-        use nyatidraw_api::DrawingTool::{Brush, Eraser, Pen, Pencil};
-        let protocol = self
-            .inner
-            .protocol
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        matches!(
-            protocol.projection.drawing_tool,
-            Pencil | Pen | Brush | Eraser
-        ) && protocol.projection.brush_settings.smoothing == 0
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn backdrop_input_state(&self) -> (u64, bool) {
-        let raw = self.raw_input();
-        let stats = raw.queue.stats();
-        (
-            stats.enqueued.saturating_add(stats.rejected_transitions),
-            raw.admitted_active || !raw.queue.is_empty() || !raw.pending_transitions.is_empty(),
-        )
-    }
-
     pub(crate) fn protocol_snapshot(&self) -> (UiProjection, Option<EventEnvelope>) {
         let protocol = self
             .inner
@@ -1026,7 +1038,7 @@ impl LiveInkBridge {
             while raw.queue.pop().is_some() {}
             raw.pending_transitions.clear();
             raw.begins.clear();
-            raw.legacy_mouse_ends.clear();
+            raw.integer_mouse_ends.clear();
             raw.performance_batch_start = None;
             raw.discontinuity = None;
             raw.admitted_active = false;
@@ -1071,6 +1083,7 @@ impl LiveInkBridge {
             .navigator
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = NavigatorSnapshot::default();
+        self.take_panel_requests();
         *self
             .inner
             .layer_thumbnails
@@ -1273,29 +1286,57 @@ impl LiveInkBridge {
         }
     }
 
-    /// Replaces the one-frame mailbox after a durable CPU state change.
-    pub(crate) fn publish_navigator_frame(&self, frame: NavigatorFrame) {
-        let changed = {
-            let mut navigator = self
+    pub(crate) fn invalidate_navigator(&self) {
+        self.invalidate_frame_thumbnails();
+        let mut state = self
+            .inner
+            .navigator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.revision = state.revision.wrapping_add(1);
+        drop(state);
+        self.notify_ui();
+    }
+
+    pub(crate) fn request_panel(&self, sample: nyatidraw_api::PanelSample, reply: PanelReply) {
+        let mut requests = self
+            .inner
+            .panel_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        requests.retain(|_, (_, tx)| !tx.is_closed());
+        let key = sample.layer();
+        if requests.len() <= crate::preview::MAX_LAYER_THUMBNAILS || requests.contains_key(&key) {
+            requests.insert(key, (sample, reply));
+        }
+        drop(requests);
+        self.request_redraw();
+    }
+
+    pub(crate) fn take_panel_requests(&self) -> PanelRequests {
+        std::mem::take(
+            &mut *self
                 .inner
-                .navigator
+                .panel_requests
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let frame = std::sync::Arc::new(frame);
-            if navigator.frame.as_ref() == Some(&frame) {
-                false
-            } else {
-                navigator.frame = Some(frame);
-                true
-            }
-        };
-        if changed {
-            self.notify_ui();
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    pub(crate) fn attach_sample_device(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if let Ok(mut slot) = self.inner.sample_device.lock() {
+            *slot = Some(Arc::new(SampleDevice {
+                device: device.clone(),
+                queue: queue.clone(),
+                painter: Mutex::new(None),
+            }));
         }
     }
 
-    /// Returns the bounded latest-only raster thumbnail cache. Like the
-    /// navigator, it is desktop-private and never crosses the UI protocol.
+    pub(crate) fn sample_device(&self) -> Option<Arc<SampleDevice>> {
+        self.inner.sample_device.lock().ok()?.clone()
+    }
+
     pub(crate) fn layer_thumbnail_snapshot(&self) -> LayerThumbnailSnapshot {
         self.inner
             .layer_thumbnails
@@ -1327,9 +1368,6 @@ impl LiveInkBridge {
                 if let Some(previous) = thumbnails.frames.get(&layer) {
                     if previous.as_ref() == &frame {
                         continue;
-                    }
-                    if previous.data_uri == frame.data_uri {
-                        frame.data_uri = previous.data_uri.clone();
                     }
                     if previous.mask == frame.mask {
                         frame.mask.clone_from(&previous.mask);
@@ -1623,7 +1661,7 @@ impl LiveInkBridge {
             output.push(AdmittedSample {
                 queued,
                 begin_layer: None,
-                legacy_mouse_end: false,
+                integer_mouse_end: false,
                 temporary_picker: false,
                 picker_epoch: 0,
                 transform_scale_mode: TransformScaleMode::default(),
@@ -1637,7 +1675,7 @@ impl LiveInkBridge {
                     sample,
                 },
                 begin_layer: None,
-                legacy_mouse_end: false,
+                integer_mouse_end: false,
                 temporary_picker: false,
                 picker_epoch: 0,
                 transform_scale_mode: TransformScaleMode::default(),
@@ -1647,10 +1685,10 @@ impl LiveInkBridge {
             let sample = admitted.queued.sample;
             if sample.phase == PointerPhase::End
                 && sample.device_id == u64::MAX
-                && raw.legacy_mouse_ends.front() == Some(&sample.sequence)
+                && raw.integer_mouse_ends.front() == Some(&sample.sequence)
             {
-                raw.legacy_mouse_ends.pop_front();
-                admitted.legacy_mouse_end = true;
+                raw.integer_mouse_ends.pop_front();
+                admitted.integer_mouse_end = true;
             }
             if admitted.queued.sample.phase != PointerPhase::Begin {
                 continue;

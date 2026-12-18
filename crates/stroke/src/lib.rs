@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Closed-stroke contract and deterministic CPU materialization.
+//! Closed stroke metadata and validated artwork transitions.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -10,7 +10,6 @@ use nyatidraw_brush::{
 };
 use nyatidraw_input::{PointerPhase, StylusSample};
 pub use nyatidraw_paint_cpu::SelectionMask as StrokeSelection;
-use nyatidraw_paint_cpu::{CpuCanvas, CpuCanvasError, DabOperation, PremultipliedRgba8};
 use nyatidraw_tiles::{
     ContentRoot, ObjectHash, TILE_BYTE_LEN, TILE_EDGE, TileBounds, TileKey, TileSnapshot,
     TileSnapshotError,
@@ -54,6 +53,7 @@ pub struct StrokeCommit {
     pub recorded: RecordedStroke,
     pub color: StrokeColor,
     samples: Arc<[StylusSample]>,
+    affected_keys: Arc<[TileKey]>,
     selection: Option<Arc<StrokeSelection>>,
     alpha_locked: bool,
 }
@@ -148,6 +148,7 @@ impl StrokeCommit {
             layer,
             before_root: before.root(),
             affected_tiles,
+            affected_keys: affected_keys.into_iter().collect(),
             brush,
             recorded,
             color,
@@ -192,40 +193,31 @@ pub enum StrokeCommitError {
     TooManyAffectedTiles,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MaterializationStrategy {
-    CpuReplay,
-    GpuReadback,
-    HybridCheckpoint,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MaterializationError {
-    UnsupportedStrategy(MaterializationStrategy),
+    Render(String),
     BeforeRootMismatch {
         expected: ContentRoot,
         actual: ContentRoot,
     },
     BrushReplay(RoundBrushReplayError),
     AffectedTilesChanged,
-    CoordinateOutOfRange,
-    TooManyAffectedTiles,
-    CpuCanvas(CpuCanvasError),
+    InvalidInk(TileKey),
     TileSnapshot(TileSnapshotError),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaterializedStroke {
-    pub strategy: MaterializationStrategy,
     pub commit_id: StrokeCommitId,
     pub before_root: ContentRoot,
     pub after: TileSnapshot,
     pub changed_tiles: Vec<(TileKey, Option<ObjectHash>)>,
 }
 
-pub trait StrokeMaterializer {
-    fn strategy(&self) -> MaterializationStrategy;
+mod pixels;
+pub use pixels::validate_ink_tile;
 
+pub trait StrokeMaterializer {
     /// # Errors
     ///
     /// Returns an error when the before root or deterministic replay contract
@@ -235,167 +227,6 @@ pub trait StrokeMaterializer {
         commit: &StrokeCommit,
         before: &TileSnapshot,
     ) -> Result<MaterializedStroke, MaterializationError>;
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CpuReplayMaterializer;
-
-impl StrokeMaterializer for CpuReplayMaterializer {
-    fn strategy(&self) -> MaterializationStrategy {
-        MaterializationStrategy::CpuReplay
-    }
-
-    fn materialize(
-        &self,
-        commit: &StrokeCommit,
-        before: &TileSnapshot,
-    ) -> Result<MaterializedStroke, MaterializationError> {
-        if before.root() != commit.before_root {
-            return Err(MaterializationError::BeforeRootMismatch {
-                expected: commit.before_root,
-                actual: before.root(),
-            });
-        }
-
-        let mut dabs = Vec::new();
-        replay_round_stroke(&commit.brush, &commit.recorded, commit.samples(), &mut dabs)
-            .map_err(MaterializationError::BrushReplay)?;
-        let affected_keys =
-            affected_tile_keys(commit.layer, &dabs).map_err(|error| match error {
-                StrokeCommitError::CoordinateOutOfRange => {
-                    MaterializationError::CoordinateOutOfRange
-                }
-                StrokeCommitError::TooManyAffectedTiles => {
-                    MaterializationError::TooManyAffectedTiles
-                }
-                _ => MaterializationError::AffectedTilesChanged,
-            })?;
-        if TileBounds::from_keys(affected_keys.iter().copied()) != Some(commit.affected_tiles) {
-            return Err(MaterializationError::AffectedTilesChanged);
-        }
-
-        let color = PremultipliedRgba8(commit.color.0);
-        let mut replacements = Vec::with_capacity(affected_keys.len());
-        for key in &affected_keys {
-            if commit
-                .selection()
-                .is_some_and(|selection| !selection_intersects_tile(selection, *key))
-            {
-                continue;
-            }
-            let base_pixels = before
-                .get(*key)
-                .map_or_else(|| vec![0; TILE_BYTE_LEN], |tile| tile.pixels().to_vec());
-            let mut canvas = CpuCanvas::from_rgba8_premultiplied(TILE_EDGE, TILE_EDGE, base_pixels)
-                .map_err(MaterializationError::CpuCanvas)?;
-            let (origin_x, origin_y) = key.pixel_origin();
-            for dab in &dabs {
-                if !dab_intersects_tile(*dab, origin_x, origin_y) {
-                    continue;
-                }
-                let dab = tile_local_dab(*dab, origin_x, origin_y);
-                if let Some(selection) = commit.selection() {
-                    let operation = if commit.samples()[0].eraser {
-                        DabOperation::Erase
-                    } else if commit.alpha_locked() {
-                        DabOperation::Recolor(color)
-                    } else {
-                        DabOperation::Paint(color)
-                    };
-                    canvas.apply_dab_with_coverage(dab, operation, |x, y| {
-                        match [origin_x + i64::from(x), origin_y + i64::from(y)].map(i32::try_from)
-                        {
-                            [Ok(x), Ok(y)] => selection.coverage_signed(x, y),
-                            _ => 0,
-                        }
-                    });
-                } else if commit.samples()[0].eraser {
-                    canvas.erase_dab(dab);
-                } else if commit.alpha_locked() {
-                    canvas.apply_dab_alpha_locked(dab, color);
-                } else {
-                    canvas.apply_dab(dab, color);
-                }
-            }
-            replacements.push((*key, canvas.into_rgba8_premultiplied()));
-        }
-
-        let after = before
-            .with_replacements(replacements)
-            .map_err(MaterializationError::TileSnapshot)?;
-        let changed_tiles = affected_keys
-            .into_iter()
-            .filter_map(|key| {
-                let before_hash = before.get(key).map(nyatidraw_tiles::TileObject::hash);
-                let after_hash = after.get(key).map(nyatidraw_tiles::TileObject::hash);
-                (before_hash != after_hash).then_some((key, after_hash))
-            })
-            .collect();
-        Ok(MaterializedStroke {
-            strategy: MaterializationStrategy::CpuReplay,
-            commit_id: commit.id,
-            before_root: commit.before_root,
-            after,
-            changed_tiles,
-        })
-    }
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn dab_intersects_tile(dab: BrushDab, origin_x: i64, origin_y: i64) -> bool {
-    let radius = f64::from(dab.radius_px);
-    let origin_x = origin_x as f64;
-    let origin_y = origin_y as f64;
-    let edge = f64::from(TILE_EDGE);
-    dab.center.x + radius > origin_x
-        && dab.center.x - radius < origin_x + edge
-        && dab.center.y + radius > origin_y
-        && dab.center.y - radius < origin_y + edge
-}
-
-fn selection_intersects_tile(selection: &StrokeSelection, key: TileKey) -> bool {
-    let [width, height] = selection.dimensions();
-    let [selection_x, selection_y] = selection.origin().map(i64::from);
-    let (origin_x, origin_y) = key.pixel_origin();
-    let x0 = origin_x.max(selection_x);
-    let y0 = origin_y.max(selection_y);
-    let x1 = (origin_x + i64::from(TILE_EDGE)).min(selection_x + i64::from(width));
-    let y1 = (origin_y + i64::from(TILE_EDGE)).min(selection_y + i64::from(height));
-    (y0..y1).any(|y| {
-        (x0..x1).any(|x| {
-            selection.contains_signed(
-                i32::try_from(x).expect("validated selection x"),
-                i32::try_from(y).expect("validated selection y"),
-            )
-        })
-    })
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn tile_local_dab(dab: BrushDab, origin_x: i64, origin_y: i64) -> BrushDab {
-    // Tile origins derive from an i32 tile index times 128 and are therefore
-    // well within f64's exact integer range.
-    dab.to_local(origin_x, origin_y)
-}
-
-/// Runs the selected materialization strategy without silently substituting a
-/// different implementation.
-///
-/// # Errors
-///
-/// GPU readback and hybrid checkpoint return `UnsupportedStrategy` until a
-/// measured implementation is supplied by their owning backend.
-pub fn materialize_with_strategy(
-    strategy: MaterializationStrategy,
-    commit: &StrokeCommit,
-    before: &TileSnapshot,
-) -> Result<MaterializedStroke, MaterializationError> {
-    match strategy {
-        MaterializationStrategy::CpuReplay => CpuReplayMaterializer.materialize(commit, before),
-        MaterializationStrategy::GpuReadback | MaterializationStrategy::HybridCheckpoint => {
-            Err(MaterializationError::UnsupportedStrategy(strategy))
-        }
-    }
 }
 
 fn validate_closed_samples(samples: &[StylusSample]) -> Result<(), StrokeCommitError> {
@@ -628,380 +459,5 @@ fn encode_optional_f32(output: &mut Vec<u8>, value: Option<f32>) {
             output.extend_from_slice(&value.to_bits().to_le_bytes());
         }
         None => output.push(0),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use nyatidraw_brush::{
-        BrushEvaluator, BrushPreset, BrushPresetId, ROUND_BRUSH_ENGINE_VERSION,
-        RoundBrushEvaluator, begin_round_stroke,
-    };
-    use nyatidraw_input::{PenButtons, Point};
-
-    use super::*;
-
-    fn sample(sequence: u64, phase: PointerPhase, x: f64, y: f64, pressure: f32) -> StylusSample {
-        StylusSample {
-            sequence,
-            timestamp_ns: sequence * 1_000,
-            device_id: 3,
-            phase,
-            position_document: Point { x, y },
-            pressure,
-            tilt: None,
-            twist_radians: None,
-            tangential_pressure: None,
-            buttons: PenButtons::default(),
-            eraser: false,
-            viewport_revision: 7,
-        }
-    }
-
-    fn sealed_commit(before: &TileSnapshot) -> StrokeCommit {
-        let preset = BrushPreset {
-            id: BrushPresetId(11),
-            schema_version: nyatidraw_brush::ROUND_BRUSH_PRESET_SCHEMA_VERSION,
-            engine_version: ROUND_BRUSH_ENGINE_VERSION,
-            size_px: 20.0,
-            opacity: 0.8,
-            flow: 0.5,
-            spacing_ratio: 0.25,
-            size_pressure: true,
-            opacity_pressure: false,
-            size_min_ratio: 0.2,
-            opacity_min_ratio: 0.1,
-            hardness: 0.35,
-        };
-        let samples = vec![
-            sample(1, PointerPhase::Begin, -4.0, 10.0, 0.4),
-            sample(2, PointerPhase::Move, 20.0, 20.0, 0.7),
-            sample(3, PointerPhase::End, 140.0, 40.0, 1.0),
-        ];
-        let mut evaluator = RoundBrushEvaluator::new(99);
-        let mut dabs = Vec::new();
-        let mut token = begin_round_stroke(&mut evaluator, &preset, samples[0], &mut dabs);
-        evaluator.push(&mut token, &samples[1..], &mut dabs);
-        let recorded = evaluator.end(token, &mut dabs);
-        StrokeCommit::seal(
-            SnapshotId(1),
-            LayerId(8),
-            before,
-            BrushSnapshot { preset },
-            recorded,
-            StrokeColor::new([24, 12, 6, 32]).expect("premultiplied"),
-            samples,
-        )
-        .expect("valid fixture")
-    }
-
-    #[test]
-    fn deterministic_materialization_prevents_closed_stroke_pixel_drift() {
-        let before = TileSnapshot::empty();
-        let commit = sealed_commit(&before);
-        let left = materialize_with_strategy(MaterializationStrategy::CpuReplay, &commit, &before)
-            .expect("CPU replay");
-        let right = materialize_with_strategy(MaterializationStrategy::CpuReplay, &commit, &before)
-            .expect("CPU replay");
-
-        assert_eq!(
-            left.after, right.after,
-            "same seal must produce exact bytes"
-        );
-        assert_eq!(
-            left.after.root(),
-            right.after.root(),
-            "same seal must produce the same immutable root"
-        );
-        assert!(!left.changed_tiles.is_empty());
-        assert!(matches!(
-            materialize_with_strategy(MaterializationStrategy::GpuReadback, &commit, &before),
-            Err(MaterializationError::UnsupportedStrategy(
-                MaterializationStrategy::GpuReadback
-            ))
-        ));
-    }
-
-    #[test]
-    fn alpha_locked_replay_preserves_exact_alpha_and_legacy_identity() {
-        // Product risk: a locked stroke changes silhouettes, replays differently
-        // after layer settings change, or silently shares an unlocked hash.
-        let tiles = [(8, -1), (8, 0), (8, 1), (9, 0)].map(|(layer, x)| {
-            let pixels = (0..TILE_BYTE_LEN / 4)
-                .flat_map(|index| {
-                    let alpha = [0, 1, 128, 255][index % 4];
-                    [0, alpha / 2, 0, alpha]
-                })
-                .collect::<Vec<_>>();
-            (
-                TileKey {
-                    layer: LayerId(layer),
-                    mip: 0,
-                    x,
-                    y: 0,
-                },
-                pixels,
-            )
-        });
-        let before = TileSnapshot::from_tiles(tiles).unwrap();
-        let template = sealed_commit(&before);
-        for origin in [None, Some([0, 0]), Some([-8, 0])] {
-            let selection = origin.map(|origin| {
-                Arc::new(
-                    StrokeSelection::from_packed_bits_at(
-                        origin,
-                        [144, 64],
-                        &vec![255; 144 * 64 / 8],
-                    )
-                    .unwrap(),
-                )
-            });
-            let seal = |alpha_locked, eraser| {
-                let mut samples = template.samples().to_vec();
-                for sample in &mut samples {
-                    sample.eraser = eraser;
-                }
-                StrokeCommit::seal_with_options(
-                    template.parent_snapshot,
-                    template.layer,
-                    &before,
-                    template.brush,
-                    template.recorded.clone(),
-                    template.color,
-                    samples,
-                    selection.clone(),
-                    alpha_locked,
-                )
-            };
-            let unlocked = seal(false, false).unwrap();
-            let legacy = StrokeCommit::seal_with_selection(
-                template.parent_snapshot,
-                template.layer,
-                &before,
-                template.brush,
-                template.recorded.clone(),
-                template.color,
-                template.samples().to_vec(),
-                selection.clone(),
-            )
-            .unwrap();
-            assert_eq!(unlocked.id, legacy.id);
-            assert_eq!(unlocked.id.0, hash_legacy_commit(&unlocked));
-            let locked = seal(true, false).unwrap();
-            assert_ne!(locked.id, unlocked.id);
-            assert_eq!(seal(true, true), Err(StrokeCommitError::AlphaLockedEraser));
-            let first = CpuReplayMaterializer.materialize(&locked, &before).unwrap();
-            let second = CpuReplayMaterializer.materialize(&locked, &before).unwrap();
-            assert_eq!(first, second);
-            assert!(
-                !first.changed_tiles.is_empty(),
-                "fixture must actually recolor existing artwork"
-            );
-            for (key, original) in before.iter() {
-                let actual = first.after.get(key).unwrap();
-                let (origin_x, origin_y) = key.pixel_origin();
-                for (index, (before, after)) in original
-                    .pixels()
-                    .chunks_exact(4)
-                    .zip(actual.pixels().chunks_exact(4))
-                    .enumerate()
-                {
-                    assert_eq!(
-                        before[3], after[3],
-                        "alpha byte must remain exact across all dabs"
-                    );
-                    assert!(after[..3].iter().all(|channel| *channel <= after[3]));
-                    let x = i32::try_from(origin_x + i64::try_from(index % 128).unwrap()).unwrap();
-                    let y = i32::try_from(origin_y + i64::try_from(index / 128).unwrap()).unwrap();
-                    if key.layer != template.layer
-                        || selection
-                            .as_ref()
-                            .is_some_and(|mask| !mask.contains_signed(x, y))
-                    {
-                        assert_eq!(
-                            before, after,
-                            "unselected and other-layer pixels must not change"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn selected_brush_and_eraser_preserve_unselected_signed_and_padding_pixels() {
-        let key = |layer, x| TileKey {
-            layer: LayerId(layer),
-            mip: 0,
-            x,
-            y: 0,
-        };
-        let before = TileSnapshot::from_tiles(
-            [key(8, -1), key(8, 0), key(8, 1), key(9, 0)]
-                .map(|key| (key, [80, 60, 40, 160].repeat(TILE_BYTE_LEN / 4))),
-        )
-        .unwrap();
-        let template = sealed_commit(&before);
-        for eraser in [false, true] {
-            for (selection_origin, empty) in [([0, 0], false), ([-8, -4], false), ([-8, -4], true)]
-            {
-                let mut packed = vec![0; (129_usize * 64).div_ceil(8)];
-                if !empty {
-                    for y in 0..64 {
-                        for x in [0, 1, 2, 3, 128] {
-                            let index = y * 129 + x;
-                            packed[index / 8] |= 1 << (index % 8);
-                        }
-                    }
-                }
-                let selection = Arc::new(
-                    StrokeSelection::from_packed_bits_at(selection_origin, [129, 64], &packed)
-                        .unwrap(),
-                );
-                let mut samples = template.samples().to_vec();
-                for sample in &mut samples {
-                    sample.eraser = eraser;
-                }
-                let unrestricted = StrokeCommit::seal(
-                    template.parent_snapshot,
-                    template.layer,
-                    &before,
-                    template.brush,
-                    template.recorded.clone(),
-                    template.color,
-                    samples.clone(),
-                )
-                .unwrap();
-                let selected = StrokeCommit::seal_with_selection(
-                    template.parent_snapshot,
-                    template.layer,
-                    &before,
-                    template.brush,
-                    template.recorded.clone(),
-                    template.color,
-                    samples,
-                    Some(selection),
-                )
-                .unwrap();
-                assert_ne!(
-                    selected.id, unrestricted.id,
-                    "coverage is part of replay identity"
-                );
-                let all = CpuReplayMaterializer
-                    .materialize(&unrestricted, &before)
-                    .unwrap();
-                let clipped = CpuReplayMaterializer
-                    .materialize(&selected, &before)
-                    .unwrap();
-                for (key, tile) in before.iter() {
-                    let actual = clipped.after.get(key).unwrap();
-                    let unrestricted = all.after.get(key).unwrap();
-                    let (origin_x, origin_y) = key.pixel_origin();
-                    for y in 0..128_usize {
-                        for x in 0..128_usize {
-                            let document_x = origin_x + i64::try_from(x).unwrap();
-                            let document_y = origin_y + i64::try_from(y).unwrap();
-                            let selection_x = document_x - i64::from(selection_origin[0]);
-                            let selection_y = document_y - i64::from(selection_origin[1]);
-                            let selected = !empty
-                                && key.layer == LayerId(8)
-                                && (0..64).contains(&selection_y)
-                                && ((0..4).contains(&selection_x) || selection_x == 128);
-                            let offset = (y * 128 + x) * 4;
-                            let expected = if selected { unrestricted } else { tile };
-                            assert_eq!(
-                                &actual.pixels()[offset..offset + 4],
-                                &expected.pixels()[offset..offset + 4],
-                                "eraser={eraser} empty={empty} key={key:?} x={x} y={y}"
-                            );
-                        }
-                    }
-                }
-                if empty {
-                    assert_eq!(clipped.after, before);
-                    assert!(clipped.changed_tiles.is_empty());
-                } else {
-                    assert_ne!(
-                        clipped.after.root(),
-                        before.root(),
-                        "selected area was actually painted"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn soft_selection_replay_has_monotonic_coverage_and_preserves_zero_and_locked_alpha() {
-        let before = TileSnapshot::from_tiles([-1, 0, 1].map(|x| {
-            (
-                TileKey {
-                    layer: LayerId(8),
-                    mip: 0,
-                    x,
-                    y: 0,
-                },
-                [80, 60, 40, 160].repeat(TILE_BYTE_LEN / 4),
-            )
-        }))
-        .unwrap();
-        let template = sealed_commit(&before);
-        for (eraser, alpha_locked) in [(false, false), (true, false), (false, true)] {
-            let mut previous: Option<TileSnapshot> = None;
-            let mut identities = BTreeSet::new();
-            for coverage in [0, 64, 128, 255] {
-                let selection = Arc::new(
-                    StrokeSelection::from_coverage_at(
-                        [-16, -16],
-                        [192, 80],
-                        &vec![coverage; 192 * 80],
-                    )
-                    .unwrap(),
-                );
-                let mut samples = template.samples().to_vec();
-                for sample in &mut samples {
-                    sample.eraser = eraser;
-                }
-                let commit = StrokeCommit::seal_with_options(
-                    template.parent_snapshot,
-                    template.layer,
-                    &before,
-                    template.brush,
-                    template.recorded.clone(),
-                    template.color,
-                    samples,
-                    Some(selection),
-                    alpha_locked,
-                )
-                .unwrap();
-                assert!(identities.insert(commit.id.0));
-                let output = CpuReplayMaterializer.materialize(&commit, &before).unwrap();
-                assert_eq!(
-                    output,
-                    CpuReplayMaterializer.materialize(&commit, &before).unwrap()
-                );
-                if coverage == 0 {
-                    assert_eq!(output.after, before);
-                }
-                for (key, original) in before.iter() {
-                    let after = output.after.get(key).unwrap();
-                    for (index, pixel) in after.pixels().chunks_exact(4).enumerate() {
-                        assert!(pixel[..3].iter().all(|&value| value <= pixel[3]));
-                        if alpha_locked {
-                            assert_eq!(pixel[3], original.pixels()[index * 4 + 3]);
-                        }
-                        if let Some(previous) = &previous {
-                            let old_alpha = previous.get(key).unwrap().pixels()[index * 4 + 3];
-                            if eraser {
-                                assert!(pixel[3] <= old_alpha);
-                            } else {
-                                assert!(pixel[3] >= old_alpha);
-                            }
-                        }
-                    }
-                }
-                previous = Some(output.after);
-            }
-        }
     }
 }

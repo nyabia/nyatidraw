@@ -1,26 +1,9 @@
 use super::{
-    ActiveCanvas, Arc, BTreeMap, BrushDab, BrushMode, ClosedStrokeCompletion, ClosedStrokeRequest,
-    DrawingConfig, DrawingTool, HeadlessStrokeSession, HistoryNodeId, LayerId, LayerTree,
-    LiveStrokeDisposition, ProjectDb, SnapshotId, TILE_BYTE_LEN, TRANSPARENT_HISTORY_TILE, TileKey,
+    ActiveCanvas, BrushMode, ClosedStrokeCompletion, ClosedStrokeRequest, DrawingConfig,
+    DrawingTool, HeadlessStrokeSession, HistoryNodeId, LayerTree, ProjectDb, SnapshotId,
+    ink::RenderedInk,
 };
-use nyatidraw_paint_cpu::{SelectionMask, wet::WetStroke};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
-    Smudge,
-    Blur,
-    Blend(nyatidraw_api::LayerBlendMode, [u8; 4]),
-}
-
-impl Mode {
-    fn stroke(self) -> WetStroke {
-        match self {
-            Self::Blend(mode, color) => WetStroke::blend(mode, color),
-            Self::Smudge => WetStroke::new(BrushMode::Smudge).expect("smudge"),
-            Self::Blur => WetStroke::new(BrushMode::Blur).expect("blur"),
-        }
-    }
-}
+pub(super) use nyatidraw_paint_gpu::BrushEffect as Mode;
 
 pub(super) fn mode(drawing: &DrawingConfig) -> Option<Mode> {
     if drawing.tool != DrawingTool::Brush {
@@ -33,45 +16,6 @@ pub(super) fn mode(drawing: &DrawingConfig) -> Option<Mode> {
             Mode::Blend(drawing.brush_blend_mode, drawing.stroke_color().0),
         ),
         _ => None,
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Display {
-    pub(super) completed: u64,
-    pub(super) preview: Option<Preview>,
-}
-
-pub(super) struct Preview {
-    pub(super) generation: u64,
-    after_ordinal: u64,
-    layer: LayerId,
-    alpha_locked: bool,
-    selection: Option<Arc<SelectionMask>>,
-    stroke: WetStroke,
-    waiting: Vec<BrushDab>,
-    edits: BTreeMap<TileKey, Vec<u8>>,
-}
-
-impl Preview {
-    pub(super) fn new(
-        generation: u64,
-        after_ordinal: u64,
-        layer: LayerId,
-        alpha_locked: bool,
-        selection: Option<Arc<SelectionMask>>,
-        mode: Mode,
-    ) -> Self {
-        Self {
-            generation,
-            after_ordinal,
-            layer,
-            alpha_locked,
-            selection,
-            stroke: mode.stroke(),
-            waiting: Vec::new(),
-            edits: BTreeMap::new(),
-        }
     }
 }
 
@@ -96,85 +40,11 @@ impl ActiveCanvas {
             )
             .contains(&nyatidraw_api::LayerTreeNodeId::Raster(self.active_layer))
     }
-
-    // An earlier GPU-only preview is not a valid pixel source. Wait for its CPU
-    // completion without stalling input; the writer already has the same FIFO.
-    pub(super) fn apply_wet_preview(&mut self, mut dabs: Vec<BrushDab>) -> Result<(), String> {
-        let Some(preview) = self.wet.preview.as_mut() else {
-            return Ok(());
-        };
-        if self.wet.completed < preview.after_ordinal {
-            if preview.waiting.is_empty() {
-                preview.waiting = dabs;
-            } else {
-                preview.waiting.append(&mut dabs);
-            }
-            return Ok(());
-        }
-        if !preview.waiting.is_empty() {
-            preview.waiting.append(&mut dabs);
-            dabs = std::mem::take(&mut preview.waiting);
-        }
-        if dabs.is_empty() {
-            return Ok(());
-        }
-        let dirty = preview
-            .stroke
-            .paint(
-                preview.layer,
-                &dabs,
-                preview.alpha_locked,
-                preview.selection.as_deref(),
-                |key| self.cpu_tiles.get(&key).map(Vec::as_slice),
-                &mut preview.edits,
-            )
-            .map_err(|error| format!("브러시 미리보기 실패: {error:?}"))?;
-        for key in dirty {
-            self.scene
-                .upload_closed_tile(key, &preview.edits[&key])
-                .map_err(|error| format!("브러시 미리보기 표시 실패: {error:?}"))?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn finish_wet_preview(
-        &mut self,
-        generation: u64,
-        disposition: LiveStrokeDisposition,
-    ) -> bool {
-        if self
-            .wet
-            .preview
-            .as_ref()
-            .is_none_or(|p| p.generation != generation)
-        {
-            return false;
-        }
-        let preview = self.wet.preview.take().expect("matched preview");
-        if disposition == LiveStrokeDisposition::Commit {
-            self.latest_preview_generation
-                .extend(preview.edits.into_keys().map(|key| (key, generation)));
-        } else {
-            for key in preview.edits.into_keys() {
-                let pixels = self
-                    .cpu_tiles
-                    .get(&key)
-                    .map_or(TRANSPARENT_HISTORY_TILE.as_slice(), Vec::as_slice);
-                if let Err(error) = self.scene.upload_closed_tile(key, pixels) {
-                    self.stroke
-                        .live_ink
-                        .publish_workspace_error(format!("브러시 미리보기 취소 실패: {error:?}"));
-                    break;
-                }
-            }
-        }
-        true
-    }
 }
 
 pub(super) fn commit_stroke(
     mode: Mode,
-    request: &ClosedStrokeRequest,
+    request: &mut ClosedStrokeRequest,
     editable: &LayerTree,
     session: &mut HeadlessStrokeSession,
     next_id: &mut u128,
@@ -186,43 +56,46 @@ pub(super) fn commit_stroke(
     if owner.locked || !owner.visible || owner.alpha_locked != request.alpha_locked {
         return Err("편집 중 레이어 상태가 변경되었습니다.".into());
     }
-    let mut dabs = Vec::new();
-    nyatidraw_brush::replay_round_stroke(
-        &request.brush,
-        &request.recorded,
-        &request.samples,
-        &mut dabs,
-    )
-    .map_err(|error| format!("획 재생 실패: {error:?}"))?;
-    // A short drag can end before a wide brush has emitted its second dab.
-    if mode == Mode::Smudge {
-        dabs.push(nyatidraw_brush::dab_for(
-            &request.brush.preset,
-            *request.samples.last().expect("validated replay"),
-        ));
-    }
-    let mut edits = BTreeMap::new();
-    let dirty = mode
-        .stroke()
-        .paint(
-            request.layer,
-            &dabs,
-            request.alpha_locked,
+    let edits = match request.result.take().map(|ink| *ink) {
+        Some(RenderedInk::Captured(pending)) => pending
+            .resolve()
+            .map_err(|e| format!("픽셀 전송 실패: {e:?}"))?,
+        Some(RenderedInk::Tiled(renderer)) => {
+            render_tiles(&renderer, request, mode, editable, session)?
+        }
+        #[cfg(test)]
+        None => render_tiles(
+            nyatidraw_paint_gpu::HeadlessInk::renderer()?,
+            request,
+            mode,
+            editable,
+            session,
+        )?,
+        #[cfg(not(test))]
+        None => return Err("GPU 브러시 결과를 받지 못했습니다.".into()),
+    };
+    let mut dirty = Vec::with_capacity(edits.len());
+    for (key, bytes) in &edits {
+        if key.layer != request.layer {
+            return Err("GPU 브러시 레이어 불일치".into());
+        }
+        nyatidraw_stroke::validate_ink_tile(
+            session.tiles(),
+            *key,
+            bytes,
             request.selection.as_deref(),
-            |key| {
-                session
-                    .tiles()
-                    .get(key)
-                    .map(nyatidraw_tiles::TileObject::pixels)
-            },
-            &mut edits,
+            request.alpha_locked,
+            false,
         )
-        .map_err(|error| format!("픽셀 편집 실패: {error:?}"))?;
+        .map_err(|e| format!("브러시 픽셀 검증 실패: {e:?}"))?;
+        dirty.push(*key);
+    }
     let mut completion = ClosedStrokeCompletion {
         ordinal: request.ordinal,
         stroke_generation: request.stroke_generation,
         tiles: Vec::new(),
-        coverage: None,
+        snapshot: session.tiles().clone(),
+        mask: false,
         history: None,
     };
     if dirty.is_empty() {
@@ -252,16 +125,43 @@ pub(super) fn commit_stroke(
         .accept_structural_change(&batch)
         .map_err(|error| format!("편집 기록 적용 실패: {error:?}"))?;
     *next_id = next;
-    completion.tiles = dirty
-        .into_iter()
-        .map(|key| {
-            let pixels = session
-                .tiles()
-                .get(key)
-                .map_or_else(|| vec![0; TILE_BYTE_LEN], |tile| tile.pixels().to_vec());
-            (key, pixels)
-        })
-        .collect();
+    completion.tiles = dirty;
+    completion.snapshot = session.tiles().clone();
     completion.history = Some(session.history_projection());
     Ok(completion)
+}
+
+fn render_tiles(
+    renderer: &nyatidraw_paint_gpu::TileRenderer,
+    request: &ClosedStrokeRequest,
+    mode: Mode,
+    editable: &LayerTree,
+    session: &HeadlessStrokeSession,
+) -> Result<Vec<(super::TileKey, Vec<u8>)>, String> {
+    let mut dabs = Vec::new();
+    nyatidraw_brush::replay_round_stroke(
+        &request.brush,
+        &request.recorded,
+        &request.samples,
+        &mut dabs,
+    )
+    .map_err(|e| format!("획 검증 실패: {e:?}"))?;
+    if mode == Mode::Smudge {
+        dabs.push(nyatidraw_brush::dab_for(
+            &request.brush.preset,
+            *request.samples.last().ok_or("빈 획")?,
+        ));
+    }
+    renderer.render_effect(
+        session.tiles(),
+        editable,
+        request.layer,
+        &dabs,
+        mode,
+        request.alpha_locked,
+        request
+            .selection
+            .as_deref()
+            .map(|m| (m.origin(), m.dimensions(), m.coverage_bytes())),
+    )
 }

@@ -3,7 +3,6 @@ use nyatidraw_brush::{
     ROUND_BRUSH_PRESET_SCHEMA_VERSION, RoundBrushEvaluator, begin_round_stroke, pencil_preset,
 };
 use nyatidraw_input::{PenButtons, Point, PointerPhase, StylusSample};
-use nyatidraw_paint_cpu::{CpuCanvas, GPU_UNORM_CLOSED_STROKE_TOLERANCE, PremultipliedRgba8};
 use nyatidraw_paint_gpu::GpuRoundDabPainter;
 
 fn error(value: impl std::fmt::Debug) -> std::io::Error {
@@ -94,21 +93,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for pressure in [0.002, 0.02, 0.05, 0.1, 1.0] {
             for offset in [0.0, 0.25, 0.5, 0.75] {
                 let dabs = stroke(&preset, pressure, offset);
-                let mut cpu = CpuCanvas::new(64, 32);
-                cpu.apply_dabs(&dabs, PremultipliedRgba8([0, 0, 0, 255]));
                 let tile = painter
                     .restore_closed_rgba8(64, 32, &vec![0; 64 * 32 * 4])
                     .map_err(error)?;
                 painter.apply(&tile, &dabs);
                 let gpu = tile.readback_rgba8(&device, &queue).map_err(error)?;
-                let delta = cpu
-                    .pixels_rgba8_premultiplied()
+                let segmented = painter.create_working_tile(64, 32);
+                for chunk in dabs.chunks(3) {
+                    painter.apply(&segmented, chunk);
+                }
+                let reference = segmented.readback_rgba8(&device, &queue).map_err(error)?;
+                let delta = reference
+                    .pixels
                     .iter()
                     .zip(&gpu.pixels)
                     .map(|(left, right)| left.abs_diff(*right))
                     .max()
                     .unwrap_or(0);
-                if delta > GPU_UNORM_CLOSED_STROKE_TOLERANCE.max_channel_delta {
+                if delta != 0 {
                     return Err(format!(
                         "engine={} pressure={pressure} offset={offset} delta={delta}",
                         preset.engine_version
@@ -121,7 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "adapter={:?} backend={:?} release={} cases={cases} max_delta={max_delta} physical_pen_proof=false PASS",
+        "adapter={:?} backend={:?} release={} cases={cases} max_batch_delta={max_delta} physical_pen_proof=false PASS",
         info.name,
         info.backend,
         !cfg!(debug_assertions)

@@ -1723,7 +1723,7 @@ impl<'a> Decoder<'a> {
 mod project_head_compatibility_tests {
     use super::*;
     use nyatidraw_brush::{BrushEvaluator, RoundBrushEvaluator, begin_round_stroke};
-    use nyatidraw_stroke::{CpuReplayMaterializer, StrokeMaterializer};
+    use nyatidraw_stroke::StrokeMaterializer;
 
     #[test]
     fn fractional_selection_wire_preserves_coverage_hash_and_replay_without_changing_binary_format()
@@ -1797,11 +1797,11 @@ mod project_head_compatibility_tests {
             assert_eq!(restored.id, commit.id);
             assert_eq!(restored.selection().unwrap().coverage_bytes(), coverage);
             assert_eq!(
-                CpuReplayMaterializer
+                nyatidraw_paint_gpu::HeadlessInk
                     .materialize(&restored, &before)
                     .unwrap()
                     .after,
-                CpuReplayMaterializer
+                nyatidraw_paint_gpu::HeadlessInk
                     .materialize(&commit, &before)
                     .unwrap()
                     .after
@@ -1920,8 +1920,10 @@ mod project_head_compatibility_tests {
             let reopened = decode_stroke_commit(&encoded, &before).unwrap();
             assert_eq!(reopened.brush.preset, preset);
             assert_eq!(reopened.id, commit.id);
-            let expected = CpuReplayMaterializer.materialize(&commit, &before).unwrap();
-            let actual = CpuReplayMaterializer
+            let expected = nyatidraw_paint_gpu::HeadlessInk
+                .materialize(&commit, &before)
+                .unwrap();
+            let actual = nyatidraw_paint_gpu::HeadlessInk
                 .materialize(&reopened, &before)
                 .unwrap();
             assert_eq!(actual.after.root(), expected.after.root());

@@ -518,7 +518,7 @@ fn main() {
                     }))
                     .unwrap();
                 for (key, tile) in changed.coverage_iter() {
-                    scene.upload_mask_tile(key, tile.pixels()).unwrap();
+                    scene.upload_mask_tile(key, tile).unwrap();
                 }
                 maximum = maximum.max(verify(
                     &mut scene,

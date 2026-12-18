@@ -1,6 +1,6 @@
 use super::{
-    ActiveCanvas, BTreeSet, CommandRejectReason, CpuSnapshotAdoption, EditCommand, EditorCommand,
-    LayerId, TRANSPARENT_HISTORY_TILE, TileKey, ToolCommand, WorkerRequest, sync_channel,
+    ActiveCanvas, BTreeSet, CommandRejectReason, EditCommand, EditorCommand, LayerId, TileKey,
+    ToolCommand, WorkerRequest, sync_channel,
 };
 use crate::{edit_worker::EditFailure, transform_worker::DurableTransform};
 use nyatidraw_api::{
@@ -300,7 +300,7 @@ impl ActiveCanvas {
     }
 
     pub(super) fn install_color_adjustment(&mut self, outcome: Outcome) -> Result<(), String> {
-        let mut keys: BTreeSet<TileKey> = self.cpu_tiles.keys().copied().collect();
+        let mut keys: BTreeSet<TileKey> = self.committed_tiles.keys().collect();
         if let Some(previous) = &self.transform_display {
             keys.extend(previous.iter().map(|(key, _)| key));
         }
@@ -312,18 +312,14 @@ impl ActiveCanvas {
             if self.scene.tree().raster(key.layer).is_none() {
                 continue;
             }
-            let pixels = outcome.tiles.get(key).map_or(
-                &TRANSPARENT_HISTORY_TILE[..],
-                nyatidraw_tiles::TileObject::pixels,
-            );
             self.scene
-                .upload_closed_tile(key, pixels)
+                .upload_snapshot_tile(key, outcome.tiles.get(key))
                 .map_err(|e| format!("색 보정 표시 실패: {e:?}"))?;
         }
         if outcome.committed {
             self.adopt_mask_snapshot(&outcome.tiles)
                 .map_err(|error| format!("Color mask adoption: {error:?}"))?;
-            CpuSnapshotAdoption::new(&mut self.cpu_tiles, &outcome.tiles).apply();
+            self.committed_tiles = outcome.tiles.clone();
             self.projection.stage_history(outcome.history);
             let mut current = self.projection.current().clone();
             current.dirty = true;
@@ -457,10 +453,7 @@ mod tests {
             .unwrap();
         settle(&mut canvas);
         let preview = canvas.transform_display.clone().unwrap();
-        assert_eq!(
-            TileSnapshot::from_tiles(canvas.cpu_tiles.clone()).unwrap(),
-            before
-        );
+        assert_eq!(canvas.committed_tiles.clone(), before);
         assert_eq!(canvas.projection.current().history, history);
         assert_eq!(canvas.projection.current().dirty, dirty);
         assert_eq!(
@@ -507,7 +500,7 @@ mod tests {
             .enqueue_color_adjustment(ColorAdjustmentCommand::Commit { generation })
             .unwrap();
         settle(&mut canvas);
-        let after = TileSnapshot::from_tiles(canvas.cpu_tiles.clone()).unwrap();
+        let after = canvas.committed_tiles.clone();
         assert_eq!(after, preview);
         compare_gpu(&canvas, &after, &checked);
         assert!(canvas.projection.current().dirty);
@@ -519,10 +512,7 @@ mod tests {
                 .apply_editor_command(EditorCommand::History(command), 640, 480, 1.0)
                 .unwrap();
             settle(&mut canvas);
-            assert_eq!(
-                TileSnapshot::from_tiles(canvas.cpu_tiles.clone()).unwrap(),
-                *expected
-            );
+            assert_eq!(canvas.committed_tiles.clone(), *expected);
             compare_gpu(&canvas, expected, &checked);
             assert_eq!(display_pixel(&canvas, [2, 2]), color);
             assert_eq!(display_pixel(&canvas, [35, 2]), color);

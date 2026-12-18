@@ -429,6 +429,7 @@ impl GpuCompositeScene {
         let pixels = u64::from(size[0]) * u64::from(size[1]);
         let plane = Rect::sized(origin.map(i64::from), size);
         if self.affine_preview.is_some()
+            || self.move_preview.is_some()
             || self.live_stroke.is_some()
             || self
                 .tree

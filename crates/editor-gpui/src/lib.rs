@@ -62,6 +62,8 @@ pub struct OutlinkView {
     pub warning: Option<String>,
 }
 
+pub type PreviewTask = Task<Result<(u32, u32, Vec<u8>), String>>;
+
 pub trait EditorHost {
     fn browser_save_status(&self) -> Option<BrowserSaveStatus> {
         None
@@ -84,8 +86,8 @@ pub trait EditorHost {
     fn outlink_view(&self) -> Option<OutlinkView> {
         None
     }
-    fn brush_preview(&self, _snapshot: &UiProjection) -> Result<std::sync::Arc<str>, String> {
-        Err("획 미리보기를 사용할 수 없습니다.".into())
+    fn brush_preview(&self, _snapshot: &UiProjection, _cx: &mut App) -> Option<PreviewTask> {
+        None
     }
     fn layer_thumbnails(&self) -> nyatidraw_editor_ui::preview::LayerThumbnailSnapshot {
         Default::default()
@@ -186,7 +188,14 @@ pub trait EditorHost {
         None
     }
     fn canvas(&self, window: &mut Window, cx: &mut App) -> AnyElement;
-    fn navigator_preview(&self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
+    fn navigator_revision(&self) -> Option<(u64, u64)> {
+        None
+    }
+    fn panel_preview(
+        &self,
+        _sample: nyatidraw_api::PanelSample,
+        _cx: &mut App,
+    ) -> Option<PreviewTask> {
         None
     }
     fn navigator_quad(&self) -> Option<[[i32; 2]; 4]> {

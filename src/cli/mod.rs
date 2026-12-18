@@ -96,7 +96,7 @@ pub(crate) fn dispatch() -> Option<Result<(), String>> {
 }
 
 fn validate_project(path: &Path) -> Result<Option<nyatidraw_project::ReopenedProject>, String> {
-    let database = ProjectDb::open(path).map_err(|error| format!("open: {error:?}"))?;
+    let database = ProjectDb::open_read_only(path).map_err(|error| format!("open: {error:?}"))?;
     database
         .load_reopened()
         .map_err(|error| format!("validate: {error:?}"))
@@ -107,7 +107,8 @@ fn export_project(
     destination: &Path,
     layer: LayerId,
 ) -> Result<FlattenedRgba8, String> {
-    let database = ProjectDb::open(project).map_err(|error| format!("open: {error:?}"))?;
+    let database =
+        ProjectDb::open_read_only(project).map_err(|error| format!("open: {error:?}"))?;
     let snapshot = database
         .load_reopened()
         .map_err(|error| format!("load current snapshot: {error:?}"))?
@@ -264,6 +265,7 @@ fn prepared_batch(
     let recorded = evaluator.end(token, &mut dabs);
     HeadlessStrokeSession::new(parent_snapshot, before)
         .prepare_round_stroke(
+            &nyatidraw_paint_gpu::HeadlessInk,
             snapshot_id,
             history_id,
             12_000,
@@ -447,6 +449,7 @@ mod tests {
                 db.persist_history_cursor(initial_cursor).unwrap();
                 assert!(db.load_current().unwrap().is_none());
             }
+            let original = fs::read(&path).unwrap();
             let loaded = validate_project(&path)
                 .unwrap()
                 .expect("saved base artwork is not empty");
@@ -456,6 +459,7 @@ mod tests {
                 .unwrap();
             let output = scratch.join(format!("cursor-{index}.ppm"));
             let exported = export_project(&path, &output, LayerId(4)).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), original);
             assert_eq!(exported, flattened);
             assert_eq!(fs::read(output).unwrap(), ppm_bytes(&flattened).unwrap());
         }

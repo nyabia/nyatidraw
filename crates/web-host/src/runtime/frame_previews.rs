@@ -109,7 +109,7 @@ impl Runtime {
         let frame = if let Some(frame) = request.reuse(source.fingerprint) {
             frame
         } else {
-            frame_thumbnail_frame(request, &source.render(self.document.snapshot())?)?
+            frame_thumbnail_frame(request, source.render(self.document.snapshot())?)?
         };
         Ok((source.fingerprint, frame))
     }

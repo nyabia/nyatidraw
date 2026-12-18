@@ -29,6 +29,7 @@ redb-legacy = { package = "redb", version = "=2.6.3", optional = true }
 blake3 = { workspace = true, optional = true }
 
 [dev-dependencies]
+nyatidraw-paint-gpu.workspace = true
 rusqlite = { version = "=0.40.2", features = ["bundled"] }
 nyatidraw-brush.workspace = true
 nyatidraw-editor.workspace = true

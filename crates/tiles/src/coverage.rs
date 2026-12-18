@@ -1,5 +1,5 @@
 use super::{ObjectHash, TILE_EDGE, TileKey, TileObject, TileSnapshot, TileSnapshotError};
-use nyatidraw_api::{MaskId, TileCoordinate};
+use nyatidraw_api::{LayerId, MaskId, TileCoordinate};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -74,6 +74,11 @@ impl CoverageTileObject {
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
+
+    #[must_use]
+    pub fn shared_pixels(&self) -> Arc<[u8]> {
+        Arc::clone(&self.pixels)
+    }
 }
 
 impl TileSnapshot {
@@ -91,7 +96,10 @@ impl TileSnapshot {
                 return Err(TileSnapshotError::DuplicateCoverageKey(key));
             }
         }
-        Ok(Self::from_canonical_planes(images.tiles, coverage))
+        Ok(Self::from_canonical_planes(
+            images.tiles,
+            Arc::new(coverage),
+        ))
     }
 
     /// Replaces R8 tiles while preserving all image pixels. Zero coverage is meaningful.
@@ -101,7 +109,7 @@ impl TileSnapshot {
         &self,
         replacements: impl IntoIterator<Item = (CoverageTileKey, Vec<u8>)>,
     ) -> Result<Self, TileSnapshotError> {
-        let mut coverage = self.coverage.clone();
+        let mut coverage = (*self.coverage).clone();
         let mut seen = BTreeSet::new();
         for (key, pixels) in replacements {
             validate_key(key)?;
@@ -110,15 +118,37 @@ impl TileSnapshot {
             }
             coverage.insert(key, Arc::new(CoverageTileObject::new(pixels)?));
         }
-        Ok(Self::from_canonical_planes(self.tiles.clone(), coverage))
+        Ok(Self::from_canonical_planes(
+            Arc::clone(&self.tiles),
+            Arc::new(coverage),
+        ))
     }
 
     #[must_use]
     pub fn without_masks(&self, masks: impl IntoIterator<Item = MaskId>) -> Self {
         let masks: BTreeSet<_> = masks.into_iter().collect();
-        let mut coverage = self.coverage.clone();
-        coverage.retain(|key, _| !masks.contains(&key.mask));
-        Self::from_canonical_planes(self.tiles.clone(), coverage)
+        self.filtered_planes(|_| true, |id| !masks.contains(&id))
+    }
+
+    /// Removes unowned planes without allocating blank replacement tiles.
+    #[must_use]
+    pub fn filtered_planes(
+        &self,
+        keep_image: impl Fn(LayerId) -> bool,
+        keep_mask: impl Fn(MaskId) -> bool,
+    ) -> Self {
+        let mut images = Arc::clone(&self.tiles);
+        let mut coverage = Arc::clone(&self.coverage);
+        if images.keys().any(|key| !keep_image(key.layer)) {
+            Arc::make_mut(&mut images).retain(|key, _| keep_image(key.layer));
+        }
+        if coverage.keys().any(|key| !keep_mask(key.mask)) {
+            Arc::make_mut(&mut coverage).retain(|key, _| keep_mask(key.mask));
+        }
+        if Arc::ptr_eq(&images, &self.tiles) && Arc::ptr_eq(&coverage, &self.coverage) {
+            return self.clone();
+        }
+        Self::from_canonical_planes(images, coverage)
     }
 
     pub fn coverage_iter(&self) -> impl Iterator<Item = (CoverageTileKey, &CoverageTileObject)> {
@@ -192,6 +222,10 @@ mod tests {
             .unwrap();
         assert_eq!(repainted.get_coverage(key), masked.get_coverage(key));
         assert_eq!(masked.without_masks([MaskId(2)]), image);
+        let cleared = masked.filtered_planes(|layer| layer != image_key.layer, |_| true);
+        assert!(cleared.get(image_key).is_none());
+        assert_eq!(cleared.get_coverage(key), masked.get_coverage(key));
+        assert_eq!(cleared.without_masks([MaskId(2)]), TileSnapshot::empty());
         assert_eq!(
             TileSnapshot::from_planes(
                 image.iter().map(|(key, tile)| (key, tile.clone())),

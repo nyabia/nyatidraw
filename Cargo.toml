@@ -25,7 +25,6 @@ wgpu.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
 async-channel = "=2.5.0"
-base64 = "=0.22.1"
 gpui-kit.workspace = true
 nyatidraw-editor-gpui.workspace = true
 nyatidraw-editor-ui.workspace = true
@@ -36,6 +35,15 @@ rfd = { version = "=0.17.2", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "=0.17.2", features = ["xdg-portal", "wayland"] }
+wayland-client = { version = "=0.31.15", features = ["system", "dlopen"] }
+wayland-protocols = { version = "=0.32.13", features = ["client"] }
+x11rb = { version = "=0.13.2", features = ["dl-libxcb", "shape"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "=0.6.4"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSView", "NSResponder", "objc2-quartz-core", "std"] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["CFCGTypes", "std"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.189"

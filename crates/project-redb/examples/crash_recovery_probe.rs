@@ -361,6 +361,7 @@ fn prepared_batch(
     let recorded = evaluator.end(token, &mut dabs);
     HeadlessStrokeSession::new(parent_snapshot, before)
         .prepare_round_stroke(
+            &nyatidraw_paint_gpu::HeadlessInk,
             snapshot_id,
             history_id,
             12_000,

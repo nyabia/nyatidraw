@@ -1,4 +1,4 @@
-use super::TexturePresenter;
+use crate::texture_presenter::TexturePresenter;
 use nyatidraw_editor_ui::picker_loupe::{PickerFrame, PickerSnapshot};
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ const EXTENT: wgpu::Extent3d = wgpu::Extent3d {
     depth_or_array_layers: 1,
 };
 
-pub(super) struct PickerOverlay {
+pub(crate) struct PickerOverlay {
     texture: wgpu::Texture,
     binding: wgpu::BindGroup,
     last: Option<Arc<PickerFrame>>,
@@ -19,7 +19,7 @@ pub(super) struct PickerOverlay {
 }
 
 impl PickerOverlay {
-    pub(super) fn new(device: &wgpu::Device, presenter: &TexturePresenter) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, presenter: &TexturePresenter) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("native picker loupe"),
             size: EXTENT,
@@ -48,7 +48,7 @@ impl PickerOverlay {
         clippy::cast_possible_truncation,
         reason = "The clamped physical-pixel viewport is passed to the f32 WGPU viewport API."
     )]
-    pub(super) fn update(
+    pub(crate) fn update(
         &mut self,
         queue: &wgpu::Queue,
         snapshot: PickerSnapshot,
@@ -97,7 +97,7 @@ impl PickerOverlay {
         self.pending = Some(snapshot.pending);
     }
 
-    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         let [x, y, w, h] = self.viewport;
         pass.set_viewport(x, y, w, h, 0., 1.);
         pass.set_bind_group(0, &self.binding, &[]);

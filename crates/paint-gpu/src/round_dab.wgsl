@@ -133,7 +133,7 @@ fn shade_dab(input: VertexOutput) -> vec4<f32> {
         let dab_alpha = floor(pigment * selected + 0.5) / 255.0;
         return vec4<f32>(brush_color.rgb, brush_color.a * dab_alpha);
     }
-    // Match the CPU shortcut only outside the antialiased boundary.
+    // Skip coverage samples only when the entire pixel lies inside the hard core.
     let offset = input.position.xy - input.center_px;
     let distance2 = dot(offset, offset);
     let outer = input.radius_px + 1.0;
@@ -174,7 +174,8 @@ fn shade_dab(input: VertexOutput) -> vec4<f32> {
 
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return shade_dab(input);
+    let straight = shade_dab(input);
+    return vec4<f32>(straight.rgb, floor(straight.a * 255.0 + 0.5) / 255.0);
 }
 
 @fragment

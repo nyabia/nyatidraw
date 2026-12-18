@@ -5,7 +5,7 @@ use nyatidraw_editor::{layer_edit, pixel_edit::execute_pixel_edit};
 use nyatidraw_paint_cpu::{EditLimits, SelectionMask};
 
 use crate::{
-    Artwork, CanvasUpdate, MAX_LAYERS, MAX_RESIDENT_TILE_KEYS, TileSnapshot, WebDocument, WebError,
+    Artwork, CanvasUpdate, MAX_LAYERS, MAX_RESIDENT_TILE_KEYS, WebDocument, WebError,
     validate_canvas, within_resident_tile_budget,
 };
 
@@ -149,17 +149,7 @@ impl WebDocument {
                 )
                 .map_err(WebError::EditRejected)?;
         }
-        next.tiles = TileSnapshot::from_planes(
-            next.tiles
-                .iter()
-                .filter(|(key, _)| next.layers.raster(key.layer).is_some())
-                .map(|(key, tile)| (key, tile.clone())),
-            next.tiles
-                .coverage_iter()
-                .filter(|(key, _)| next.layers.mask_ids().contains(&key.mask))
-                .map(|(key, tile)| (key, tile.clone())),
-        )
-        .map_err(|_| WebError::InvalidPixels)?;
+        next.tiles = layer_edit::retain_layer_tiles(&next.tiles, &next.layers);
         validate_artwork(&next)?;
         let next_id =
             layer_edit::next_layer_node_id(&next.layers).map_err(WebError::EditRejected)?;

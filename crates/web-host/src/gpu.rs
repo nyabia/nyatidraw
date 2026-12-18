@@ -5,7 +5,7 @@ use std::{
 
 use nyatidraw_input::ViewportTransform;
 use nyatidraw_paint_gpu::{GpuCompositeScene, GpuSelectionMask};
-use nyatidraw_web_core::{TILE_BYTE_LEN, TileKey, WebDocument};
+use nyatidraw_web_core::{TileKey, WebDocument};
 use web_sys::HtmlCanvasElement;
 use wgpu::CurrentSurfaceTexture as Frame;
 
@@ -32,7 +32,7 @@ pub struct WebRenderer {
     failure: Arc<Mutex<Option<String>>>,
     validation: ValidationQueue,
     ink: InkSession,
-    zero_tile: Box<[u8]>,
+    samples: std::cell::RefCell<Option<nyatidraw_paint_gpu::BrushSamplePainter>>,
     uploaded_tiles: BTreeMap<TileKey, Option<nyatidraw_tiles::ObjectHash>>,
     uploaded_masks: BTreeMap<nyatidraw_tiles::CoverageTileKey, Option<nyatidraw_tiles::ObjectHash>>,
     selection: Option<SelectionGpu>,
@@ -40,6 +40,25 @@ pub struct WebRenderer {
 }
 
 impl WebRenderer {
+    pub(crate) fn stage_panel(
+        &mut self,
+        sample: nyatidraw_api::PanelSample,
+    ) -> Result<nyatidraw_paint_gpu::StagedPlane, String> {
+        self.scene.stage_panel(sample)
+    }
+
+    pub(crate) fn brush_sample(
+        &self,
+        sample: nyatidraw_editor_ui::brush_preview::Sample,
+    ) -> Result<nyatidraw_paint_gpu::StagedPlane, String> {
+        self.samples
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                nyatidraw_paint_gpu::BrushSamplePainter::new(&self.device, &self.queue)
+            })
+            .paint(&sample.dabs, sample.color, sample.erase, sample.effect)
+    }
+
     pub fn set_background(&mut self, colors: [[u8; 3]; 2]) {
         self.scene.set_workspace_background(colors);
     }
@@ -162,7 +181,7 @@ impl WebRenderer {
             failure,
             validation: ValidationQueue::default(),
             ink: InkSession::default(),
-            zero_tile: vec![0; TILE_BYTE_LEN].into_boxed_slice(),
+            samples: std::cell::RefCell::new(None),
             uploaded_tiles: BTreeMap::new(),
             uploaded_masks: BTreeMap::new(),
             selection: None,
@@ -260,25 +279,23 @@ impl WebRenderer {
         }
     }
 
-    pub fn preview_artwork_move(
-        &mut self,
-        doc: &WebDocument,
-        preview: &nyatidraw_web_core::ArtworkMovePreview,
-    ) -> Result<(), String> {
-        self.reset_upload_cache();
+    pub fn begin_artwork_move(&mut self, doc: &WebDocument) -> Result<(), String> {
         self.check_device()?;
+        self.sync_selection(doc.selection())?;
         self.checked_update("artwork move preview", |renderer| {
-            renderer
-                .scene
-                .replace_document(document_size(doc), doc.render_layers().clone())
-                .map_err(|error| format!("Move preview scene: {error:?}"))?;
-            upload_tiles(&mut renderer.scene, &preview.tiles, doc.render_layers())?;
-            renderer
-                .scene
-                .set_solo(doc.solo_node())
-                .map_err(|error| format!("Move preview solo: {error:?}"))?;
-            renderer.sync_selection(preview.selection.as_ref())
+            renderer.scene.begin_artwork_move(
+                doc.active_layer(),
+                doc.snapshot().iter().map(|(key, _)| key),
+            )
         })
+    }
+
+    pub fn update_artwork_move(&mut self, offset: [i32; 2]) -> Result<(), String> {
+        self.scene.update_artwork_move(offset)
+    }
+
+    pub fn end_artwork_move(&mut self) {
+        self.scene.end_artwork_move();
     }
 
     fn sync_selection(
@@ -367,10 +384,9 @@ impl WebRenderer {
                 if self.uploaded_tiles.get(key) == Some(&hash) {
                     continue;
                 }
-                let pixels = tile.map_or(self.zero_tile.as_ref(), |tile| tile.pixels());
                 scopes.get_or_insert_with(|| ErrorScopes::new(&self.device));
                 self.scene
-                    .upload_closed_tile(*key, pixels)
+                    .upload_snapshot_tile(*key, tile)
                     .map_err(|error| format!("Upload changed canvas tile: {error:?}"))?;
                 self.uploaded_tiles.insert(*key, hash);
             }
@@ -405,7 +421,7 @@ impl WebRenderer {
             }
             if let Some(tile) = tile {
                 self.scene
-                    .upload_mask_tile(key, tile.pixels())
+                    .upload_mask_tile(key, tile)
                     .map_err(|error| format!("Upload mask: {error:?}"))?;
                 self.uploaded_masks.insert(key, hash);
             } else {
@@ -536,7 +552,7 @@ fn upload_onions(scene: &mut GpuCompositeScene, doc: &WebDocument) -> Result<(),
             .filter(|(key, _)| doc.layers().raster(key.layer).is_none())
         {
             scene
-                .upload_closed_tile(key, tile.pixels())
+                .upload_snapshot_tile(key, Some(tile))
                 .map_err(|error| format!("Upload onion tile: {error:?}"))?;
         }
     }
@@ -556,7 +572,7 @@ fn upload_tiles(
             continue;
         }
         scene
-            .upload_closed_tile(key, tile.pixels())
+            .upload_snapshot_tile(key, Some(tile))
             .map_err(|error| format!("Upload canvas snapshot: {error:?}"))?;
     }
     Ok(())

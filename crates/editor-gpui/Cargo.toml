@@ -5,11 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+image = { version = "=0.25.6", default-features = false }
 gpui-kit = { workspace = true, features = ["component", "assets"] }
 nyatidraw-api.workspace = true
 nyatidraw-tiles.workspace = true
 nyatidraw-editor-ui.workspace = true
-base64 = "0.22"
 nyatidraw-input.workspace = true
 nyatidraw-png-io.workspace = true
 

@@ -9,7 +9,6 @@ crate-type = ["cdylib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 gpui-kit.workspace = true
-base64 = "=0.22.1"
 nyatidraw-api.workspace = true
 nyatidraw-editor-gpui.workspace = true
 nyatidraw-editor-ui.workspace = true

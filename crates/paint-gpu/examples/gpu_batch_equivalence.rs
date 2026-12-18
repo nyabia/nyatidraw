@@ -1,15 +1,6 @@
-//! Explicit hardware probe for one closed GPU dab batch versus the CPU reference.
-//!
-//! Run with `cargo run -p nyatidraw-paint-gpu --example gpu_cpu_diff --release`.
-//! This is deliberately an example, rather than an automated test: it creates a
-//! real adapter/device and performs one synchronous readback after the batch.
-
+//! Check closed, segmented and per-dab rendering on the same adapter.
 use nyatidraw_brush::BrushDab;
 use nyatidraw_input::Point;
-use nyatidraw_paint_cpu::{
-    CpuCanvas, GPU_UNORM_CLOSED_STROKE_TOLERANCE, ImageDiffStats, ImageDiffTolerance,
-    PremultipliedRgba8, compare_rgba8_premultiplied,
-};
 use nyatidraw_paint_gpu::GpuRoundDabPainter;
 
 const WIDTH: u32 = 37;
@@ -30,173 +21,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }))?;
     let adapter_info = adapter.get_info();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("nayati-gpu-cpu-diff-probe"),
+        label: Some("nyatidraw-gpu-batch-probe"),
         ..Default::default()
     }))?;
 
     let fixtures = probe_fixtures();
-    let mut passed = true;
-    let mut fixture_output = Vec::with_capacity(fixtures.len());
-
-    for fixture in fixtures {
-        let (submission_count, strict, accepted) = run_fixture(&device, &queue, &fixture)?;
-        passed &= accepted.is_within();
-        if fixture.name.starts_with("pencil_") {
-            passed &= strict.is_within();
-        }
-        fixture_output.push(format!(
-            concat!(
-                "{{\"name\":\"{}\",\"dabs_submitted\":{},\"dabs_applied\":{},",
-                "\"strict_diff\":{},\"accepted_diff\":{}}}"
-            ),
+    for fixture in &fixtures {
+        let mut painter =
+            GpuRoundDabPainter::new(&device, &queue, rgba8_to_float(fixture.brush_rgba8));
+        compare_batches(
+            &device,
+            &queue,
+            &mut painter,
+            &fixture.dabs,
             fixture.name,
-            fixture.dabs.len(),
-            submission_count,
-            diff_json(strict),
-            diff_json(accepted),
-        ));
+            [0; 4],
+        )?;
     }
-    let (eraser_submission_count, eraser_strict, eraser_accepted) =
-        run_eraser_fixture(&device, &queue)?;
-    passed &= eraser_accepted.is_within();
-
+    let mut eraser = GpuRoundDabPainter::new_eraser(&device, &queue);
+    compare_batches(
+        &device,
+        &queue,
+        &mut eraser,
+        &overlapping_dabs(7, 18.25, 14., 5.25, 0.38, 0.52),
+        "eraser",
+        [128, 64, 32, 128],
+    )?;
     println!(
-        concat!(
-            "{{\"event\":\"gpu_cpu_diff\",",
-            "\"adapter_name\":{:?},\"backend\":\"{:?}\",",
-            "\"device_type\":\"{:?}\",",
-            "\"dimensions\":{{\"width\":{},\"height\":{}}},",
-            "\"tolerance\":{{\"max_channel_delta\":{},",
-            "\"max_out_of_tolerance_pixels\":{}}},",
-            "\"fixtures\":[{}],\"eraser\":{{\"dabs_applied\":{},",
-            "\"strict_diff\":{},\"accepted_diff\":{}}},\"pass\":{}}}"
-        ),
+        "gpu_batch_equivalence adapter={:?} backend={:?} cases={} exact=true",
         adapter_info.name,
         adapter_info.backend,
-        adapter_info.device_type,
-        WIDTH,
-        HEIGHT,
-        GPU_UNORM_CLOSED_STROKE_TOLERANCE.max_channel_delta,
-        GPU_UNORM_CLOSED_STROKE_TOLERANCE.max_out_of_tolerance_pixels,
-        fixture_output.join(","),
-        eraser_submission_count,
-        diff_json(eraser_strict),
-        diff_json(eraser_accepted),
-        passed,
+        fixtures.len() + 1
     );
-
-    if !passed {
-        return Err(std::io::Error::other(
-            "GPU/CPU diff exceeds the closed-stroke UNORM tolerance",
-        )
-        .into());
-    }
-
     Ok(())
 }
 
-fn run_eraser_fixture(
+fn compare_batches(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-) -> Result<(u32, ImageDiffStats, ImageDiffStats), Box<dyn std::error::Error>> {
-    let initial_pixel = [128, 64, 32, 128];
-    let pixel_count = usize::try_from(WIDTH)
-        .expect("probe width fits usize")
-        .checked_mul(usize::try_from(HEIGHT).expect("probe height fits usize"))
-        .expect("probe dimensions do not overflow");
-    let initial = initial_pixel.repeat(pixel_count);
-    let dabs: Vec<_> = overlapping_dabs(7, 18.25, 14.0, 5.25, 0.38, 0.52)
-        .into_iter()
-        .enumerate()
-        .map(|(index, dab)| BrushDab {
-            hardness: if index % 2 == 0 { 0.2 } else { 1.0 },
-            ..dab
-        })
-        .collect();
-    let mut eraser = GpuRoundDabPainter::new_eraser(device, queue);
-    let tile = eraser
-        .restore_closed_rgba8(WIDTH, HEIGHT, &initial)
-        .map_err(|error| std::io::Error::other(format!("GPU restore failed: {error:?}")))?;
-    let submission = eraser.apply(&tile, &dabs);
-    let readback = tile
-        .readback_rgba8(device, queue)
-        .map_err(|error| std::io::Error::other(format!("GPU readback failed: {error:?}")))?;
-
-    let mut reference = CpuCanvas::from_rgba8_premultiplied(WIDTH, HEIGHT, initial)
-        .map_err(|error| std::io::Error::other(format!("CPU restore failed: {error:?}")))?;
-    reference.erase_dabs(&dabs);
-    let strict = compare_rgba8_premultiplied(
-        &reference,
-        readback.width,
-        readback.height,
-        &readback.pixels,
-        ImageDiffTolerance::exact(),
-    )
-    .map_err(|error| std::io::Error::other(format!("CPU/GPU diff failed: {error:?}")))?;
-    let accepted = compare_rgba8_premultiplied(
-        &reference,
-        readback.width,
-        readback.height,
-        &readback.pixels,
-        GPU_UNORM_CLOSED_STROKE_TOLERANCE,
-    )
-    .map_err(|error| std::io::Error::other(format!("CPU/GPU diff failed: {error:?}")))?;
-    Ok((submission.dab_count, strict, accepted))
-}
-
-fn run_fixture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    fixture: &ProbeFixture,
-) -> Result<(u32, ImageDiffStats, ImageDiffStats), Box<dyn std::error::Error>> {
-    let mut painter = GpuRoundDabPainter::new(device, queue, rgba8_to_float(fixture.brush_rgba8));
-    let tile = painter.create_working_tile(WIDTH, HEIGHT);
-    let submission = painter.apply(&tile, &fixture.dabs);
-    let readback = tile
-        .readback_rgba8(device, queue)
-        .map_err(|error| std::io::Error::other(format!("GPU readback failed: {error:?}")))?;
-
-    let mut reference = CpuCanvas::new(WIDTH, HEIGHT);
-    reference.apply_dabs(&fixture.dabs, PremultipliedRgba8(fixture.brush_rgba8));
-    let strict = compare_rgba8_premultiplied(
-        &reference,
-        readback.width,
-        readback.height,
-        &readback.pixels,
-        ImageDiffTolerance::exact(),
-    )
-    .map_err(|error| std::io::Error::other(format!("CPU/GPU diff failed: {error:?}")))?;
-    let accepted = compare_rgba8_premultiplied(
-        &reference,
-        readback.width,
-        readback.height,
-        &readback.pixels,
-        GPU_UNORM_CLOSED_STROKE_TOLERANCE,
-    )
-    .map_err(|error| std::io::Error::other(format!("CPU/GPU diff failed: {error:?}")))?;
-    Ok((submission.dab_count, strict, accepted))
+    painter: &mut GpuRoundDabPainter,
+    dabs: &[BrushDab],
+    name: &str,
+    base: [u8; 4],
+) -> Result<(), String> {
+    let initial = base.repeat((WIDTH * HEIGHT) as usize);
+    let mut reference = None;
+    for size in [dabs.len().max(1), 3, 1] {
+        let tile = painter
+            .restore_closed_rgba8(WIDTH, HEIGHT, &initial)
+            .map_err(|e| format!("{e:?}"))?;
+        for chunk in dabs.chunks(size) {
+            painter.apply(&tile, chunk);
+        }
+        let actual = tile
+            .readback_rgba8(device, queue)
+            .map_err(|e| format!("{e:?}"))?;
+        if reference
+            .as_ref()
+            .is_some_and(|expected| expected != &actual.pixels)
+        {
+            return Err(format!(
+                "{name}: changing submission size to {size} altered artwork"
+            ));
+        }
+        reference = Some(actual.pixels);
+    }
+    Ok(())
 }
 
 fn rgba8_to_float(rgba8: [u8; 4]) -> [f32; 4] {
     rgba8.map(|channel| f32::from(channel) / 255.0)
 }
 
-fn diff_json(stats: ImageDiffStats) -> String {
-    format!(
-        concat!(
-            "{{\"compared_pixels\":{},\"differing_pixels\":{},",
-            "\"out_of_tolerance_pixels\":{},\"max_channel_delta\":{},",
-            "\"total_absolute_error\":{}}}"
-        ),
-        stats.compared_pixels,
-        stats.differing_pixels,
-        stats.out_of_tolerance_pixels,
-        stats.max_channel_delta,
-        stats.total_absolute_error,
-    )
-}
-
-#[allow(clippy::too_many_lines)] // Keep legacy and pencil differential fixtures in one audit table.
+#[allow(clippy::too_many_lines)]
 fn probe_fixtures() -> Vec<ProbeFixture> {
     let mut fixtures = vec![
         ProbeFixture {

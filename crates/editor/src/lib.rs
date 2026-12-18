@@ -29,8 +29,8 @@ use nyatidraw_project::{
     ReopenedProject,
 };
 use nyatidraw_stroke::{
-    MaterializationError, MaterializationStrategy, StrokeColor, StrokeCommit, StrokeCommitError,
-    materialize_with_strategy,
+    MaterializationError, MaterializedStroke, StrokeColor, StrokeCommit, StrokeCommitError,
+    StrokeMaterializer,
 };
 use nyatidraw_tiles::TileSnapshot;
 
@@ -56,6 +56,7 @@ impl LifecycleState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HeadlessStrokeError {
+    GpuInkUnavailable,
     Seal(StrokeCommitError),
     Materialize(MaterializationError),
     Batch(CommitBatchError),
@@ -137,7 +138,7 @@ impl HeadlessStrokeSession {
         }
     }
 
-    /// Seals and CPU-materializes a closed round-brush sample stream.
+    /// Seals and renders a round brush stroke for headless document operations.
     ///
     /// # Errors
     ///
@@ -145,6 +146,7 @@ impl HeadlessStrokeSession {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_round_stroke(
         &self,
+        renderer: &impl StrokeMaterializer,
         next_snapshot: SnapshotId,
         history_node: HistoryNodeId,
         timestamp_ns: u64,
@@ -155,6 +157,7 @@ impl HeadlessStrokeSession {
         samples: Vec<StylusSample>,
     ) -> Result<ProjectCommitBatch, HeadlessStrokeError> {
         self.prepare_round_stroke_with_selection(
+            renderer,
             next_snapshot,
             history_node,
             timestamp_ns,
@@ -174,6 +177,7 @@ impl HeadlessStrokeSession {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_round_stroke_with_selection(
         &self,
+        renderer: &impl StrokeMaterializer,
         next_snapshot: SnapshotId,
         history_node: HistoryNodeId,
         timestamp_ns: u64,
@@ -185,6 +189,7 @@ impl HeadlessStrokeSession {
         selection: Option<std::sync::Arc<nyatidraw_stroke::StrokeSelection>>,
     ) -> Result<ProjectCommitBatch, HeadlessStrokeError> {
         self.prepare_round_stroke_with_options(
+            renderer,
             next_snapshot,
             history_node,
             timestamp_ns,
@@ -205,6 +210,7 @@ impl HeadlessStrokeSession {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_round_stroke_with_options(
         &self,
+        renderer: &impl StrokeMaterializer,
         next_snapshot: SnapshotId,
         history_node: HistoryNodeId,
         timestamp_ns: u64,
@@ -228,9 +234,50 @@ impl HeadlessStrokeSession {
             alpha_locked,
         )
         .map_err(HeadlessStrokeError::Seal)?;
-        let materialized =
-            materialize_with_strategy(MaterializationStrategy::CpuReplay, &stroke, &self.tiles)
-                .map_err(HeadlessStrokeError::Materialize)?;
+        let materialized = renderer
+            .materialize(&stroke, &self.tiles)
+            .map_err(HeadlessStrokeError::Materialize)?;
+        self.prepare_ink_batch(
+            next_snapshot,
+            history_node,
+            timestamp_ns,
+            stroke,
+            materialized,
+        )
+    }
+
+    /// # Errors
+    /// Rejects stale input and partial or out-of-bounds GPU results before any history edit.
+    pub fn prepare_rendered_stroke(
+        &self,
+        next_snapshot: SnapshotId,
+        history_node: HistoryNodeId,
+        timestamp_ns: u64,
+        stroke: StrokeCommit,
+        tiles: Vec<(nyatidraw_tiles::TileKey, Vec<u8>)>,
+    ) -> Result<ProjectCommitBatch, HeadlessStrokeError> {
+        if stroke.parent_snapshot != self.current_snapshot {
+            return Err(HeadlessStrokeError::SnapshotChanged);
+        }
+        let materialized = MaterializedStroke::from_gpu(&stroke, &self.tiles, tiles)
+            .map_err(HeadlessStrokeError::Materialize)?;
+        self.prepare_ink_batch(
+            next_snapshot,
+            history_node,
+            timestamp_ns,
+            stroke,
+            materialized,
+        )
+    }
+
+    fn prepare_ink_batch(
+        &self,
+        next_snapshot: SnapshotId,
+        history_node: HistoryNodeId,
+        timestamp_ns: u64,
+        stroke: StrokeCommit,
+        materialized: MaterializedStroke,
+    ) -> Result<ProjectCommitBatch, HeadlessStrokeError> {
         let node = HistoryNode {
             id: history_node,
             parent: self.history.head(),

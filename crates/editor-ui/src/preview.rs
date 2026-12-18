@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use nyatidraw_api::{ContentRootId, LayerId, MaskId};
-use nyatidraw_tiles::FlattenedRgba8;
+use nyatidraw_api::{LayerId, MaskId};
+use nyatidraw_tiles::{ObjectHash, TileSnapshot};
 
 pub use crate::mask_preview::mask_thumbnail_frame;
 #[path = "frame_preview.rs"]
@@ -13,10 +13,7 @@ pub use frames::{
 
 /// The navigator is a small, disposable UI artifact, never a second document
 /// representation.
-pub const NAVIGATOR_MAX_WIDTH: u32 = 160;
-pub const NAVIGATOR_MAX_HEIGHT: u32 = 160;
-const MAX_NAVIGATOR_DATA_URI_BYTES: usize = 160 * 1024;
-const MAX_LAYER_THUMBNAIL_DATA_URI_BYTES: usize = 32 * 1024;
+pub const NAVIGATOR_MAX_EDGE: u32 = 256;
 /// This is a chrome-memory bound, not a document limit. Layers beyond this
 /// retain their durable pixels and display the transparent fallback.
 pub const MAX_LAYER_THUMBNAILS: usize = 128;
@@ -24,15 +21,6 @@ pub const LAYER_THUMBNAIL_MAX_WIDTH: u32 = 50;
 pub const LAYER_THUMBNAIL_MAX_HEIGHT: u32 = 56;
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NavigatorFrame {
-    pub root: ContentRootId,
-    pub width: u16,
-    pub height: u16,
-    /// Browser-safe encoded pixels. The source CPU surface has already been dropped.
-    pub data_uri: Arc<str>,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NavigatorViewport {
@@ -42,7 +30,7 @@ pub struct NavigatorViewport {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NavigatorSnapshot {
-    pub frame: Option<Arc<NavigatorFrame>>,
+    pub revision: u64,
     pub viewport: Option<NavigatorViewport>,
 }
 
@@ -53,7 +41,8 @@ pub struct LayerThumbnailFrame {
     pub layer: LayerId,
     pub width: u16,
     pub height: u16,
-    pub data_uri: Arc<str>,
+    pub crop: [u32; 4],
+    pub source: ObjectHash,
     pub mask: Option<Arc<MaskThumbnailFrame>>,
 }
 
@@ -61,9 +50,7 @@ pub struct LayerThumbnailFrame {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaskThumbnailFrame {
     pub mask: MaskId,
-    pub width: u16,
-    pub height: u16,
-    pub data_uri: Arc<str>,
+    pub surface: Arc<nyatidraw_tiles::FlattenedRgba8>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -80,43 +67,38 @@ impl LayerThumbnailSnapshot {
 }
 
 /// # Errors
-/// Rejects oversized previews and PNG encoding failures.
-pub fn navigator_frame(
-    root: ContentRootId,
-    surface: &FlattenedRgba8,
-) -> Result<NavigatorFrame, String> {
-    let width = u16::try_from(surface.width)
-        .map_err(|_| "navigator preview width does not fit u16".to_owned())?;
-    let height = u16::try_from(surface.height)
-        .map_err(|_| "navigator preview height does not fit u16".to_owned())?;
-    let png = nyatidraw_png_io::encode_png_bytes(surface)
-        .map_err(|error| format!("navigator-preview-png:{error}"))?;
-    Ok(NavigatorFrame {
-        root,
-        width,
-        height,
-        data_uri: png_data_uri(&png, MAX_NAVIGATOR_DATA_URI_BYTES, "navigator")?,
-    })
-}
-
-/// # Errors
-/// Rejects oversized previews and PNG encoding failures.
+/// Rejects invalid pages or mask previews.
 pub fn layer_thumbnail_frame(
     layer: LayerId,
-    surface: &FlattenedRgba8,
+    snapshot: &TileSnapshot,
+    canvas: nyatidraw_api::CanvasSpec,
+    mask: Option<(MaskId, u8)>,
 ) -> Result<LayerThumbnailFrame, String> {
-    let width = u16::try_from(surface.width)
-        .map_err(|_| "layer thumbnail width does not fit u16".to_owned())?;
-    let height = u16::try_from(surface.height)
-        .map_err(|_| "layer thumbnail height does not fit u16".to_owned())?;
-    let png = nyatidraw_png_io::encode_png_bytes(surface)
-        .map_err(|error| format!("layer-thumbnail-png:{error}"))?;
+    canvas
+        .validate()
+        .map_err(|error| format!("layer-preview-page:{error:?}"))?;
+    let (crop, source) = snapshot.layer_crop(layer, [canvas.width_px, canvas.height_px]);
+    let [_, _, w, h] = crop.map(u64::from);
+    let max_width = u64::from(LAYER_THUMBNAIL_MAX_WIDTH);
+    let max_height = u64::from(LAYER_THUMBNAIL_MAX_HEIGHT);
+    let dimensions = if w * max_height <= h * max_width {
+        [(w * max_height / h).max(1), max_height]
+    } else {
+        [max_width, (h * max_width / w).max(1)]
+    };
+    let [width, height] = dimensions.map(|d| u16::try_from(d).unwrap_or(u16::MAX));
+    let mask = mask
+        .map(|(id, default)| {
+            mask_thumbnail_frame(id, default, snapshot, canvas, [width, height], crop).map(Arc::new)
+        })
+        .transpose()?;
     Ok(LayerThumbnailFrame {
         layer,
         width,
         height,
-        data_uri: png_data_uri(&png, MAX_LAYER_THUMBNAIL_DATA_URI_BYTES, "layer-thumbnail")?,
-        mask: None,
+        crop,
+        source,
+        mask,
     })
 }
 

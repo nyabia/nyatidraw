@@ -251,10 +251,7 @@ fn raster_edit_targets(
     focus: &FocusHandle,
 ) -> [Option<Stateful<Div>>; 2] {
     let frame = thumbnails.frames.get(&layer_id);
-    let image_key = Thumbnail::Layer(layer_id);
-    let image = frame
-        .and_then(|f| ui.thumbnail(image_key, &f.data_uri))
-        .or_else(|| ui.cached_thumbnail(image_key));
+    let image = super::layer_image(ui, layer_id, frame.map(AsRef::as_ref));
     let image = edit_target(
         ui,
         p,
@@ -268,7 +265,7 @@ fn raster_edit_targets(
         let image = frame
             .and_then(|f| f.mask.as_ref())
             .filter(|f| f.mask == mask.id)
-            .and_then(|f| ui.thumbnail(mask_key, &f.data_uri))
+            .and_then(|f| ui.thumbnail(mask_key, &f.surface))
             .or_else(|| ui.cached_thumbnail(mask_key));
         edit_target(
             ui,
@@ -462,9 +459,7 @@ pub(super) fn layers(ui: &mut PanelUi, p: &UiProjection) -> Div {
             }
         }
     }
-    ui.keep_thumbnails(|key| {
-        matches!(key, Thumbnail::Frame(_) | Thumbnail::Brush) || live_targets.contains(&key)
-    });
+    ui.keep_thumbnails(|key| matches!(key, Thumbnail::Frame(_)) || live_targets.contains(&key));
     let selected = selected_layer(ui.view, p);
     let rail = is_panel_rail(ui);
     let inline = ui.panel_width >= LAYER_INLINE_WIDTH;

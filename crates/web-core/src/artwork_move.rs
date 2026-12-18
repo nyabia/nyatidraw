@@ -1,50 +1,15 @@
 use std::sync::Arc;
 
 use nyatidraw_api::{EditCommand, RasterEditTarget};
-use nyatidraw_editor::pixel_edit::{MemoryArtworkClipboard, execute_pixel_edit};
-use nyatidraw_paint_cpu::{EditLimits, SelectionMask};
+use nyatidraw_paint_cpu::SelectionMask;
 
-use crate::{Artwork, CanvasUpdate, LayerTree, TileSnapshot, WebDocument, WebError};
+use crate::{Artwork, CanvasUpdate, WebDocument, WebError};
 
 /// An immutable drag source. Preview pixels never enter document history or recovery.
 pub struct ArtworkMoveDraft {
     original: Artwork,
-    tree: LayerTree,
     selection: Option<Arc<SelectionMask>>,
     revision: u128,
-}
-
-pub struct ArtworkMovePreview {
-    pub tiles: TileSnapshot,
-    pub selection: Option<Arc<SelectionMask>>,
-}
-
-impl ArtworkMoveDraft {
-    /// # Errors
-    /// Rejects invalid coordinates, locked targets and bounded-work overflow.
-    pub fn preview(&self, offset: [i32; 2]) -> Result<ArtworkMovePreview, WebError> {
-        let result = execute_pixel_edit(
-            EditCommand::MoveArtwork { offset },
-            self.original.active,
-            self.original.canvas,
-            &self.tree,
-            &self.selection,
-            &self.original.tiles,
-            0,
-            &mut MemoryArtworkClipboard::default(),
-            EditLimits::default(),
-        )
-        .map_err(|error| WebError::EditRejected(error.0))?;
-        let mut candidate = self.original.clone();
-        if let Some(tiles) = result.tiles {
-            candidate.tiles = tiles;
-        }
-        crate::editing::validate_artwork(&candidate)?;
-        Ok(ArtworkMovePreview {
-            tiles: candidate.tiles,
-            selection: result.selection,
-        })
-    }
 }
 
 impl WebDocument {
@@ -57,14 +22,20 @@ impl WebDocument {
                 "그림 이동은 이미지 대상을 선택한 뒤 사용할 수 있습니다.".into(),
             ));
         }
-        let draft = ArtworkMoveDraft {
+        if self
+            .edit_tree()?
+            .raster(self.artwork.active)
+            .is_none_or(|layer| layer.locked)
+        {
+            return Err(WebError::EditRejected(
+                "잠긴 레이어는 이동할 수 없습니다.".into(),
+            ));
+        }
+        Ok(ArtworkMoveDraft {
             original: self.artwork.clone(),
-            tree: self.edit_tree()?,
             selection: self.selection.clone(),
             revision: self.revision,
-        };
-        draft.preview([0, 0])?;
-        Ok(draft)
+        })
     }
 
     /// # Errors
@@ -119,49 +90,37 @@ mod tests {
         let source_selection = doc.selection().cloned();
         let history = doc.undo_len();
         let draft = doc.begin_artwork_move().unwrap();
-        let mut last = None;
-        for offset in [[3, -1], [-2, 4], [0, 0], [3, -1]] {
-            let preview = draft.preview(offset).unwrap();
-            assert_eq!(doc.snapshot(), &source);
-            assert_eq!(doc.selection(), source_selection.as_ref());
-            assert_eq!(doc.undo_len(), history);
-            assert_eq!(
-                preview
-                    .tiles
-                    .iter()
-                    .filter(|(key, _)| key.layer != target)
-                    .collect::<Vec<_>>(),
-                source
-                    .iter()
-                    .filter(|(key, _)| key.layer != target)
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                preview
-                    .tiles
-                    .coverage_iter()
-                    .filter(|(key, _)| key.mask != target_mask)
-                    .collect::<Vec<_>>(),
-                source
-                    .coverage_iter()
-                    .filter(|(key, _)| key.mask != target_mask)
-                    .collect::<Vec<_>>()
-            );
-            if offset == [0, 0] {
-                assert_eq!(preview.tiles, source);
-            }
-            last = Some(preview);
-        }
-        let preview = last.unwrap();
+        assert_eq!(doc.snapshot(), &source);
+        assert_eq!(doc.selection(), source_selection.as_ref());
         let update = doc.finish_artwork_move(&draft, [3, -1]).unwrap();
         assert!(update.committed && update.changed);
-        assert_eq!(doc.snapshot(), &preview.tiles);
-        assert_eq!(doc.selection(), preview.selection.as_ref());
+        let moved = doc.snapshot().clone();
+        assert_eq!(
+            moved
+                .iter()
+                .filter(|(k, _)| k.layer != target)
+                .collect::<Vec<_>>(),
+            source
+                .iter()
+                .filter(|(k, _)| k.layer != target)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            moved
+                .coverage_iter()
+                .filter(|(k, _)| k.mask != target_mask)
+                .collect::<Vec<_>>(),
+            source
+                .coverage_iter()
+                .filter(|(k, _)| k.mask != target_mask)
+                .collect::<Vec<_>>()
+        );
+        assert_ne!(doc.selection(), source_selection.as_ref());
         assert_eq!(doc.undo_len(), history + 1);
         doc.undo().unwrap();
         assert_eq!(doc.snapshot(), &source);
         doc.redo().unwrap();
-        assert_eq!(doc.snapshot(), &preview.tiles);
+        assert_eq!(doc.snapshot(), &moved);
     }
 
     #[test]
@@ -169,8 +128,7 @@ mod tests {
         let mut doc = WebDocument::import_rgba8(2, 1, &[255; 8]).unwrap();
         let original = doc.encode_portable().unwrap();
         let draft = doc.begin_artwork_move().unwrap();
-        draft.preview([4, -3]).unwrap();
-        assert!(draft.preview([i32::MAX, 0]).is_err());
+        assert!(doc.finish_artwork_move(&draft, [i32::MAX, 0]).is_err());
         drop(draft);
         assert_eq!(doc.encode_portable().unwrap(), original);
         let draft = doc.begin_artwork_move().unwrap();
@@ -180,9 +138,8 @@ mod tests {
         assert_eq!(doc.encode_portable().unwrap(), changed);
         doc.undo().unwrap();
         let draft = doc.begin_artwork_move().unwrap();
-        let preview = draft.preview([2, -1]).unwrap();
         doc.finish_artwork_move(&draft, [2, -1]).unwrap();
         let reopened = WebDocument::decode_portable(&doc.encode_portable().unwrap()).unwrap();
-        assert_eq!(reopened.snapshot(), &preview.tiles);
+        assert_eq!(reopened.snapshot(), doc.snapshot());
     }
 }

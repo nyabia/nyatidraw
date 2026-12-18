@@ -299,25 +299,6 @@ fn preset_tile_width(ui: &PanelUi) -> f32 {
 
 fn preset_sample(ui: &mut PanelUi, p: &UiProjection, mut values: BrushPresetValues) -> Option<Img> {
     values.size_tenths = values.size_tenths.clamp(60, 260);
-    let key = (values, p.brush_color, ui.view.host.pressure_preset());
-    if let Some((_, image)) = ui
-        .view
-        .panels
-        .preset_samples
-        .iter()
-        .find(|(cached, _)| *cached == key)
-    {
-        return image
-            .as_ref()
-            .map(|image| img(image.clone()).object_fit(ObjectFit::Contain));
-    }
-    if ui.view.panels.preset_samples.len() >= 256 {
-        for (_, image) in std::mem::take(&mut ui.view.panels.preset_samples) {
-            if let Some(image) = image {
-                ui.cx.drop_image(image, Some(ui.window));
-            }
-        }
-    }
     let mut projection = UiProjection::empty();
     projection.brush_color = p.brush_color;
     projection.drawing_tool = values.tool;
@@ -325,22 +306,50 @@ fn preset_sample(ui: &mut PanelUi, p: &UiProjection, mut values: BrushPresetValu
     projection.brush_size_tenths = values.size_tenths;
     projection.brush_opacity_u16 = values.opacity_u16;
     projection.brush_settings = values.settings;
-    let image = ui
-        .view
-        .host
-        .brush_preview(&projection)
-        .ok()
-        .and_then(|uri| {
-            use base64::Engine as _;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(uri.strip_prefix("data:image/png;base64,")?)
-                .ok()?;
-            Image::from_bytes(ImageFormat::Png, bytes)
-                .to_image_data(ui.cx.svg_renderer())
-                .ok()
-        });
-    ui.view.panels.preset_samples.push((key, image.clone()));
-    image.map(|image| img(image).object_fit(ObjectFit::Contain))
+    brush_image(ui, &projection)
+}
+
+fn brush_image(ui: &mut PanelUi, p: &UiProjection) -> Option<Img> {
+    let key = (
+        BrushPresetValues::from_projection(p),
+        p.brush_color,
+        ui.view.host.pressure_preset(),
+    );
+    let panels = &mut ui.view.panels;
+    if let Some((_, image)) = panels
+        .preset_samples
+        .iter()
+        .find(|(cached, _)| *cached == key)
+    {
+        return image
+            .as_ref()
+            .map(|img_data| img(img_data.clone()).object_fit(ObjectFit::Contain));
+    }
+    if panels.pending_samples.len() >= 6 || panels.pending_samples.contains(&key) {
+        return None;
+    }
+    let pending = ui.view.host.brush_preview(p, ui.cx)?;
+    panels.pending_samples.push(key);
+    if panels.preset_samples.len() >= 256 {
+        let (_, image) = panels.preset_samples.remove(0);
+        if let Some(image) = image {
+            ui.cx.drop_image(image, Some(ui.window));
+        }
+    }
+    ui.cx
+        .spawn(async move |view, cx| {
+            let image = pending.await.ok().and_then(super::panel_image);
+            let _ = view.update(cx, |editor, cx| {
+                let panels = &mut editor.panels;
+                if let Some(index) = panels.pending_samples.iter().position(|k| *k == key) {
+                    panels.pending_samples.swap_remove(index);
+                    panels.preset_samples.push((key, image));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    None
 }
 
 fn preset_tile(
@@ -1068,37 +1077,30 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
         p.brush_color,
         ui.view.host.pressure_preset(),
     );
-    if ui
-        .view
-        .panels
-        .brush_sample
-        .as_ref()
-        .is_none_or(|(prev, _)| *prev != key)
-    {
-        ui.view.panels.brush_sample = Some((key, ui.view.host.brush_preview(p)));
-    }
-    let preview = ui
-        .view
-        .panels
-        .brush_sample
-        .as_ref()
-        .and_then(|(_, result)| result.as_ref().ok())
-        .cloned()
-        .and_then(|uri| ui.thumbnail(Thumbnail::Brush, &uri));
+    let preview = if let Some(image) = brush_image(ui, p) {
+        ui.view.panels.brush_sample = Some(key);
+        Some(image)
+    } else {
+        let panels = &ui.view.panels;
+        panels
+            .preset_samples
+            .iter()
+            .find(|(k, _)| Some(*k) == panels.brush_sample)
+            .and_then(|(_, data)| data.clone())
+            .map(|data| img(data).object_fit(ObjectFit::Contain))
+    };
     let mut panel = column()
         .when(ui.view.compact_workspace, |d| {
             d.children(painting_subtools(ui, p))
         })
-        .when_some(preview, |d, image| {
-            d.child(
-                div()
-                    .w_full()
-                    .h(px(if ui.view.compact_workspace { 86. } else { 48. }))
-                    .overflow_hidden()
-                    .bg(rgb(0xf4f4f4))
-                    .child(image.size_full()),
-            )
-        })
+        .child(
+            div()
+                .w_full()
+                .h(px(if ui.view.compact_workspace { 86. } else { 48. }))
+                .overflow_hidden()
+                .bg(rgb(0xf4f4f4))
+                .children(preview.map(|image| image.size_full())),
+        )
         .when(can_select_brush_mode(p), |d| {
             d.child(brush_mode_menu(ui, p))
         })

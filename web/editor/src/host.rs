@@ -2,13 +2,11 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui_kit::{
-    AnyElement, App, AppContext, Application, ApplicationHandle, Bounds, Entity, Image,
-    ImageFormat, ImageSource, IntoElement, Pixels, Styled, Window, WindowOptions, canvas, img,
+    AnyElement, App, AppContext, Application, ApplicationHandle, Bounds, Entity, IntoElement,
+    Pixels, Styled, Window, WindowOptions, canvas,
     web::{CanvasFontFallback, WebBackendPreference, WebPlatform},
 };
 use nyatidraw_api::{CanvasSpec, EditorCommand, FrameId, Revision, UiProjection};
@@ -98,7 +96,6 @@ struct WebSession {
 
 struct WebHost {
     editor: Rc<BrowserEditor>,
-    navigator: RefCell<Option<(Arc<str>, ImageSource)>>,
     pen_scroll: PenScroll,
 }
 
@@ -142,12 +139,18 @@ impl EditorHost for WebHost {
             .viewport
             .map(|v| v.quad_page_10k)
     }
-    fn brush_preview(&self, snapshot: &UiProjection) -> Result<Arc<str>, String> {
-        nyatidraw_editor_ui::brush_preview::render(
+    fn brush_preview(
+        &self,
+        snapshot: &UiProjection,
+        cx: &mut App,
+    ) -> Option<nyatidraw_editor_gpui::PreviewTask> {
+        let sample = nyatidraw_editor_ui::brush_preview::prepare(
             BrowserEditor::preview_preset(snapshot),
             snapshot,
             self.editor.pressure_preset(),
-        )
+        );
+        let pending = self.editor.brush_sample(sample)?;
+        Some(cx.spawn(async move |_| pending.await))
     }
     fn pen_scroll(&self) -> &PenScroll {
         &self.pen_scroll
@@ -214,26 +217,16 @@ impl EditorHost for WebHost {
         Ok(())
     }
 
-    fn navigator_preview(&self, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
-        let frame = self.editor.navigator_png()?;
-        let mut cache = self.navigator.borrow_mut();
-        if !cache
-            .as_ref()
-            .is_some_and(|(cached, _)| Arc::ptr_eq(cached, &frame))
-        {
-            let bytes = STANDARD
-                .decode(frame.strip_prefix("data:image/png;base64,")?)
-                .ok()?;
-            let source = ImageSource::Image(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
-            if let Some((_, old)) = cache.replace((frame, source)) {
-                old.remove_asset(cx);
-            }
-        }
-        Some(
-            img(cache.as_ref()?.1.clone())
-                .size_full()
-                .into_any_element(),
-        )
+    fn navigator_revision(&self) -> Option<(u64, u64)> {
+        self.editor.navigator_revision()
+    }
+    fn panel_preview(
+        &self,
+        sample: nyatidraw_api::PanelSample,
+        cx: &mut App,
+    ) -> Option<nyatidraw_editor_gpui::PreviewTask> {
+        let pending = self.editor.panel_image(sample)?;
+        Some(cx.spawn(async move |_| pending.await))
     }
 
     fn canvas(&self, _: &mut Window, _: &mut App) -> AnyElement {
@@ -600,7 +593,6 @@ pub fn run() -> Result<(), JsValue> {
         let editor = Rc::new(BrowserEditor::new(Rc::new(schedule_refresh)));
         let host = Rc::new(WebHost {
             editor: editor.clone(),
-            navigator: RefCell::new(None),
             pen_scroll: PenScroll::default(),
         });
         match gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {

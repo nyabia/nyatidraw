@@ -1,9 +1,11 @@
+use nyatidraw_api::LayerId;
 use nyatidraw_brush::{
     BrushDab, BrushEvaluator, BrushPreset, BrushPresetId, PencilKind, ROUND_BRUSH_ENGINE_VERSION,
     ROUND_BRUSH_PRESET_SCHEMA_VERSION, RoundBrushEvaluator, begin_round_stroke, pencil_preset,
 };
 use nyatidraw_input::{PenButtons, Point, PointerPhase, StylusSample};
-use nyatidraw_paint_cpu::{CpuCanvas, PremultipliedRgba8};
+use nyatidraw_paint_gpu::HeadlessInk;
+use nyatidraw_tiles::TileSnapshot;
 
 fn sample(sequence: u64, x: f64, y: f64, pressure: f32) -> StylusSample {
     StylusSample {
@@ -36,11 +38,23 @@ fn render(preset: &BrushPreset, samples: &[StylusSample]) -> (usize, usize, u8) 
     }
     evaluator.push(&mut token, &remaining, &mut dabs);
     evaluator.end(token, &mut dabs);
-    let mut canvas = CpuCanvas::new(64, 64);
-    canvas.apply_dabs(&dabs, PremultipliedRgba8::new(0, 0, 0, 255));
-    let alphas: Vec<_> = canvas
-        .pixels_rgba8_premultiplied()
-        .chunks_exact(4)
+    let tiles = HeadlessInk::renderer()
+        .unwrap()
+        .paint(
+            &TileSnapshot::default(),
+            LayerId(1),
+            &dabs,
+            [0., 0., 0., 1.],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let alphas: Vec<_> = tiles
+        .iter()
+        .filter(|(key, _)| key.x == 0 && key.y == 0)
+        .flat_map(|(_, pixels)| pixels.chunks_exact(128 * 4).take(64))
+        .flat_map(|row| row[..64 * 4].chunks_exact(4))
         .map(|rgba| rgba[3])
         .collect();
     (

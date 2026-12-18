@@ -1,14 +1,21 @@
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
-use nyatidraw_tiles::TileSnapshot;
+use nyatidraw_tiles::{TileObject, TileSnapshot};
 
 use super::{
-    ClosedSparseTile, GpuCompositeScene, LayerId, LiveStrokeError, LiveStrokeToken,
-    RGBA8_BYTES_PER_PIXEL, SparseSurfaceKey, TILE_BYTE_LEN, TILE_EDGE, TileKey, has_off_page_ink,
-    tile_region, tile_requires_sparse,
+    GpuCompositeScene, LayerId, LiveStrokeError, LiveStrokeToken, RGBA8_BYTES_PER_PIXEL,
+    SparseSurfaceKey, TILE_BYTE_LEN, TILE_EDGE, TileKey, has_off_page_ink, tile_region,
+    tile_requires_sparse,
 };
 use crate::GpuReadbackError;
 
+#[cfg(not(target_arch = "wasm32"))]
+static TRANSPARENT: [u8; TILE_BYTE_LEN] = [0; TILE_BYTE_LEN];
 const ROW_BYTES: u32 = TILE_EDGE * RGBA8_BYTES_PER_PIXEL;
 const _: () = assert!(ROW_BYTES.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
 
@@ -20,14 +27,79 @@ pub enum GpuInkReadbackError {
     MissingTile(TileKey),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct TransferReservation {
+    used: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TransferReservation {
+    fn reserve(used: &Arc<AtomicU64>, bytes: u64, limit: u64) -> Result<Self, GpuInkReadbackError> {
+        used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |in_flight| {
+            in_flight.checked_add(bytes).filter(|&total| total <= limit)
+        })
+        .map_err(|in_flight| GpuInkReadbackError::BufferLimit {
+            bytes: in_flight.saturating_add(bytes),
+            limit,
+        })?;
+        Ok(Self {
+            used: Arc::clone(used),
+            bytes,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TransferReservation {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// One submitted copy of a stroke's dirty base-mip tiles, independent of the
 /// scene's lifetime. No texture access is needed once the copy is queued.
 pub struct GpuInkReadback {
+    mask: bool,
     buffer: Option<wgpu::Buffer>,
+    #[cfg(not(target_arch = "wasm32"))]
+    submission: Option<wgpu::SubmissionIndex>,
+    #[cfg(not(target_arch = "wasm32"))]
+    _reservation: Option<TransferReservation>,
     keys: Vec<TileKey>,
 }
 
 impl GpuInkReadback {
+    fn empty() -> Self {
+        Self {
+            mask: false,
+            buffer: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            submission: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            _reservation: None,
+            keys: Vec::new(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_mapping(self, device: &wgpu::Device) -> PendingInkReadback {
+        let mapped = self.buffer().map(|buffer| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |status| {
+                    let _ = tx.send(status);
+                });
+            rx
+        });
+        PendingInkReadback {
+            device: device.clone(),
+            packed: self,
+            mapped,
+        }
+    }
+
     /// Map this buffer for reading, then call [`Self::into_tiles`]. An empty
     /// stroke has no buffer and needs no map operation.
     #[must_use]
@@ -46,23 +118,107 @@ impl GpuInkReadback {
             return Ok(Vec::new());
         };
         let mut tiles = Vec::with_capacity(self.keys.len());
+        let tile_bytes = if self.mask {
+            super::masks::PADDED_BYTES
+        } else {
+            TILE_BYTE_LEN
+        };
         for (index, key) in self.keys.into_iter().enumerate() {
-            let offset = (index * TILE_BYTE_LEN) as u64;
+            let offset = (index * tile_bytes) as u64;
             let mapped = buffer
-                .slice(offset..offset + TILE_BYTE_LEN as u64)
+                .slice(offset..offset + tile_bytes as u64)
                 .get_mapped_range();
             #[cfg(target_arch = "wasm32")]
             let mapped = mapped.map_err(GpuReadbackError::MapRange)?;
             // Read one view at a time: WebGPU may stage these bytes into WASM
             // memory. Avoid a second full-gesture host allocation.
-            tiles.push((key, mapped.to_vec()));
+            let bytes = if self.mask {
+                let mut coverage = Vec::with_capacity(nyatidraw_tiles::COVERAGE_TILE_BYTE_LEN);
+                for row in mapped.chunks_exact(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) {
+                    coverage.extend_from_slice(&row[..TILE_EDGE as usize]);
+                }
+                coverage
+            } else {
+                mapped.to_vec()
+            };
+            tiles.push((key, bytes));
         }
         buffer.unmap();
         Ok(tiles)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PendingInkReadback {
+    device: wgpu::Device,
+    packed: GpuInkReadback,
+    mapped: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingInkReadback {
+    /// Waits on the writer, never on the input or presentation threads.
+    ///
+    /// # Errors
+    /// Rejects a lost device, failed mapping or incomplete transfer.
+    pub fn resolve(self) -> Result<Vec<(TileKey, Vec<u8>)>, GpuReadbackError> {
+        if let (Some(index), Some(mapped)) = (self.packed.submission.clone(), self.mapped) {
+            self.device
+                .poll(wgpu::PollType::WaitForSubmissionIndex(index))
+                .map_err(GpuReadbackError::Poll)?;
+            mapped
+                .recv()
+                .map_err(|_| GpuReadbackError::CallbackDisconnected)?
+                .map_err(GpuReadbackError::Map)?;
+        }
+        self.packed.into_tiles()
+    }
+}
+
 impl GpuCompositeScene {
+    /// Shares this scene's device for strokes which exceed live atlas residency.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn tile_renderer(&self) -> TileRenderer {
+        TileRenderer::new(&self.device, &self.queue)
+    }
+
+    /// Starts a single ordered transfer of a sealed stroke, ready for another thread.
+    ///
+    /// # Errors
+    /// Propagates stale token, allocation limit and residency errors from the copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_ink_async(
+        &self,
+        token: LiveStrokeToken,
+    ) -> Result<PendingInkReadback, GpuInkReadbackError> {
+        Ok(self.copy_live_ink(token)?.start_mapping(&self.device))
+    }
+
+    /// Retires a completed preview without uploading pixels that are already on the GPU.
+    /// The caller owns generation ordering for this key.
+    pub fn acknowledge_ink_tile(&mut self, key: TileKey, tile: Option<&TileObject>) {
+        if tile_requires_sparse(key.coordinate(), self.document_size) {
+            self.retain_sparse_ink(key, tile.map(TileObject::shared_pixels));
+        }
+    }
+
+    pub(super) fn retain_sparse_ink(&mut self, key: TileKey, tile: Option<std::sync::Arc<[u8]>>) {
+        let coordinate = key.coordinate();
+        self.sparse_preview_tiles.remove(&key);
+        if let Some(pixels) = tile {
+            let outside = has_off_page_ink(coordinate, self.document_size, &pixels);
+            self.sparse_closed_tiles.insert(key, pixels);
+            if outside {
+                self.sparse_coordinates.insert(coordinate);
+                return;
+            }
+        } else {
+            self.sparse_closed_tiles.remove(&key);
+        }
+        self.prune_sparse_coordinate(coordinate);
+    }
+
     /// Stages dirty tiles in one buffer with one copy submission. For partial
     /// page tiles the complete signed-atlas tile is authoritative, including pixels
     /// past the finite page. The stroke remains open for commit or rollback.
@@ -77,19 +233,23 @@ impl GpuCompositeScene {
             .validate_live_token(token)
             .map_err(GpuInkReadbackError::Stroke)?;
         if active.dirty_tiles.is_empty() {
-            return Ok(GpuInkReadback {
-                buffer: None,
-                keys: Vec::new(),
-            });
+            return Ok(GpuInkReadback::empty());
         }
+        let tile_bytes = if active.mask.is_some() {
+            super::masks::PADDED_BYTES
+        } else {
+            TILE_BYTE_LEN
+        };
         let bytes = u64::try_from(active.dirty_tiles.len())
             .ok()
-            .and_then(|count| count.checked_mul(TILE_BYTE_LEN as u64))
+            .and_then(|count| count.checked_mul(tile_bytes as u64))
             .ok_or(GpuInkReadbackError::SizeOverflow)?;
         let limit = self.device.limits().max_buffer_size;
         if bytes > limit {
             return Err(GpuInkReadbackError::BufferLimit { bytes, limit });
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let reservation = TransferReservation::reserve(&self.ink_in_flight, bytes, limit)?;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nyatidraw-live-ink-readback"),
             size: bytes,
@@ -103,6 +263,19 @@ impl GpuCompositeScene {
             });
         let page = &self.rasters[&token.layer].tile.texture;
         for (index, &key) in active.dirty_tiles.iter().enumerate() {
+            if let Some(mask) = &active.mask {
+                let tile = self
+                    .mask_surfaces
+                    .get(&mask.key(key))
+                    .ok_or(GpuInkReadbackError::MissingTile(key))?;
+                super::masks::copy_mask(
+                    &mut encoder,
+                    &tile.texture,
+                    &buffer,
+                    (index * tile_bytes) as u64,
+                );
+                continue;
+            }
             let coordinate = key.coordinate();
             let (texture, origin) = if tile_requires_sparse(coordinate, self.document_size) {
                 let tile = &self
@@ -138,11 +311,31 @@ impl GpuCompositeScene {
                 },
             );
         }
-        self.queue.submit([encoder.finish()]);
+        let submission = self.queue.submit([encoder.finish()]);
+        #[cfg(target_arch = "wasm32")]
+        let _ = submission;
         Ok(GpuInkReadback {
+            mask: active.mask.is_some(),
             buffer: Some(buffer),
+            #[cfg(not(target_arch = "wasm32"))]
+            submission: Some(submission),
+            #[cfg(not(target_arch = "wasm32"))]
+            _reservation: Some(reservation),
             keys: active.dirty_tiles.iter().copied().collect(),
         })
+    }
+
+    /// Retire only the R8 surfaces covered by the latest completed mask generation.
+    /// The caller must wait until no later mask stroke owns any of these surfaces.
+    pub fn acknowledge_mask_ink(&mut self, snapshot: &TileSnapshot) {
+        debug_assert!(!self.has_live_mask());
+        for key in std::mem::take(&mut self.mask_surfaces).into_keys() {
+            if let Some(tile) = snapshot.get_coverage(key) {
+                self.mask_tiles.insert(key, tile.shared_pixels());
+            } else {
+                self.mask_tiles.remove(&key);
+            }
+        }
     }
 
     /// Closes a stroke whose GPU result was installed in the canonical snapshot.
@@ -157,23 +350,12 @@ impl GpuCompositeScene {
         snapshot: &TileSnapshot,
     ) -> Result<(), LiveStrokeError> {
         let active = self.take_live_stroke(token)?;
+        if active.mask.is_some() {
+            self.acknowledge_mask_ink(snapshot);
+            return Ok(());
+        }
         for key in active.dirty_tiles {
-            let coordinate = key.coordinate();
-            if !tile_requires_sparse(coordinate, self.document_size) {
-                continue;
-            }
-            self.sparse_preview_tiles.remove(&key);
-            if let Some(tile) = snapshot.get(key) {
-                self.sparse_closed_tiles
-                    .insert(key, ClosedSparseTile::Materialized(tile.clone()));
-                if has_off_page_ink(coordinate, self.document_size, tile.pixels()) {
-                    self.sparse_coordinates.insert(coordinate);
-                    continue;
-                }
-            } else {
-                self.sparse_closed_tiles.remove(&key);
-            }
-            self.prune_sparse_coordinate(coordinate);
+            self.acknowledge_ink_tile(key, snapshot.get(key));
         }
         Ok(())
     }
@@ -234,3 +416,257 @@ impl GpuCompositeScene {
         Ok(())
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub struct TileRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TileRenderer {
+    #[must_use]
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self {
+            device: device.clone(),
+            queue: queue.clone(),
+        }
+    }
+
+    /// Renders a signed layer in bounded batches on a writer thread without retaining a page.
+    ///
+    /// # Errors
+    /// Fails the whole stroke when selection, device or transfer validation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &self,
+        before: &TileSnapshot,
+        layer: LayerId,
+        dabs: &[nyatidraw_brush::BrushDab],
+        color: [f32; 4],
+        erase: bool,
+        alpha_locked: bool,
+        selection: Option<([i32; 2], [u32; 2], &[u8])>,
+    ) -> Result<Vec<(TileKey, Vec<u8>)>, String> {
+        use crate::{GpuRoundDabPainter, PreparedDabs};
+        let mut painter = if erase {
+            GpuRoundDabPainter::new_eraser(&self.device, &self.queue)
+        } else if alpha_locked {
+            GpuRoundDabPainter::new_alpha_locked(&self.device, &self.queue, color)
+        } else {
+            GpuRoundDabPainter::new(&self.device, &self.queue, color)
+        };
+        if let Some((origin, size, coverage)) = selection {
+            let mask = painter
+                .create_selection_coverage_at(origin, size, coverage)
+                .map_err(|e| format!("tile selection: {e:?}"))?;
+            painter.set_selection_mask(Some(&mask));
+        }
+        let bins = super::bin_live_dabs(layer, dabs, [0, 0], &painter.selection, 65_536)
+            .map_err(|e| format!("tile footprint: {e:?}"))?;
+        let mut result = Vec::with_capacity(bins.len());
+        let mut remaining = bins.into_iter();
+        while remaining.len() > 0 {
+            let count = remaining.len().min(128);
+            let mut keys = Vec::with_capacity(count);
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nyatidraw-tiled-ink"),
+                size: (count * TILE_BYTE_LEN) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            for (index, (key, indices)) in remaining.by_ref().take(count).enumerate() {
+                let source = before
+                    .get(key)
+                    .map_or(TRANSPARENT.as_slice(), nyatidraw_tiles::TileObject::pixels);
+                let tile = painter
+                    .restore_closed_rgba8(TILE_EDGE, TILE_EDGE, source)
+                    .map_err(|e| format!("tile restore: {e:?}"))?;
+                let (x, y) = key.pixel_origin();
+                let dabs =
+                    PreparedDabs::new(&tile, indices.into_iter().map(|i| dabs[i].to_local(x, y)));
+                painter.apply_prepared_at_origin(&tile, &dabs, [x, y]);
+                encoder.copy_texture_to_buffer(
+                    tile.texture.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: (index * TILE_BYTE_LEN) as u64,
+                            bytes_per_row: Some(ROW_BYTES),
+                            rows_per_image: Some(TILE_EDGE),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: TILE_EDGE,
+                        height: TILE_EDGE,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                keys.push(key);
+            }
+            let submission = self.queue.submit([encoder.finish()]);
+            let packed = GpuInkReadback {
+                mask: false,
+                buffer: Some(buffer),
+                keys,
+                submission: Some(submission),
+                _reservation: None,
+            };
+            result.extend(
+                packed
+                    .start_mapping(&self.device)
+                    .resolve()
+                    .map_err(|e| format!("tile readback: {e:?}"))?,
+            );
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TileRenderer {
+    /// Renders mask coverage on isolated R8 tiles for non-interactive jobs.
+    ///
+    /// # Errors
+    /// Rejects stale layers, invalid selection data and transfer failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_mask(
+        &self,
+        before: &TileSnapshot,
+        tree: &nyatidraw_document::LayerTree,
+        layer: LayerId,
+        dabs: &[nyatidraw_brush::BrushDab],
+        color: [u8; 4],
+        erase: bool,
+        selection: Option<([i32; 2], [u32; 2], &[u8])>,
+    ) -> Result<Vec<(TileKey, Vec<u8>)>, String> {
+        if dabs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mask = tree
+            .raster(layer)
+            .and_then(|r| r.mask)
+            .ok_or("Missing layer mask")?;
+        let mut scene = GpuCompositeScene::new(&self.device, &self.queue, [1, 1], tree.clone())
+            .map_err(|e| format!("mask scene: {e:?}"))?;
+        scene
+            .replace_mask_tiles(before)
+            .map_err(|e| format!("mask upload: {e:?}"))?;
+        let mut painter = crate::GpuRoundDabPainter::new(&self.device, &self.queue, [0.; 4]);
+        let selection = selection
+            .map(|(origin, size, coverage)| {
+                painter.create_selection_coverage_at(origin, size, coverage)
+            })
+            .transpose()
+            .map_err(|e| format!("mask selection: {e:?}"))?;
+        let token = scene
+            .begin_live_stroke(layer)
+            .map_err(|e| format!("mask begin: {e:?}"))?;
+        scene
+            .set_mask_brush(token, mask, color, erase, selection.as_ref())
+            .map_err(|e| format!("mask brush: {e:?}"))?;
+        for chunk in dabs.chunks(512) {
+            scene
+                .apply_live_dabs(&mut painter, token, chunk)
+                .map_err(|e| format!("mask render: {e:?}"))?;
+        }
+        scene
+            .read_ink_async(token)
+            .map_err(|e| format!("mask transfer: {e:?}"))?
+            .resolve()
+            .map_err(|e| format!("mask readback: {e:?}"))
+    }
+
+    /// Renders an oversized effect on private GPU tiles in dab order.
+    ///
+    /// # Errors
+    /// Rejects incomplete uploads, invalid masks and GPU readback failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_effect(
+        &self,
+        before: &TileSnapshot,
+        tree: &nyatidraw_document::LayerTree,
+        layer: LayerId,
+        dabs: &[nyatidraw_brush::BrushDab],
+        mode: super::BrushEffect,
+        locked: bool,
+        selection: Option<([i32; 2], [u32; 2], &[u8])>,
+    ) -> Result<Vec<(TileKey, Vec<u8>)>, String> {
+        let mut scene = GpuCompositeScene::new(&self.device, &self.queue, [1, 1], tree.clone())
+            .map_err(|e| format!("effect scene: {e:?}"))?;
+        // This temporary scene has no viewport and allocates its atlas in small banks.
+        scene.sparse_atlas = super::SparseAtlas::new(&self.device, super::MAX_SPARSE_ATLAS_SLOTS);
+        scene.sparse_closed_tiles.extend(
+            before
+                .iter()
+                .filter(|(key, _)| key.layer == layer && key.mip == 0)
+                .map(|(key, tile)| (key, tile.shared_pixels())),
+        );
+        let mut painter = crate::GpuRoundDabPainter::new(&self.device, &self.queue, [0.; 4]);
+        if let Some((origin, size, coverage)) = selection {
+            let mask = painter
+                .create_selection_coverage_at(origin, size, coverage)
+                .map_err(|e| format!("effect selection: {e:?}"))?;
+            painter.set_selection_mask(Some(&mask));
+        }
+        let mut result = BTreeMap::new();
+        let mut previous = None;
+        let mut remaining = dabs;
+        while !remaining.is_empty() {
+            let mut count = remaining.len().min(512);
+            while count > 1
+                && super::bin_live_dabs(layer, &remaining[..count], [1, 1], &painter.selection, 512)
+                    .is_err()
+            {
+                count = count.div_ceil(2);
+            }
+            let (chunk, next) = remaining.split_at(count);
+            remaining = next;
+            let token = scene
+                .begin_live_stroke(layer)
+                .map_err(|e| format!("effect begin: {e:?}"))?;
+            scene
+                .set_brush_effect(token, mode, locked)
+                .map_err(|e| format!("effect mode: {e:?}"))?;
+            if let Some(effect) = scene
+                .live_stroke
+                .as_mut()
+                .and_then(|stroke| stroke.effect.as_mut())
+            {
+                effect.previous = previous;
+            }
+            scene
+                .apply_live_dabs(&mut painter, token, chunk)
+                .map_err(|e| format!("effect batch: {e:?}"))?;
+            previous = chunk.last().map(|d| d.center);
+            let transfer = scene
+                .read_ink_async(token)
+                .map_err(|e| format!("effect capture: {e:?}"))?;
+            scene
+                .finish_live_stroke(token, super::LiveStrokeDisposition::Commit)
+                .map_err(|e| format!("effect finish: {e:?}"))?;
+            for (key, pixels) in transfer
+                .resolve()
+                .map_err(|e| format!("effect mapping: {e:?}"))?
+            {
+                if !remaining.is_empty()
+                    && tile_requires_sparse(key.coordinate(), scene.document_size)
+                {
+                    scene.retain_sparse_ink(key, super::nonempty_bytes(&pixels));
+                }
+                result.insert(key, pixels);
+            }
+        }
+        Ok(result.into_iter().collect())
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "ink_tests.rs"]
+mod ink_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "short_stroke_tests.rs"]
+mod short_stroke_tests;

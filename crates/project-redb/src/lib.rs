@@ -47,7 +47,7 @@ use nyatidraw_project::{
     encode_history_node, encode_initial_history_cursor, encode_layer_tree, encode_project_head,
     encode_root_manifest, encode_stroke_commit, open_mode,
 };
-use nyatidraw_stroke::{MaterializationStrategy, materialize_with_strategy};
+use nyatidraw_stroke::MaterializedStroke;
 use nyatidraw_tiles::{ContentRoot, CoverageTileObject, ObjectHash, TileObject, TileSnapshot};
 use redb::{Database, DatabaseError, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 
@@ -618,9 +618,6 @@ impl ProjectDb {
             None,
             animation_history::TimelineChange::Inherit,
         )?;
-        if batch.stroke.selection().is_some()
-            || batch.stroke.brush.preset.engine_version >= 2
-            || batch.stroke.alpha_locked()
         {
             let mut metadata = transaction
                 .open_table(META)
@@ -639,6 +636,7 @@ impl ProjectDb {
                             SCHEMA_VERSION
                         },
                     ) | (current & SCHEMA_CAPABILITY_FLAGS)
+                        | nyatidraw_project::RENDERED_INK_SCHEMA_FLAG
                         | nyatidraw_project::brush_replay_schema_flags(
                             batch.stroke.brush.preset.engine_version,
                         )
@@ -910,7 +908,7 @@ impl ProjectDb {
         self.commit_inner(batch, &CommitControl::Failure(failure_point))
     }
 
-    /// Loads and replays the current durable stroke batch.
+    /// Loads the current durable stroke and verifies its stored tile transition.
     ///
     /// # Errors
     ///
@@ -1036,12 +1034,8 @@ impl ProjectDb {
         let history_node =
             decode_history_node(&history_envelope.payload).map_err(|error| self.corrupt(error))?;
 
-        let materialized =
-            materialize_with_strategy(MaterializationStrategy::CpuReplay, &stroke, &before)
-                .map_err(|error| self.corrupt(format!("stroke replay failed: {error:?}")))?;
-        if materialized.after != after {
-            return Err(self.corrupt("stored after tiles differ from CPU replay"));
-        }
+        let materialized = MaterializedStroke::from_snapshot(&stroke, &before, after)
+            .map_err(|error| self.corrupt(format!("invalid stroke pixels: {error:?}")))?;
         let batch =
             ProjectCommitBatch::new(snapshot_id, before, stroke, materialized, history_node)
                 .map_err(|error| self.corrupt(format!("commit graph mismatch: {error:?}")))?;
@@ -1893,6 +1887,10 @@ fn decode_history_node_id(bytes: &[u8]) -> Result<HistoryNodeId, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    const STORED_INK_FLAGS: u64 = COMPRESSED_TILE_SCHEMA_FLAG
+        | root_codec::SCHEMA_FLAG
+        | nyatidraw_project::RENDERED_INK_SCHEMA_FLAG;
+
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use nyatidraw_api::{ContentRootId, GroupId, HistoryNodeId, LayerId, LayerTreeNodeId};
@@ -2042,6 +2040,7 @@ mod tests {
         let recorded = evaluator.end(token, &mut dabs);
         HeadlessStrokeSession::new(parent_snapshot, before)
             .prepare_round_stroke(
+                &nyatidraw_paint_gpu::HeadlessInk,
                 snapshot_id,
                 history_id,
                 12_000,
@@ -2197,7 +2196,7 @@ mod tests {
     fn alpha_locked_stroke_wire_reopen_and_gate_preserve_recoloring() {
         // Product risk: older writers drop alpha-lock replay, an extension
         // changes old hashes, or reopen silently changes soft-edge alpha.
-        use nyatidraw_stroke::{CpuReplayMaterializer, StrokeMaterializer, StrokeSelection};
+        use nyatidraw_stroke::{StrokeMaterializer, StrokeSelection};
         const REOPEN: &str = "NYATIDRAW_ALPHA_LOCK_REOPEN";
         let before = TileSnapshot::from_tiles([-1, 0, 1].map(|x| {
             let pixels = (0..TILE_BYTE_LEN / 4)
@@ -2250,6 +2249,7 @@ mod tests {
             let prepare = |alpha_locked| {
                 session
                     .prepare_round_stroke_with_options(
+                        &nyatidraw_paint_gpu::HeadlessInk,
                         template.snapshot_id,
                         template.history_node.id,
                         template.history_node.timestamp_ns,
@@ -2266,6 +2266,7 @@ mod tests {
             let unlocked = prepare(false);
             let legacy = session
                 .prepare_round_stroke_with_selection(
+                    &nyatidraw_paint_gpu::HeadlessInk,
                     template.snapshot_id,
                     template.history_node.id,
                     template.history_node.timestamp_ns,
@@ -2337,7 +2338,7 @@ mod tests {
             assert_eq!(loaded.stroke, batch.stroke);
             assert_eq!(loaded.materialized.after, batch.materialized.after);
             assert_eq!(
-                CpuReplayMaterializer
+                nyatidraw_paint_gpu::HeadlessInk
                     .materialize(&loaded.stroke, &loaded.before)
                     .unwrap()
                     .after,
@@ -2435,7 +2436,7 @@ mod tests {
         // a v3 project writable by a reader that only understands round brushes.
         use nyatidraw_brush::{PencilKind, pencil_preset};
         use nyatidraw_project::PENCIL_BRUSH_SCHEMA_FLAG;
-        use nyatidraw_stroke::{CpuReplayMaterializer, StrokeMaterializer};
+        use nyatidraw_stroke::StrokeMaterializer;
         const REOPEN: &str = "NYATIDRAW_PENCIL_REOPEN";
         let template = prepared_batch();
         let mut roots = Vec::new();
@@ -2455,6 +2456,7 @@ mod tests {
             let recorded = evaluator.end(token, &mut dabs);
             let batch = HeadlessStrokeSession::new(SnapshotId(1), TileSnapshot::empty())
                 .prepare_round_stroke(
+                    &nyatidraw_paint_gpu::HeadlessInk,
                     SnapshotId(2),
                     HistoryNodeId(3),
                     12_000,
@@ -2475,7 +2477,7 @@ mod tests {
                 assert_eq!(loaded.stroke, batch.stroke);
                 assert_eq!(loaded.materialized.after, batch.materialized.after);
                 assert_eq!(
-                    CpuReplayMaterializer
+                    nyatidraw_paint_gpu::HeadlessInk
                         .materialize(&loaded.stroke, &loaded.before)
                         .unwrap()
                         .after,
@@ -2591,6 +2593,7 @@ mod tests {
         let recorded = evaluator.end(token, &mut dabs);
         let batch = HeadlessStrokeSession::new(SnapshotId(1), TileSnapshot::empty())
             .prepare_round_stroke(
+                &nyatidraw_paint_gpu::HeadlessInk,
                 SnapshotId(2),
                 HistoryNodeId(3),
                 12_000,
@@ -2665,6 +2668,7 @@ mod tests {
                 | nyatidraw_project::CONTACT_BRUSH_SCHEMA_FLAG
                 | LAYER_COMPOSITING_SCHEMA_FLAG
                 | root_codec::SCHEMA_FLAG
+                | nyatidraw_project::RENDERED_INK_SCHEMA_FLAG
         );
         // The original reader masked compression only; this must not resemble
         // one of its known levels 1..=4.
@@ -2798,10 +2802,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .value();
-        assert_eq!(
-            marker,
-            SCHEMA_VERSION | COMPRESSED_TILE_SCHEMA_FLAG | root_codec::SCHEMA_FLAG
-        );
+        assert_eq!(marker, SCHEMA_VERSION | STORED_INK_FLAGS);
         assert!(!matches!(marker, 1..=4));
         drop(read);
         drop(db);
@@ -3423,13 +3424,14 @@ mod tests {
     fn signed_selection_reopen_preserves_offpage_pixels_and_reader_gate() {
         // Risk: an origin rewrite can paint a different part of the artwork;
         // later metadata upgrades must not let old writers strip that origin.
-        use nyatidraw_stroke::{CpuReplayMaterializer, StrokeMaterializer, StrokeSelection};
+        use nyatidraw_stroke::{StrokeMaterializer, StrokeSelection};
         let template = prepared_batch();
         let dimensions = [16, 16];
         let packed = vec![255; 32];
         let prepare = |origin| {
             HeadlessStrokeSession::new(template.stroke.parent_snapshot, template.before.clone())
                 .prepare_round_stroke_with_selection(
+                    &nyatidraw_paint_gpu::HeadlessInk,
                     template.snapshot_id,
                     template.history_node.id,
                     template.history_node.timestamp_ns,
@@ -3504,7 +3506,7 @@ mod tests {
             assert_eq!(loaded.stroke, batch.stroke);
             assert_eq!(loaded.materialized.after, batch.materialized.after);
             assert_eq!(
-                CpuReplayMaterializer
+                nyatidraw_paint_gpu::HeadlessInk
                     .materialize(&loaded.stroke, &loaded.before)
                     .unwrap()
                     .after,
@@ -3568,6 +3570,7 @@ mod tests {
                 | SIGNED_SELECTION_SCHEMA_FLAG
                 | LAYER_COMPOSITING_SCHEMA_FLAG
                 | root_codec::SCHEMA_FLAG
+                | nyatidraw_project::RENDERED_INK_SCHEMA_FLAG
         );
         assert!(
             !(1..=4).contains(
@@ -3620,6 +3623,7 @@ mod tests {
         let stroke: &StrokeCommit = &template.stroke;
         let batch = HeadlessStrokeSession::new(stroke.parent_snapshot, template.before.clone())
             .prepare_round_stroke_with_selection(
+                &nyatidraw_paint_gpu::HeadlessInk,
                 template.snapshot_id,
                 template.history_node.id,
                 template.history_node.timestamp_ns,
@@ -3695,7 +3699,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .value(),
-            SELECTION_STROKE_SCHEMA_VERSION | COMPRESSED_TILE_SCHEMA_FLAG | root_codec::SCHEMA_FLAG,
+            SELECTION_STROKE_SCHEMA_VERSION | STORED_INK_FLAGS,
             "Undo must not downgrade a project with selected redo branches"
         );
         drop(transaction);
@@ -3905,6 +3909,7 @@ mod tests {
         let stroke = &template.stroke;
         let selected = session
             .prepare_round_stroke_with_selection(
+                &nyatidraw_paint_gpu::HeadlessInk,
                 SnapshotId(4),
                 HistoryNodeId(5),
                 60,

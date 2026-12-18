@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+mod headless;
+use nyatidraw_api::BrushEffect;
 
 use nyatidraw_brush::{
     BrushDab, BrushEvaluator, LiveDabLimits, RoundBrushStroke, begin_round_stroke,
@@ -7,12 +9,10 @@ use nyatidraw_input::{
     PenButtons, Point, PointerPhase, StrokePath, StrokePathError, StylusSample, ViewportTransform,
     mouse_grid,
 };
-use nyatidraw_paint_cpu::{CpuCanvas, PremultipliedRgba8};
 
 use crate::{
-    Artwork, BrushPreset, BrushSettings, CanvasUpdate, MAX_COORDINATE, StrokePoint, TILE_BYTE_LEN,
-    TILE_EDGE, TileKey, WebDocument, WebError, WebTool, difference, srgb8_to_linear_premultiplied,
-    within_resident_tile_budget,
+    Artwork, BrushPreset, BrushSettings, CanvasUpdate, MAX_COORDINATE, StrokePoint, WebDocument,
+    WebError, WebTool, difference, srgb8_to_linear_premultiplied,
 };
 
 mod ink;
@@ -25,7 +25,7 @@ const MAX_UPDATE_RASTER_WORK: f64 = 24_000_000.0;
 const MAX_UPDATE_TILES: usize = 384;
 const MAX_GRID_SAMPLES: usize = 4096;
 // Memory bound for staging: covers a full-size diagonal at the minimum dab spacing.
-// `paint_dabs` also bounds raster work and tiles, independently of the dab count.
+// InkFootprint also bounds raster work and tiles independently of the dab count.
 const MAX_GRID_REPLAY_DABS: u64 = 32_768;
 
 pub(super) struct ActiveStroke {
@@ -33,12 +33,15 @@ pub(super) struct ActiveStroke {
     evaluation: StrokeEvaluation,
     ink: Option<ink::InkFootprint>,
     grid: Option<GridReplay>,
-    color: PremultipliedRgba8,
+    color: [u8; 4],
+    #[cfg(not(target_arch = "wasm32"))]
+    previous_dab: Option<BrushDab>,
     erase: bool,
     alpha_locked: bool,
     mask: Option<nyatidraw_document::LayerMask>,
     mask_work: nyatidraw_paint_cpu::MaskStrokeBudget,
-    wet: Option<nyatidraw_paint_cpu::wet::WetStroke>,
+    effect: Option<BrushEffect>,
+    wet_work: nyatidraw_paint_cpu::wet::WetBudget,
     selection: Option<std::sync::Arc<nyatidraw_paint_cpu::SelectionMask>>,
 }
 
@@ -170,37 +173,6 @@ impl WebDocument {
         }
     }
 
-    /// Starts a captured stroke and immediately paints its tap dab.
-    /// # Errors
-    /// Rejects invalid input, hidden/locked layers, or an already-live stroke.
-    /// On any paint error the entire gesture is cancelled; hosts must resync tiles.
-    pub fn begin_stroke(&mut self, point: StrokePoint) -> Result<CanvasUpdate, WebError> {
-        self.begin_stroke_at_scale(point, 1.0)
-    }
-
-    /// Captures document-to-logical-screen scale for bounded stroke correction.
-    /// # Errors
-    /// Rejects invalid input or scale; painting failures cancel the whole gesture.
-    pub fn begin_stroke_at_scale(
-        &mut self,
-        point: StrokePoint,
-        scale: f64,
-    ) -> Result<CanvasUpdate, WebError> {
-        self.start_stroke(point, scale, None)
-    }
-
-    /// Previews with the supplied samples and permits bounded CSS-grid refinement at End.
-    /// The host must verify any subsequent sample still uses this view and canvas origin.
-    /// # Errors
-    /// The normal stroke-start input, layer, and paint errors apply.
-    pub fn begin_mouse_stroke(
-        &mut self,
-        point: StrokePoint,
-        view: ViewportTransform,
-    ) -> Result<CanvasUpdate, WebError> {
-        self.start_stroke(point, view.zoom, grid_view_for(view))
-    }
-
     /// Stops collecting optional refinement when the coordinate mapping changes.
     /// `None` means the host can no longer prove the same canvas origin.
     pub fn retain_mouse_grid_view(&mut self, view: Option<ViewportTransform>) {
@@ -212,16 +184,6 @@ impl WebDocument {
         {
             stroke.grid = None;
         }
-    }
-
-    fn start_stroke(
-        &mut self,
-        point: StrokePoint,
-        scale: f64,
-        grid_view: Option<ViewportTransform>,
-    ) -> Result<CanvasUpdate, WebError> {
-        let dabs = self.capture_stroke(point, scale, grid_view)?;
-        self.paint_or_cancel(&dabs)
     }
 
     fn capture_stroke(
@@ -236,7 +198,11 @@ impl WebDocument {
         }
         self.require_idle()?;
         let mut sample = make_sample(point, 1, PointerPhase::Begin)?;
-        let wet = nyatidraw_paint_cpu::wet::WetStroke::new(self.brush_settings().mode);
+        let wet = match self.brush_settings().mode {
+            crate::BrushMode::Smudge => Some(BrushEffect::Smudge),
+            crate::BrushMode::Blur => Some(BrushEffect::Blur),
+            _ => None,
+        };
         let mask_target = matches!(
             self.raster_target(),
             nyatidraw_api::RasterEditTarget::Mask { .. }
@@ -246,15 +212,13 @@ impl WebDocument {
                 "문지르기와 흐리기는 레이어의 이미지 대상을 선택한 뒤 사용하세요.".into(),
             ));
         }
-        let wet = if self.tool == WebTool::SoftBrush
+        let color = srgb8_to_linear_premultiplied(self.foreground);
+        let effect = if self.tool == WebTool::SoftBrush
             && !mask_target
             && self.brush_blend_mode() != nyatidraw_api::LayerBlendMode::Normal
             && wet.is_none()
         {
-            Some(nyatidraw_paint_cpu::wet::WetStroke::blend(
-                self.brush_blend_mode(),
-                srgb8_to_linear_premultiplied(self.foreground),
-            ))
+            Some(BrushEffect::Blend(self.brush_blend_mode(), color))
         } else {
             wet
         };
@@ -294,62 +258,33 @@ impl WebDocument {
         };
         // A wet stroke feeds its previous result back into each dab. Keep the
         // exact live path rather than rerendering a different curve on release.
-        let grid = grid_view.filter(|_| wet.is_none()).map(|view| GridReplay {
-            view,
-            initial: evaluation.clone(),
-            first_dab: dabs[0],
-            first: point,
-            anchor: None,
-            moves: Vec::new(),
-        });
+        let grid = grid_view
+            .filter(|_| effect.is_none() && mask.is_none() && self.brush_settings().smoothing == 0)
+            .map(|view| GridReplay {
+                view,
+                initial: evaluation.clone(),
+                first_dab: dabs[0],
+                first: point,
+                anchor: None,
+                moves: Vec::new(),
+            });
         self.stroke = Some(ActiveStroke {
             before: self.artwork.clone(),
             evaluation,
             ink: None,
             grid,
-            color: PremultipliedRgba8(srgb8_to_linear_premultiplied(self.foreground)),
+            color,
+            #[cfg(not(target_arch = "wasm32"))]
+            previous_dab: None,
             erase: sample.eraser,
             alpha_locked,
             mask,
             mask_work: nyatidraw_paint_cpu::MaskStrokeBudget::default(),
-            wet,
+            effect,
+            wet_work: nyatidraw_paint_cpu::wet::WetBudget::default(),
             selection: self.selection.clone(),
         });
         Ok(dabs)
-    }
-
-    /// Applies one document-space sample. Batch coalesced browser samples in order.
-    /// # Errors
-    /// Invalid/nonfinite input or exhausted work bounds cancel the whole live stroke.
-    pub fn move_stroke(&mut self, point: StrokePoint) -> Result<CanvasUpdate, WebError> {
-        self.require_cpu_stroke()?;
-        self.advance_stroke(point, PointerPhase::Move)
-    }
-
-    /// Finishes at the supplied endpoint, adding exactly one non-empty history step.
-    /// # Errors
-    /// Invalid input or exhausted work bounds cancel the stroke. No-op paint is not an error.
-    pub fn end_stroke(&mut self, point: StrokePoint) -> Result<CanvasUpdate, WebError> {
-        self.require_cpu_stroke()?;
-        if let Some(dabs) = self.grid_dabs(point)
-            && let Some(update) = self.finish_grid_stroke(&dabs)
-        {
-            return Ok(update);
-        }
-        self.advance_stroke(point, PointerPhase::End)?;
-        self.end_active_stroke(None)
-    }
-
-    fn require_cpu_stroke(&self) -> Result<(), WebError> {
-        if self
-            .stroke
-            .as_ref()
-            .is_some_and(|stroke| stroke.ink.is_none())
-        {
-            Ok(())
-        } else {
-            Err(WebError::NoStroke)
-        }
     }
 
     fn end_active_stroke(&mut self, preview: Option<&Artwork>) -> Result<CanvasUpdate, WebError> {
@@ -399,21 +334,6 @@ impl WebDocument {
         Some(dabs)
     }
 
-    fn finish_grid_stroke(&mut self, dabs: &[BrushDab]) -> Option<CanvasUpdate> {
-        // Stage the rerasterization against the original artwork. If optional work
-        // exceeds paint limits, the already-validated live stroke can still finish.
-        let stroke = self.stroke.as_mut()?;
-        let before = stroke.before.clone();
-        let mask_work = std::mem::take(&mut stroke.mask_work);
-        let preview = std::mem::replace(&mut self.artwork, before);
-        if self.paint_dabs(dabs).is_err() {
-            self.artwork = preview;
-            self.stroke.as_mut()?.mask_work = mask_work;
-            return None;
-        }
-        self.end_active_stroke(Some(&preview)).ok()
-    }
-
     /// Restores the pre-stroke snapshot without changing history/tool preferences.
     pub fn cancel_stroke(&mut self) -> CanvasUpdate {
         let Some(stroke) = self.stroke.take() else {
@@ -442,21 +362,6 @@ impl WebDocument {
         )
         .map_err(|_| WebError::InvalidPixels)?;
         Ok(crate::linear_premultiplied_to_srgb8(pixel).unwrap_or([0; 4]))
-    }
-
-    fn advance_stroke(
-        &mut self,
-        point: StrokePoint,
-        phase: PointerPhase,
-    ) -> Result<CanvasUpdate, WebError> {
-        let result = self.evaluate_next(point, phase);
-        match result {
-            Ok(dabs) => self.paint_or_cancel(&dabs),
-            Err(error) => {
-                self.cancel_stroke();
-                Err(error)
-            }
-        }
     }
 
     fn evaluate_next(
@@ -497,183 +402,6 @@ impl WebDocument {
             dabs.push(nyatidraw_brush::dab_for(&self.brush_preset(), evaluated));
         }
         Ok(dabs)
-    }
-
-    fn paint_or_cancel(&mut self, dabs: &[BrushDab]) -> Result<CanvasUpdate, WebError> {
-        match self.paint_dabs(dabs) {
-            Ok(update) => Ok(update),
-            Err(error) => {
-                self.cancel_stroke();
-                Err(error)
-            }
-        }
-    }
-
-    fn paint_mask_dabs(&mut self, dabs: &[BrushDab]) -> Result<CanvasUpdate, WebError> {
-        let stroke = self.stroke.as_mut().ok_or(WebError::NoStroke)?;
-        let mask = stroke.mask.ok_or(WebError::InvalidLayer)?;
-        stroke.mask_work.admit(dabs).map_err(|_| WebError::EditRejected(
-            "마스크 획의 안전한 작업 한도를 넘어 현재 선을 취소했습니다. 더 짧게 나누어 그려주세요.".into()
-        ))?;
-        let mut next = self.artwork.clone();
-        next.tiles = nyatidraw_paint_cpu::paint_mask_dabs(
-            &next.tiles,
-            mask,
-            dabs,
-            stroke.color,
-            stroke.erase,
-            stroke.selection.as_deref(),
-            nyatidraw_paint_cpu::EditLimits::default(),
-        )
-        .map_err(|error| WebError::EditRejected(format!("마스크 획: {error:?}")))?;
-        if !within_resident_tile_budget(&next.tiles) {
-            return Err(WebError::LimitExceeded);
-        }
-        let update = difference(&self.artwork, &next, false);
-        self.artwork = next;
-        Ok(update)
-    }
-
-    fn paint_wet_dabs(&mut self, dabs: &[BrushDab]) -> Result<CanvasUpdate, WebError> {
-        let stroke = self.stroke.as_mut().ok_or(WebError::NoStroke)?;
-        let wet = stroke.wet.as_mut().ok_or(WebError::InvalidBrush)?;
-        let mut work = 0.0;
-        for dab in dabs {
-            work += (f64::from(dab.radius_px) * 2.0 + 2.0).powi(2);
-            if work > MAX_UPDATE_RASTER_WORK {
-                return Err(WebError::LimitExceeded);
-            }
-        }
-        let mut edits = BTreeMap::new();
-        let dirty = wet
-            .paint(
-                self.artwork.active,
-                dabs,
-                stroke.alpha_locked,
-                stroke.selection.as_deref(),
-                |key| {
-                    self.artwork
-                        .tiles
-                        .get(key)
-                        .map(nyatidraw_tiles::TileObject::pixels)
-                },
-                &mut edits,
-            )
-            .map_err(|_| WebError::LimitExceeded)?;
-        if dirty.is_empty() {
-            return Ok(CanvasUpdate::default());
-        }
-        if dirty.len() > MAX_UPDATE_TILES {
-            return Err(WebError::LimitExceeded);
-        }
-        let next = self
-            .artwork
-            .tiles
-            .with_replacements(edits)
-            .map_err(|_| WebError::InvalidPixels)?;
-        if !within_resident_tile_budget(&next) {
-            return Err(WebError::LimitExceeded);
-        }
-        self.artwork.tiles = next;
-        Ok(CanvasUpdate {
-            dirty_tiles: dirty.into_iter().collect(),
-            changed: true,
-            ..CanvasUpdate::default()
-        })
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    fn paint_dabs(&mut self, dabs: &[BrushDab]) -> Result<CanvasUpdate, WebError> {
-        let stroke = self.stroke.as_ref().ok_or(WebError::NoStroke)?;
-        if dabs.is_empty() {
-            return Ok(CanvasUpdate::default());
-        }
-        if stroke.wet.is_some() {
-            return self.paint_wet_dabs(dabs);
-        }
-        if stroke.mask.is_some() {
-            return self.paint_mask_dabs(dabs);
-        }
-        let mut work = 0.0;
-        let mut tiles: BTreeMap<TileKey, CpuCanvas> = BTreeMap::new();
-        for &dab in dabs {
-            if dab.radius_px <= 0.0 || dab.opacity * dab.flow <= 0.0 {
-                continue;
-            }
-            work += (f64::from(dab.radius_px) * 2.0 + 2.0).powi(2);
-            if work > MAX_UPDATE_RASTER_WORK {
-                return Err(WebError::LimitExceeded);
-            }
-            let radius = f64::from(dab.radius_px);
-            let edge = f64::from(TILE_EDGE);
-            let left = ((dab.center.x - radius) / edge).floor() as i32;
-            let right = ((dab.center.x + radius) / edge).floor() as i32;
-            let top = ((dab.center.y - radius) / edge).floor() as i32;
-            let bottom = ((dab.center.y + radius) / edge).floor() as i32;
-            for y in top..=bottom {
-                for x in left..=right {
-                    let key = TileKey {
-                        layer: self.artwork.active,
-                        x,
-                        y,
-                        mip: 0,
-                    };
-                    let full = tiles.len() >= MAX_UPDATE_TILES;
-                    let canvas = match tiles.entry(key) {
-                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            let existing = self.artwork.tiles.get(key);
-                            if existing.is_none() && (stroke.erase || stroke.alpha_locked) {
-                                continue;
-                            }
-                            if full {
-                                return Err(WebError::LimitExceeded);
-                            }
-                            let pixels = existing.map_or_else(
-                                || vec![0; TILE_BYTE_LEN],
-                                |tile| tile.pixels().to_vec(),
-                            );
-                            entry.insert(
-                                CpuCanvas::from_rgba8_premultiplied(TILE_EDGE, TILE_EDGE, pixels)
-                                    .map_err(|_| WebError::InvalidPixels)?,
-                            )
-                        }
-                    };
-                    apply_image_dab(canvas, stroke, key, dab);
-                }
-            }
-        }
-        // Only these image tiles can change. Avoid rehashing opaque overpaint
-        // and comparing the entire document (including other animation frames).
-        tiles.retain(|key, canvas| {
-            let pixels = canvas.pixels_rgba8_premultiplied();
-            match self.artwork.tiles.get(*key) {
-                Some(old) => old.pixels() != pixels,
-                None => pixels.iter().any(|&byte| byte != 0),
-            }
-        });
-        if tiles.is_empty() {
-            return Ok(CanvasUpdate::default());
-        }
-        let dirty_tiles = tiles.keys().copied().collect();
-        let next = self
-            .artwork
-            .tiles
-            .with_replacements(
-                tiles
-                    .into_iter()
-                    .map(|(key, canvas)| (key, canvas.into_rgba8_premultiplied())),
-            )
-            .map_err(|_| WebError::InvalidPixels)?;
-        if !within_resident_tile_budget(&next) {
-            return Err(WebError::LimitExceeded);
-        }
-        self.artwork.tiles = next;
-        Ok(CanvasUpdate {
-            dirty_tiles,
-            changed: true,
-            ..CanvasUpdate::default()
-        })
     }
 }
 
@@ -732,32 +460,6 @@ fn path_error(error: StrokePathError) -> WebError {
     }
 }
 
-fn apply_image_dab(canvas: &mut CpuCanvas, stroke: &ActiveStroke, key: TileKey, dab: BrushDab) {
-    let (ox, oy) = key.pixel_origin();
-    let local = dab.to_local(ox, oy);
-    if let Some(selection) = &stroke.selection {
-        let operation = if stroke.erase {
-            nyatidraw_paint_cpu::DabOperation::Erase
-        } else if stroke.alpha_locked {
-            nyatidraw_paint_cpu::DabOperation::Recolor(stroke.color)
-        } else {
-            nyatidraw_paint_cpu::DabOperation::Paint(stroke.color)
-        };
-        canvas.apply_dab_with_coverage(local, operation, |x, y| {
-            match [ox + i64::from(x), oy + i64::from(y)].map(i32::try_from) {
-                [Ok(x), Ok(y)] => selection.coverage_signed(x, y),
-                _ => 0,
-            }
-        });
-    } else if stroke.erase {
-        canvas.erase_dab(local);
-    } else if stroke.alpha_locked {
-        canvas.apply_dab_alpha_locked(local, stroke.color);
-    } else {
-        canvas.apply_dab(local, stroke.color);
-    }
-}
-
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn make_sample(
     point: StrokePoint,
@@ -797,6 +499,7 @@ fn make_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{TILE_BYTE_LEN, TILE_EDGE, TileKey};
 
     fn grid_view(zoom: f64) -> ViewportTransform {
         ViewportTransform {
@@ -1048,13 +751,16 @@ mod tests {
         ));
         doc.set_layer_alpha_locked(layer, false).unwrap();
         doc.select_tool(WebTool::Smudge).unwrap();
-        assert!(!doc.supports_gpu_ink());
-        assert!(doc.begin_ink(point, view, false).is_err());
+        doc.begin_ink(point, view, false).unwrap();
+        assert_eq!(doc.ink_effect(), Some(BrushEffect::Smudge));
+        doc.cancel_stroke();
         doc.select_tool(WebTool::Pen).unwrap();
         doc.apply_mask_command(nyatidraw_api::MaskCommand::AddRevealAll(layer))
             .unwrap();
-        assert!(!doc.supports_gpu_ink());
-        assert!(doc.begin_ink(point, view, false).is_err());
+        doc.begin_ink(point, view, false).unwrap();
+        doc.end_ink(point).unwrap();
+        assert!(doc.ink_mask().is_some());
+        assert!(doc.accept_ink(vec![(key, vec![0; TILE_BYTE_LEN])]).is_err());
         assert!(!doc.is_drawing());
     }
 

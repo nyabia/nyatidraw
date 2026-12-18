@@ -21,8 +21,7 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     return output;
 }
 
-@fragment
-fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
+fn display_color(input: VertexOutput) -> vec4<f32> {
     // The viewport pass has already made the display projection opaque and
     // selected its page/workspace colors. Presentation must not add a second
     // checkerboard or reinterpret pixels outside the document bounds.
@@ -35,4 +34,17 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let dark = 1.0 - smoothstep(scale, 2.0 * scale, edge);
     let light = 1.0 - smoothstep(0.0, scale, edge);
     return vec4<f32>(mix(artwork.rgb * (1.0 - dark), vec3<f32>(1.0), light), artwork.a);
+}
+
+@fragment
+fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    return display_color(input);
+}
+
+@fragment
+fn fragment_encoded(input: VertexOutput) -> @location(0) vec4<f32> {
+    let linear = display_color(input);
+    let encoded = select(1.055 * pow(linear.rgb, vec3<f32>(1.0 / 2.4)) - 0.055,
+                         12.92 * linear.rgb, linear.rgb <= vec3<f32>(0.0031308));
+    return vec4<f32>(encoded, linear.a);
 }

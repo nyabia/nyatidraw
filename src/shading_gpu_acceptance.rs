@@ -87,7 +87,7 @@ fn command(canvas: &mut ActiveCanvas, command: EditorCommand) {
 }
 
 fn snapshot(canvas: &ActiveCanvas) -> TileSnapshot {
-    TileSnapshot::from_tiles(canvas.cpu_tiles.clone()).unwrap()
+    canvas.committed_tiles.clone()
 }
 
 fn assert_alpha_and_other_layer(before: &TileSnapshot, after: &TileSnapshot) {

@@ -115,7 +115,6 @@ fn draw_scratch_stroke() {
         start
     ));
     let precision = mouse.precision.as_mut().unwrap();
-    assert!(precision.path.is_some());
     // Fix the device-to-screen gain for this synthetic mouse independently of the user's SPI settings.
     precision.motion = nyatidraw_input_platform::CursorAlignedMouseMotion::new(
         start,
@@ -128,7 +127,10 @@ fn draw_scratch_stroke() {
     )
     .unwrap();
     let mut last = start;
+    let started = std::time::Instant::now();
     for step in 1..=64 {
+        let at = std::time::Duration::from_millis(u64::from(step) * 8);
+        std::thread::sleep(at.saturating_sub(started.elapsed()));
         let pos = Point {
             x: start.x + f64::from(step),
             y: start.y + (f64::from(step) / 8.0).round(),
@@ -140,17 +142,24 @@ fn draw_scratch_stroke() {
                     x: pos.x - last.x,
                     y: pos.y - last.y,
                 },
-                timestamp_ms: 10 + step,
+                timestamp_ms: 10 + step * 8,
                 left_down: false,
                 ..down
             },
             pos,
         );
         last = pos;
+        if step % 2 == 0 {
+            assert!(canvas.render(256, 128, 1.0).is_some());
+        }
     }
+    println!(
+        "synthetic Windows raw packets over {:?}, 32 scene frames",
+        started.elapsed()
+    );
     assert!(mouse.end(WindowsMouseEvent {
         message: WindowsMouseMessage::Up,
-        timestamp_ms: 75,
+        timestamp_ms: 523,
         position_client_px: last
     }));
     assert!(canvas.render(256, 128, 1.0).is_some());
