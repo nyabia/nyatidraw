@@ -8012,7 +8012,11 @@ mod tests {
             assert!(pipeline.drain(LIVE_LAYER, drawing).artwork_closed);
         }
         drop(pipeline);
-        assert!(!ink.workspace_failed());
+        assert!(
+            !ink.workspace_failed(),
+            "{:?}",
+            ink.protocol_snapshot().0.workspace
+        );
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

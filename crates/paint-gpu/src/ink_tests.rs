@@ -87,6 +87,23 @@ fn wet_smudge_advects_once_per_dab_independent_of_signed_seams_and_batches() {
 }
 
 #[test]
+fn fractional_smudge_preserves_pigment_across_four_tile_corners() {
+    let mut tiles = Tiles::from([seed(-1, [80, 0, 0, 80])]);
+    let mut end = dab(0.0);
+    end.center.y = 0.0;
+    paint(
+        &mut tiles,
+        &[dab(-0.5), end],
+        BrushEffect::Smudge,
+        false,
+        None,
+    );
+    for (x, y) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+        assert_eq!(pixel(&tiles, x, y), [20, 0, 0, 20]);
+    }
+}
+
+#[test]
 fn wet_blur_reads_across_the_seam_without_bleeding_writes_outside_soft_selection() {
     let mut tiles = Tiles::from([seed(-1, [90, 0, 0, 90])]);
     let mask = SelectionMask::from_coverage_at([0, 0], [1, 1], &[128]).unwrap();

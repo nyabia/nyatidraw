@@ -11,6 +11,8 @@ struct Dab {
     color: u32,
     origin: vec2<i32>,
     fraction: vec2<u32>,
+    columns: vec2<u32>,
+    source_columns: vec2<u32>,
 };
 
 struct Selection {
@@ -24,6 +26,10 @@ struct Selection {
 @group(0) @binding(3) var<storage, read_write> sums: array<vec4<u32>>;
 @group(1) @binding(0) var<uniform> selection: Selection;
 @group(1) @binding(1) var<storage, read> coverage: array<u32>;
+
+fn buffer_x(x: u32, columns: vec2<u32>) -> u32 {
+    return select(x, x + columns.y, x >= columns.x);
+}
 
 fn channels(word: u32) -> vec4<u32> {
     return (vec4<u32>(word) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(255u);
@@ -66,9 +72,9 @@ fn horizontal(@builtin(global_invocation_id) id: vec3<u32>) {
     let diameter = dab.operation * 2u + 1u;
     if id.x >= dab.size.x || id.y >= dab.size.y + diameter - 1u { return; }
     var sum = vec4<u32>(0u);
-    let base = id.y * dab.source_stride + id.x;
+    let base = id.y * dab.source_stride;
     for (var n = 0u; n < diameter; n++) {
-        sum += channels(source_pixels[base + n]);
+        sum += channels(source_pixels[base + buffer_x(id.x + n, dab.source_columns)]);
     }
     sums[id.y * dab.size.x + id.x] = sum;
 }
@@ -79,12 +85,13 @@ fn sample_brush(xy: vec2<u32>) -> vec4<u32> {
     if dab.operation == 0u {
         let f = dab.fraction;
         let inv = vec2<u32>(256u) - f;
-        let a = xy.y * dab.source_stride + xy.x;
-        let b = a + dab.source_stride;
-        sum = channels(source_pixels[a]) * (inv.x * inv.y) +
-              channels(source_pixels[a + 1u]) * (f.x * inv.y) +
-              channels(source_pixels[b]) * (inv.x * f.y) +
-              channels(source_pixels[b + 1u]) * (f.x * f.y);
+        let row = xy.y * dab.source_stride;
+        let left = row + buffer_x(xy.x, dab.source_columns);
+        let right = row + buffer_x(xy.x + 1u, dab.source_columns);
+        sum = channels(source_pixels[left]) * (inv.x * inv.y) +
+              channels(source_pixels[right]) * (f.x * inv.y) +
+              channels(source_pixels[left + dab.source_stride]) * (inv.x * f.y) +
+              channels(source_pixels[right + dab.source_stride]) * (f.x * f.y);
     } else {
         let diameter = dab.operation * 2u + 1u;
         divisor = diameter * diameter;
@@ -104,7 +111,7 @@ fn paint(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= dab.size) { return; }
     let strength = brush_coverage(id.xy) * dab.strength * selected(id.xy);
     if strength <= 0.0 { return; }
-    let index = id.y * dab.stride + id.x;
+    let index = id.y * dab.stride + buffer_x(id.x, dab.columns);
     let old = channels(output_pixels[index]);
     if dab.locked != 0u && old.a == 0u { return; }
     if dab.operation >= 64u {

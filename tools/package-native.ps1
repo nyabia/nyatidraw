@@ -32,6 +32,12 @@ Copy-Item -LiteralPath $sourceExecutable -Destination $executable
 chmod 755 $executable
 if ($LASTEXITCODE -ne 0) { throw 'Could not set NyatiDraw executable permissions.' }
 
+$reportedVersion = & $executable --version | Out-String
+if ($LASTEXITCODE -ne 0 -or $reportedVersion.Trim() -cne "NyatiDraw $Version") {
+    throw "Could not verify the packaged NyatiDraw $Version executable on $platform."
+}
+Write-Output "Verified $($reportedVersion.Trim()) command line on $platform."
+
 foreach ($name in @('LICENSE-MIT', 'LICENSE-APACHE')) {
     Copy-Item -LiteralPath (Join-Path $repositoryRoot $name) -Destination $package
 }

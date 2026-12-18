@@ -24,8 +24,30 @@ struct Region {
 }
 
 impl Region {
+    // DX12 can require 512-byte copy offsets. Leave a gap after a partial
+    // first tile so each following fragment starts on its own tile boundary.
+    fn columns(self) -> [u32; 2] {
+        let gap = self.origin[0]
+            .rem_euclid(TILE_EDGE.cast_signed())
+            .cast_unsigned();
+        [TILE_EDGE - gap, gap]
+    }
+
+    fn buffer_x(self, x: u32) -> u32 {
+        let [first, gap] = self.columns();
+        if x < first { x } else { x + gap }
+    }
+
     fn stride(self) -> u32 {
-        self.size[0].next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4)
+        let y = self.origin[1]
+            .rem_euclid(TILE_EDGE.cast_signed())
+            .cast_unsigned();
+        let align = if y + self.size[1] > TILE_EDGE {
+            TILE_EDGE
+        } else {
+            wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4
+        };
+        (self.buffer_x(self.size[0] - 1) + 1).next_multiple_of(align)
     }
 
     fn bytes(self) -> u64 {
@@ -69,10 +91,11 @@ impl Region {
                 depth_or_array_layers: 1,
             };
             let layout = wgpu::TexelCopyBufferLayout {
-                offset: u64::from(by * self.stride() + bx) * 4,
+                offset: u64::from(by * self.stride() + self.buffer_x(bx)) * 4,
                 bytes_per_row: Some(self.stride() * 4),
                 rows_per_image: None,
             };
+            debug_assert!(layout.offset.is_multiple_of(512));
             let linear = wgpu::TexelCopyBufferInfo { buffer, layout };
             let (tile, origin) = if tile_requires_sparse(key.coordinate(), scene.document_size) {
                 if !scene.sparse_raster_has_original(key) {
@@ -116,11 +139,14 @@ impl Region {
     }
 }
 
+type DabParameters = [u32; 20];
+const DAB_BYTES: u64 = size_of::<DabParameters>() as u64;
+
 struct Step {
     dst: Region,
     src: Option<Region>,
     halo: u32,
-    parameters: [u32; 16],
+    parameters: DabParameters,
 }
 
 impl Stroke {
@@ -141,6 +167,9 @@ impl Stroke {
         }
         let origin = center.map(|v| (v - radius).floor() as i32);
         let size = [0, 1].map(|i| ((center[i] + radius).ceil() as i32 - origin[i]).cast_unsigned());
+        if size.contains(&0) {
+            return Ok(None);
+        }
         let dst = Region { origin, size };
         let mut halo = 0;
         let mut fraction = [0; 2];
@@ -170,6 +199,8 @@ impl Stroke {
             }
         };
         let [x, y] = [0, 1].map(|i| ((center[i] - f64::from(origin[i])) as f32).to_bits());
+        let [dst_first, dst_gap] = dst.columns();
+        let [src_first, src_gap] = src.map_or([0; 2], Region::columns);
         let parameters = [
             size[0],
             size[1],
@@ -187,6 +218,10 @@ impl Stroke {
             origin[1].cast_unsigned(),
             fraction[0],
             fraction[1],
+            dst_first,
+            dst_gap,
+            src_first,
+            src_gap,
         ];
         Ok(Some(Step {
             dst,
@@ -221,7 +256,7 @@ impl Pipelines {
                     },
                     has_dynamic_offset: binding == 0,
                     min_binding_size: if binding == 0 {
-                        NonZeroU64::new(64)
+                        NonZeroU64::new(DAB_BYTES)
                     } else {
                         None
                     },
@@ -301,7 +336,9 @@ impl Pipelines {
         batch: &Batch,
     ) {
         let device = &scene.device;
-        let stride = device.limits().min_uniform_buffer_offset_alignment.max(64);
+        let stride = u32::try_from(DAB_BYTES)
+            .expect("fixed-size effect parameters")
+            .next_multiple_of(device.limits().min_uniform_buffer_offset_alignment);
         let mut params = Vec::with_capacity(steps.len() * stride as usize);
         for step in steps {
             let len = params.len();
@@ -326,7 +363,7 @@ impl Pipelines {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &uniforms,
                         offset: 0,
-                        size: NonZeroU64::new(64),
+                        size: NonZeroU64::new(DAB_BYTES),
                     }),
                 },
                 wgpu::BindGroupEntry {
