@@ -14,4 +14,4 @@
 
 첫 실행은 TCP 29470을 사용한다. 방화벽 규칙을 예측할 수 있도록 충돌 시 다른 포트를 임의로 고르지 않는다. 대기 중 새 포트를 열고 기존 세션을 잠근 뒤 접속자가 없을 때만 교체한다. 교체에 성공한 데스크톱 설정을 사용자별로 보존한다. 터미널의 `--port`는 해당 실행에만 적용한다.
 
-[사용법과 인증서 신뢰](../../site-docs/src/content/docs/guide/save.md)
+[사용법과 인증서 신뢰](../../site-docs/src/content/docs/guide/save.md) · [설치와 Outlink 검증](../measurements/web-integration.md#단일-실행-파일의-outlink-검증)

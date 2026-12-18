@@ -139,7 +139,7 @@ Windows용 WebKit 26.5의 iPad 형태 뷰포트(DPR 2)에서는 `pointerrawupdat
 ## Linux Wayland에서 축소한 직선 확인
 
 통합 실행 파일의 로컬 검증이다. Ubuntu 22.04.5 LTS, WSL2, Ryzen 7 5800X3D,
-가상 X11 안의 Weston 9 Wayland, Vulkan 소프트웨어 렌더러, Linux debug 빌드를 썼다.
+가상 X11 안의 Weston 9 Wayland, Vulkan 소프트웨어 렌더러에서 Linux debug 빌드로 측정했다.
 CachyOS·COSMIC 실기기와 물리 마우스는 미확인이다.
 
 - 6000×3000 투명 그림을 13.53%로 열고 배율 1인 1600×920 화면에서 10px 펜을 썼다. 선 보정은 껐다.
@@ -176,6 +176,10 @@ CachyOS·COSMIC 실기기와 물리 마우스는 미확인이다.
 |---|---:|---:|---:|---:|---:|---:|
 | 520 | 0 / 62 | 2.5264 | 2.1483 | 4.1425 | 4.5408 | 4.9365 |
 | 113 | 0 / 114 | 2.3224 | 2.0143 | 3.8910 | 4.2784 | 4.5121 |
+
+`e86063c`에서 `cargo install --path . --locked`로 별도 설치한 Linux release에서도
+Wayland의 가로 113 두 획과 X11 두 획을 반복했다. 각 실행의 저장 PNG와 재열기 PNG,
+동일 입력의 debug와 release PNG를 비교했을 때 모두 픽셀 차이는 0개였다.
 
 실기기에서는 `NAYATI_MOUSE_INPUT_TRACE=1 nyatidraw`로 실행해 비슷한 대각선을 긋는다.
 획 종료 시 `backend`, `zoom`, `scale`, 이동 수 `moves`, 소수 이동 수 `fractional_moves`를 표준 오류로 확인할 수 있다.
