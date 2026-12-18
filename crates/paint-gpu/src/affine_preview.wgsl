@@ -35,9 +35,8 @@ fn selected(at: vec2<i32>) -> vec4<u32> {
 }
 
 fn filtered(at: vec2<f32>) -> vec4<u32> {
-    if any(at <= vec2<f32>(-1.0)) || any(at >= vec2<f32>(textureDimensions(selection))) {
-        return vec4<u32>(0u);
-    }
+    // selected() bounds each tap in integer coordinates. An extra float
+    // extent check dropped valid transformed pixels on DX12.
     let base = vec2<i32>(floor(at));
     let f = fract(at);
     let top_left = selected(base);
