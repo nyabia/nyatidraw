@@ -49,7 +49,7 @@ impl WebRenderer {
 
     pub(crate) fn brush_sample(
         &self,
-        sample: nyatidraw_editor_ui::brush_preview::Sample,
+        sample: &nyatidraw_editor_ui::brush_preview::Sample,
     ) -> Result<nyatidraw_paint_gpu::StagedPlane, String> {
         self.samples
             .borrow_mut()

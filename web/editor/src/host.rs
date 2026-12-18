@@ -149,7 +149,7 @@ impl EditorHost for WebHost {
             snapshot,
             self.editor.pressure_preset(),
         );
-        let pending = self.editor.brush_sample(sample)?;
+        let pending = self.editor.brush_sample(&sample)?;
         Some(cx.spawn(async move |_| pending.await))
     }
     fn pen_scroll(&self) -> &PenScroll {

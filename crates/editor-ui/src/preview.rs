@@ -3,6 +3,8 @@ use std::sync::Arc;
 use nyatidraw_api::{LayerId, MaskId};
 use nyatidraw_tiles::{ObjectHash, TileSnapshot};
 
+pub type PreviewResult = Result<(u32, u32, Vec<u8>), String>;
+
 pub use crate::mask_preview::mask_thumbnail_frame;
 #[path = "frame_preview.rs"]
 mod frames;

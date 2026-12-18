@@ -62,7 +62,7 @@ pub struct OutlinkView {
     pub warning: Option<String>,
 }
 
-pub type PreviewTask = Task<Result<(u32, u32, Vec<u8>), String>>;
+pub type PreviewTask = Task<nyatidraw_editor_ui::preview::PreviewResult>;
 
 pub trait EditorHost {
     fn browser_save_status(&self) -> Option<BrowserSaveStatus> {

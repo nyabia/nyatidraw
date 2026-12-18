@@ -6,7 +6,7 @@ use std::{
 use nyatidraw_api::{CanvasSpec, EditorCommand, Revision, UiProjection};
 use nyatidraw_editor_ui::{
     layout_store::PanelHeights,
-    preview::{FrameThumbnailSnapshot, LayerThumbnailSnapshot, NavigatorSnapshot},
+    preview::{FrameThumbnailSnapshot, LayerThumbnailSnapshot, NavigatorSnapshot, PreviewResult},
     workspace_appearance::WorkspaceAppearance,
 };
 use nyatidraw_input::{CanvasInputMode, PressurePreset};
@@ -22,6 +22,11 @@ use crate::{
 pub use crate::browser::{can_start_standalone, host_toolbar_active, install_host_toolbar};
 pub use crate::runtime::RecoveryStatus;
 pub use crate::runtime::{EditorModal, download_recovery_file};
+
+async fn resolve_preview(plane: Result<nyatidraw_paint_gpu::StagedPlane, String>) -> PreviewResult {
+    let frame = plane?.resolve().await.map_err(|e| format!("{e:?}"))?;
+    Ok((frame.width, frame.height, frame.pixels))
+}
 
 pub struct BrowserEditor {
     adapter: Rc<WebUiBackend>,
@@ -47,16 +52,13 @@ impl BrowserEditor {
     }
     pub fn brush_sample(
         &self,
-        sample: nyatidraw_editor_ui::brush_preview::Sample,
-    ) -> Option<impl Future<Output = Result<(u32, u32, Vec<u8>), String>> + use<>> {
+        sample: &nyatidraw_editor_ui::brush_preview::Sample,
+    ) -> Option<impl Future<Output = PreviewResult> + use<>> {
         let plane = self
             .adapter
             .editor
             .read(|runtime| runtime.renderer.brush_sample(sample))?;
-        Some(async move {
-            let frame = plane?.resolve().await.map_err(|e| format!("{e:?}"))?;
-            Ok((frame.width, frame.height, frame.pixels))
-        })
+        Some(resolve_preview(plane))
     }
 
     pub fn canvas_input_mode(&self) -> CanvasInputMode {
@@ -173,13 +175,10 @@ impl BrowserEditor {
     pub fn panel_image(
         &self,
         sample: nyatidraw_api::PanelSample,
-    ) -> Option<impl Future<Output = Result<(u32, u32, Vec<u8>), String>> + use<>> {
+    ) -> Option<impl Future<Output = PreviewResult> + use<>> {
         let cell = self.adapter.editor.runtime.peek().clone();
         let plane = cell.try_borrow_mut().ok()?.as_mut()?.stage_panel(sample);
-        Some(async move {
-            let frame = plane?.resolve().await.map_err(|e| format!("{e:?}"))?;
-            Ok((frame.width, frame.height, frame.pixels))
-        })
+        Some(resolve_preview(plane))
     }
 
     pub fn project_epoch(&self) -> u64 {

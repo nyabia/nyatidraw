@@ -116,9 +116,7 @@ fn pack<'a>(
         .map(|(_, bytes)| bytes.len() as u64)
         .sum::<u64>()
         .max(4);
-    if size > u64::from(device.limits().max_storage_buffer_binding_size)
-        || size > device.limits().max_buffer_size
-    {
+    if size > super::storage_buffer_limit(device) {
         return Err("이동할 타일이 장치의 버퍼 용량을 초과합니다.".into());
     }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {

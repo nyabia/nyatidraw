@@ -53,7 +53,7 @@ impl MaskBuffers {
     ) -> Result<(), super::CompositeRenderError> {
         let required = bytes.len().max(4);
         let max_binding_size =
-            usize::try_from(device.limits().max_storage_buffer_binding_size).unwrap_or(usize::MAX);
+            usize::try_from(super::storage_buffer_limit(device)).unwrap_or(usize::MAX);
         if required > MAX_MASK_BYTES || required > max_binding_size {
             return Err(super::CompositeRenderError::TooManyChildren);
         }

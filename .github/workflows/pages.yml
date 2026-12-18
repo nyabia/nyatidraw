@@ -87,6 +87,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Browser pen input tests
         run: node --test crates/web-host/tests/pen-stroke.test.mjs
+      - name: Install headless Vulkan driver for native artwork tests
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          runtime="$(mktemp -d)"
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
       - name: Browser artwork and recovery core tests
         run: cargo test -p nyatidraw-brush -p nyatidraw-paint-cpu -p nyatidraw-project -p nyatidraw-web-core -p nyatidraw-project-web --locked
       - name: WebAssembly Clippy

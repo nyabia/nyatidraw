@@ -273,8 +273,7 @@ impl Pipelines {
                 }
             }
         }
-        let limit = u64::from(device.limits().max_storage_buffer_binding_size)
-            .min(device.limits().max_buffer_size);
+        let limit = super::storage_buffer_limit(device);
         for (slot, size) in self.storage.iter_mut().zip(sizes) {
             if size > limit {
                 return Err(LiveStrokeError::EffectLimit);

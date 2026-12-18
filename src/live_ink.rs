@@ -171,7 +171,7 @@ impl SampleDevice {
     pub(crate) fn render(
         &self,
         sample: &nyatidraw_editor_ui::brush_preview::Sample,
-    ) -> Result<(u32, u32, Vec<u8>), String> {
+    ) -> nyatidraw_editor_ui::preview::PreviewResult {
         let copy = self
             .painter
             .lock()

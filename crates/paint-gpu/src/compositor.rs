@@ -58,6 +58,15 @@ const COMPOSITE_FIXED_BYTES: u64 = COMPOSITE_SCRATCH_BYTES
 pub const MAX_PERSISTENT_SCENE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PRESENTATION_MIP_BYTES: u64 = 256 * 1024 * 1024;
 
+fn storage_buffer_limit(device: &wgpu::Device) -> u64 {
+    let limits = device.limits();
+    let binding = limits.max_storage_buffer_binding_size;
+    // Native wgpu 26 reports u32, WebGPU 30 reports u64.
+    #[cfg(not(target_arch = "wasm32"))]
+    let binding = u64::from(binding);
+    limits.max_buffer_size.min(binding)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LayerUploadError {
     UnknownLayer(LayerId),
