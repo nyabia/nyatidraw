@@ -42,7 +42,7 @@ impl WebDocument {
             ));
         }
         if let EditCommand::ColorAdjustment(command) = command {
-            return self.apply_color_adjustment(command);
+            return self.apply_color_adjustment(command, None);
         }
         if command == EditCommand::PasteSelection {
             return self.apply_transform(nyatidraw_api::TransformCommand::Paste);

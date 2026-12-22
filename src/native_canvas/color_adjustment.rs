@@ -1,6 +1,6 @@
 use super::{
-    ActiveCanvas, BTreeSet, CommandRejectReason, EditCommand, EditorCommand, LayerId, TileKey,
-    ToolCommand, WorkerRequest, sync_channel,
+    ActiveCanvas, CommandRejectReason, EditorCommand, LayerId, TileKey, ToolCommand, WorkerRequest,
+    sync_channel,
 };
 use crate::{edit_worker::EditFailure, transform_worker::DurableTransform};
 use nyatidraw_api::{
@@ -8,51 +8,42 @@ use nyatidraw_api::{
 };
 use nyatidraw_document::LayerTree;
 use nyatidraw_editor::{
-    HeadlessStrokeSession,
-    color_adjustment::ColorAdjustmentSession,
-    transform::{TransformError, TransformStore},
+    HeadlessStrokeSession, color_adjustment::ColorAdjustmentSession, transform::TransformError,
 };
 use nyatidraw_paint_cpu::SelectionMask;
+use nyatidraw_paint_gpu::PendingInkReadback;
 use nyatidraw_project_redb::ProjectDb;
 use nyatidraw_tiles::TileSnapshot;
 use std::sync::Arc;
+
+type ConfirmedTiles = Vec<(TileKey, Vec<u8>)>;
 
 #[derive(Default)]
 pub(super) struct Worker(ColorAdjustmentSession);
 
 pub(super) struct Outcome {
-    pub(super) tiles: TileSnapshot,
-    pub(super) projection: Option<ColorAdjustmentProjection>,
-    pub(super) committed: bool,
-    pub(super) history: HistoryProjection,
-}
-
-struct ColorStore<'a>(DurableTransform<'a>);
-impl TransformStore for ColorStore<'_> {
-    fn current_snapshot(&self) -> nyatidraw_api::SnapshotId {
-        self.0.current_snapshot()
-    }
-    fn tiles(&self) -> &TileSnapshot {
-        self.0.tiles()
-    }
-    fn validate_preview(&self, tiles: &TileSnapshot, _tree: &LayerTree) -> Result<(), String> {
-        // Color correction must fit the already admitted surfaces; alpha and extent stay pinned.
-        if tiles
-            .iter()
-            .any(|(key, _)| self.0.tiles().get(key).is_none())
-        {
-            return Err("색 보정이 기존 타일 범위를 넘었습니다.".into());
-        }
-        Ok(())
-    }
-    fn commit(&mut self, id: u128, tiles: TileSnapshot, tree: &LayerTree) -> Result<(), String> {
-        self.0.commit(id, tiles, tree)
-    }
+    tiles: TileSnapshot,
+    projection: Option<ColorAdjustmentProjection>,
+    pub(super) history: Option<HistoryProjection>,
+    changed: Vec<TileKey>,
 }
 
 impl Worker {
     pub(super) fn active(&self) -> bool {
         self.0.target().is_some()
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        readback: Option<Result<PendingInkReadback, String>>,
+    ) -> Result<Option<ConfirmedTiles>, EditFailure> {
+        readback
+            .map(|pending| pending?.resolve().map_err(|e| format!("{e:?}")))
+            .transpose()
+            .map_err(|reason| {
+                self.0.invalidate_preview();
+                EditFailure::Rejected(format!("GPU 보정 결과를 읽지 못했습니다: {reason}"))
+            })
     }
 
     #[allow(clippy::too_many_arguments, clippy::ref_option)]
@@ -65,6 +56,7 @@ impl Worker {
         session: &mut HeadlessStrokeSession,
         next_id: &mut u128,
         db: &ProjectDb,
+        confirmed_tiles: Option<ConfirmedTiles>,
     ) -> Result<Outcome, EditFailure> {
         let result = self
             .0
@@ -73,8 +65,9 @@ impl Worker {
                 target,
                 tree,
                 selection,
-                &mut ColorStore(DurableTransform { session, db }),
+                &mut DurableTransform { session, db },
                 next_id,
+                confirmed_tiles,
             )
             .map_err(|e| match e {
                 TransformError::Rejected(e) => EditFailure::Rejected(e),
@@ -83,8 +76,8 @@ impl Worker {
         Ok(Outcome {
             tiles: result.tiles,
             projection: result.projection,
-            committed: result.committed,
-            history: session.history_projection(),
+            history: result.committed.then(|| session.history_projection()),
+            changed: result.changed,
         })
     }
 }
@@ -113,9 +106,7 @@ impl ActiveCanvas {
         edit.color_adjustment
             .clone_from(&self.color_adjustment.projection);
         if let Some(projection) = &mut edit.color_adjustment {
-            projection.can_commit &= self.artwork_job.is_none()
-                && self.color_adjustment.preview.is_none()
-                && !self.color_adjustment.cancel;
+            projection.can_commit &= self.artwork_job.is_none() && !self.color_adjustment_pending();
         }
         edit.can_cancel |= self.color_adjustment_active()
             && !self.color_adjustment.cancel
@@ -200,8 +191,7 @@ impl ActiveCanvas {
             return Err(CommandRejectReason::UnsupportedCommand);
         }
         if let ColorAdjustmentCommand::Commit { generation } = command
-            && (self.color_adjustment.preview.is_some()
-                || self.color_adjustment.cancel
+            && (self.color_adjustment_pending()
                 || self
                     .color_adjustment
                     .projection
@@ -217,15 +207,20 @@ impl ActiveCanvas {
         if !self.stroke.live_ink.try_pause_for_edit() {
             return Err(CommandRejectReason::CommandQueueBusy);
         }
+        let projection = self.color_adjustment.projection.as_ref();
         let target = match command {
             ColorAdjustmentCommand::BeginLayer(layer) => layer,
-            _ => self.active_layer,
+            _ => projection.map_or(self.active_layer, |p| p.target),
         };
+        let readback = (matches!(command, ColorAdjustmentCommand::Commit { .. })
+            && projection.is_some_and(|p| p.adjustment != ColorAdjustment::default()))
+        .then(|| self.scene.read_adjustment_async());
         let (reply, received) = sync_channel(1);
         let result = self.enqueue_artwork(
-            WorkerRequest::Edit {
-                command: EditCommand::ColorAdjustment(command),
+            WorkerRequest::ColorAdjustment {
+                command,
                 target,
+                readback,
                 reply,
             },
             received,
@@ -299,40 +294,54 @@ impl ActiveCanvas {
         }
     }
 
-    pub(super) fn install_color_adjustment(&mut self, outcome: Outcome) -> Result<(), String> {
-        let mut keys: BTreeSet<TileKey> = self.committed_tiles.keys().collect();
-        if let Some(previous) = &self.transform_display {
-            keys.extend(previous.iter().map(|(key, _)| key));
-        }
-        keys.extend(outcome.tiles.iter().map(|(key, _)| key));
-        self.scene
-            .replace_mask_tiles(&outcome.tiles)
-            .map_err(|error| format!("Color adjustment masks: {error:?}"))?;
-        for key in keys {
-            if self.scene.tree().raster(key.layer).is_none() {
-                continue;
+    pub(super) fn color_adjustment_pending(&self) -> bool {
+        self.color_adjustment.preview.is_some() || self.color_adjustment.cancel
+    }
+
+    pub(super) fn install_color_adjustment(&mut self, outcome: Outcome) -> Result<(), EditFailure> {
+        self.color_adjustment.starting = false;
+        self.color_adjustment.projection = outcome.projection;
+        let superseded = self.color_adjustment_pending();
+        if let Some(projection) = &mut self.color_adjustment.projection {
+            if superseded {
+                projection.can_commit = false;
+                return Ok(());
             }
-            self.scene
-                .upload_snapshot_tile(key, outcome.tiles.get(key))
-                .map_err(|e| format!("색 보정 표시 실패: {e:?}"))?;
+            let selection = self
+                .selection
+                .as_ref()
+                .map(|mask| (mask.origin(), mask.dimensions(), mask.coverage_bytes()));
+            if let Err(reason) = self.scene.stage_adjustment_preview(
+                &outcome.tiles,
+                projection.target,
+                selection,
+                projection.adjustment,
+            ) {
+                self.scene.end_adjustment_preview();
+                return Err(EditFailure::Rejected(format!(
+                    "GPU 보정 미리보기 실패: {reason}"
+                )));
+            }
+            return Ok(());
         }
-        if outcome.committed {
-            self.adopt_mask_snapshot(&outcome.tiles)
-                .map_err(|error| format!("Color mask adoption: {error:?}"))?;
-            self.committed_tiles = outcome.tiles.clone();
-            self.projection.stage_history(outcome.history);
+        self.scene.end_adjustment_preview();
+        self.color_adjustment.preview = None;
+        self.color_adjustment.cancel = false;
+        if let Some(history) = outcome.history {
+            for key in outcome.changed {
+                self.scene
+                    .upload_snapshot_tile(key, outcome.tiles.get(key))
+                    .map_err(|e| {
+                        EditFailure::Fatal(format!("저장된 보정 결과 표시 실패: {e:?}"))
+                    })?;
+            }
+            self.committed_tiles = outcome.tiles;
+            self.latest_preview_generation.clear();
+            self.projection.stage_history(history);
             let mut current = self.projection.current().clone();
             current.dirty = true;
             self.projection.install_authoritative(current);
         }
-        self.transform_display = outcome.projection.as_ref().map(|_| outcome.tiles);
-        self.color_adjustment.starting = false;
-        self.color_adjustment.projection = outcome.projection;
-        if self.color_adjustment.projection.is_none() {
-            self.color_adjustment.preview = None;
-            self.color_adjustment.cancel = false;
-        }
-        self.latest_preview_generation.clear();
         Ok(())
     }
 }
@@ -340,12 +349,29 @@ impl ActiveCanvas {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nyatidraw_api::{CanvasSpec, HistoryNodeId, SnapshotId};
+    use nyatidraw_api::{CanvasSpec, EditCommand, HistoryNodeId, SnapshotId};
     use nyatidraw_document::LayerTreeNode;
     use nyatidraw_paint_cpu::{
         EditLimits, SelectionCombine, combine_selection, flatten_layer_tree_rgba8, selection_all,
     };
     use nyatidraw_tiles::TILE_BYTE_LEN;
+
+    const REOPEN: &str = "NYATIDRAW_COLOR_WORKER_REOPEN";
+    const ROOT: &str = "NYATIDRAW_COLOR_WORKER_ROOT";
+    const NODES: &str = "NYATIDRAW_COLOR_WORKER_NODES";
+
+    fn verify_saved_project(path: &std::path::Path, expected: &TileSnapshot, nodes: usize) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native_canvas::color_adjustment::tests::correction_previews_cancel_without_history_and_confirmed_selected_pixels_reopen_in_fresh_process", "--nocapture"])
+            .env(REOPEN, path)
+            .env(ROOT, format!("{:?}", expected.root()))
+            .env(NODES, nodes.to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::remove_file(path.with_extension("png")).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     #[ignore = "requires a real WGPU adapter; run explicitly with --ignored --exact --nocapture"]
@@ -436,6 +462,28 @@ mod tests {
             .enqueue_color_adjustment(ColorAdjustmentCommand::Begin)
             .unwrap();
         settle(&mut canvas);
+        canvas
+            .enqueue_color_adjustment(ColorAdjustmentCommand::Preview(ColorAdjustment {
+                blur_radius_px: 4,
+                ..Default::default()
+            }))
+            .unwrap();
+        settle(&mut canvas);
+        assert!(canvas.scene.has_adjustment_preview());
+        assert_ne!(display_pixel(&canvas, [2, 2]), [255, 0, 0, 255]);
+        compare_gpu(&canvas, &before, &checked);
+        assert_eq!(canvas.committed_tiles, before);
+        canvas
+            .enqueue_color_adjustment(ColorAdjustmentCommand::Cancel)
+            .unwrap();
+        settle(&mut canvas);
+        assert!(!canvas.scene.has_adjustment_preview());
+        compare_gpu(&canvas, &before, &checked);
+        assert_eq!(canvas.projection.current().history, history);
+        canvas
+            .enqueue_color_adjustment(ColorAdjustmentCommand::Begin)
+            .unwrap();
+        settle(&mut canvas);
         let adjustment = ColorAdjustment {
             hue_degrees: 120,
             ..Default::default()
@@ -453,8 +501,8 @@ mod tests {
             .enqueue_color_adjustment(ColorAdjustmentCommand::Preview(adjustment))
             .unwrap();
         settle(&mut canvas);
-        let preview = canvas.transform_display.clone().unwrap();
-        assert_eq!(canvas.committed_tiles.clone(), before);
+        assert!(canvas.scene.has_adjustment_preview());
+        assert_eq!(canvas.committed_tiles, before);
         assert_eq!(canvas.projection.current().history, history);
         assert_eq!(canvas.projection.current().dirty, dirty);
         assert_eq!(
@@ -468,14 +516,14 @@ mod tests {
                 .adjustment,
             adjustment
         );
-        compare_gpu(&canvas, &preview, &checked);
+        compare_gpu(&canvas, &before, &checked);
         assert_eq!(display_pixel(&canvas, [2, 2]), [0, 255, 0, 255]);
         assert_eq!(display_pixel(&canvas, [35, 2]), [0, 255, 0, 255]);
         canvas
             .enqueue_color_adjustment(ColorAdjustmentCommand::Cancel)
             .unwrap();
         settle(&mut canvas);
-        assert!(canvas.transform_display.is_none());
+        assert!(!canvas.scene.has_adjustment_preview());
         assert!(canvas.projection.current().edit.color_adjustment.is_none());
         assert_eq!(canvas.projection.current().history, history);
         compare_gpu(&canvas, &before, &checked);
@@ -502,7 +550,8 @@ mod tests {
             .unwrap();
         settle(&mut canvas);
         let after = canvas.committed_tiles.clone();
-        assert_eq!(after, preview);
+        assert!(!canvas.scene.has_adjustment_preview());
+        assert_ne!(after, before);
         compare_gpu(&canvas, &after, &checked);
         assert!(canvas.projection.current().dirty);
         for (command, expected, color) in [
@@ -519,53 +568,88 @@ mod tests {
             assert_eq!(display_pixel(&canvas, [35, 2]), color);
         }
         canvas
+            .enqueue_edit(EditCommand::SelectLasso {
+                vertices: vec![[-6, -6], [10, -6], [10, 10], [-6, 10]],
+            })
+            .unwrap();
+        settle(&mut canvas);
+        canvas
+            .enqueue_color_adjustment(ColorAdjustmentCommand::Begin)
+            .unwrap();
+        settle(&mut canvas);
+        let obsolete = canvas
+            .color_adjustment
+            .projection
+            .as_ref()
+            .unwrap()
+            .generation;
+        canvas
+            .enqueue_color_adjustment(ColorAdjustmentCommand::Preview(ColorAdjustment {
+                blur_radius_px: 4,
+                ..Default::default()
+            }))
+            .unwrap();
+        settle(&mut canvas);
+        let blurred_center = display_pixel(&canvas, [2, 2]);
+        let blurred_edge = display_pixel(&canvas, [2, -1]);
+        assert_ne!(blurred_center, [0, 255, 0, 255]);
+        assert_eq!(display_pixel(&canvas, [35, 2]), [0, 255, 0, 255]);
+        assert_eq!(canvas.committed_tiles, after);
+        compare_gpu(&canvas, &after, &checked);
+        assert!(
+            canvas
+                .enqueue_color_adjustment(ColorAdjustmentCommand::Commit {
+                    generation: obsolete,
+                })
+                .is_err()
+        );
+        let generation = canvas
+            .color_adjustment
+            .projection
+            .as_ref()
+            .unwrap()
+            .generation;
+        canvas
+            .enqueue_color_adjustment(ColorAdjustmentCommand::Commit { generation })
+            .unwrap();
+        settle(&mut canvas);
+        assert!(!canvas.scene.has_adjustment_preview());
+        let blurred = canvas.committed_tiles.clone();
+        let halo = TileKey { y: -1, ..key };
+        let edge = (127 * 128 + 2) * 4;
+        assert!(blurred.get(halo).unwrap().pixels()[edge + 3] > 0);
+        let unselected = (2 * 128 + 35) * 4;
+        assert_eq!(
+            &blurred.get(key).unwrap().pixels()[unselected..unselected + 4],
+            &[0, 255, 0, 255]
+        );
+        compare_gpu(&canvas, &blurred, &blurred.keys().collect());
+        assert_eq!(display_pixel(&canvas, [2, 2]), blurred_center);
+        assert_eq!(display_pixel(&canvas, [2, -1]), blurred_edge);
+        canvas
             .apply_editor_command(EditorCommand::Project(ProjectCommand::Save), 640, 480, 1.0)
             .unwrap();
         settle(&mut canvas);
         drop(canvas);
-        let db = ProjectDb::open(&path).unwrap();
-        let reopened = db.load_reopened().unwrap().unwrap();
-        assert_eq!(reopened.current_tiles(), &after);
-        assert_eq!(reopened.history().node_count(), 2);
-        let page_pixels = flatten_layer_tree_rgba8(reopened.current_tiles(), &tree, page).unwrap();
-        let saved = nyatidraw_png_io::decode_png(&path.with_extension("png"), LayerId(1)).unwrap();
-        let exported = nyatidraw_png_io::decode_png_bytes(
-            &nyatidraw_png_io::encode_png_bytes(&page_pixels).unwrap(),
-            LayerId(1),
-            1024,
-        )
-        .unwrap();
-        assert_eq!(saved.tiles, exported.tiles);
-        drop(db);
-        std::fs::remove_file(path.with_extension("png")).unwrap();
-        std::fs::remove_file(path).unwrap();
+        verify_saved_project(&path, &blurred, 3);
     }
 
     #[test]
     #[allow(clippy::too_many_lines)]
     fn correction_previews_cancel_without_history_and_confirmed_selected_pixels_reopen_in_fresh_process()
      {
-        const REOPEN: &str = "NYATIDRAW_COLOR_WORKER_REOPEN";
-        const ROOT: &str = "NYATIDRAW_COLOR_WORKER_ROOT";
         if let Some(path) = std::env::var_os(REOPEN) {
             let path = std::path::Path::new(&path);
             let db = ProjectDb::open(path).unwrap();
             let reopened = db.load_reopened().unwrap().unwrap();
             let tree = db.load_layer_tree().unwrap().unwrap();
-            assert_eq!(reopened.history().node_count(), 2);
+            assert_eq!(
+                reopened.history().node_count().to_string(),
+                std::env::var(NODES).unwrap()
+            );
             assert_eq!(
                 format!("{:?}", reopened.current_tiles().root()),
                 std::env::var(ROOT).unwrap()
-            );
-            let signed = TileKey {
-                layer: LayerId(1),
-                mip: 0,
-                x: -1,
-                y: -1,
-            };
-            assert_eq!(
-                &reopened.current_tiles().get(signed).unwrap().pixels()[..4],
-                &[0, 255, 0, 255]
             );
             let canvas = db.load_canvas_spec().unwrap();
             let page = flatten_layer_tree_rgba8(reopened.current_tiles(), &tree, canvas).unwrap();
@@ -574,7 +658,7 @@ mod tests {
             let exported = nyatidraw_png_io::decode_png_bytes(
                 &nyatidraw_png_io::encode_png_bytes(&page).unwrap(),
                 LayerId(1),
-                256,
+                1024,
             )
             .unwrap();
             assert_eq!(saved.canvas, canvas);
@@ -648,7 +732,16 @@ mod tests {
         let mut worker = Worker::default();
         let run = |worker: &mut Worker, command, session: &mut _, next: &mut _| {
             worker
-                .execute(command, LayerId(1), &tree, &selection, session, next, &db)
+                .execute(
+                    command,
+                    LayerId(1),
+                    &tree,
+                    &selection,
+                    session,
+                    next,
+                    &db,
+                    None,
+                )
                 .unwrap_or_else(|e| match e {
                     EditFailure::Rejected(e) | EditFailure::Fatal(e) => panic!("{e}"),
                 })
@@ -667,7 +760,7 @@ mod tests {
             &mut session,
             &mut next,
         );
-        assert!(!neutral_commit.committed);
+        assert!(neutral_commit.history.is_none());
         assert_eq!(next, 10);
         assert_eq!(session.history().node_count(), 1);
         let first = run(
@@ -692,18 +785,10 @@ mod tests {
             db.load_reopened().unwrap().unwrap().current_tiles(),
             &original
         );
-        assert_eq!(preview.tiles.get(other), original.get(other));
-        for key in [signed, page_key] {
-            assert_eq!(
-                &preview.tiles.get(key).unwrap().pixels()[..4],
-                &[0, 255, 0, 255]
-            );
-            assert!(
-                preview.tiles.get(key).unwrap().pixels()[4..]
-                    == original.get(key).unwrap().pixels()[4..],
-                "unselected tile pixels changed"
-            );
-        }
+        assert_eq!(preview.tiles, original);
+        let mut green = original.get(signed).unwrap().pixels().to_vec();
+        green[..4].copy_from_slice(&[0, 255, 0, 255]);
+        let selected = vec![(signed, green.clone()), (page_key, green.clone())];
         assert!(
             worker
                 .execute(
@@ -715,7 +800,8 @@ mod tests {
                     &selection,
                     &mut session,
                     &mut next,
-                    &db
+                    &db,
+                    Some(selected.clone())
                 )
                 .is_err()
         );
@@ -741,13 +827,44 @@ mod tests {
             &mut next,
         );
         let generation = latest.projection.unwrap().generation;
-        let committed = run(
-            &mut worker,
-            ColorAdjustmentCommand::Commit { generation },
-            &mut session,
-            &mut next,
-        );
-        assert!(committed.committed);
+        let mut outside_selection = selected.clone();
+        outside_selection[0].1[4] = 0;
+        for invalid in [None, Some(vec![(signed, green)]), Some(outside_selection)] {
+            assert!(matches!(
+                worker.execute(
+                    ColorAdjustmentCommand::Commit { generation },
+                    LayerId(1),
+                    &tree,
+                    &selection,
+                    &mut session,
+                    &mut next,
+                    &db,
+                    invalid,
+                ),
+                Err(EditFailure::Rejected(_))
+            ));
+            assert_eq!(session.tiles(), &original);
+            assert_eq!(session.history().node_count(), 1);
+            assert_eq!(next, 10);
+        }
+        let expected = original.with_replacements(selected.clone()).unwrap();
+        let committed = worker
+            .execute(
+                ColorAdjustmentCommand::Commit { generation },
+                LayerId(1),
+                &tree,
+                &selection,
+                &mut session,
+                &mut next,
+                &db,
+                Some(selected.clone()),
+            )
+            .unwrap_or_else(|e| match e {
+                EditFailure::Rejected(e) | EditFailure::Fatal(e) => panic!("{e}"),
+            });
+        assert!(committed.history.is_some());
+        assert_eq!(committed.tiles, expected);
+        assert_eq!(committed.tiles.get(other), original.get(other));
         assert_eq!(session.tiles(), &committed.tiles);
         assert_eq!(session.history().node_count(), 2);
         assert_eq!(next, 11);
@@ -760,7 +877,8 @@ mod tests {
                     &selection,
                     &mut session,
                     &mut next,
-                    &db
+                    &db,
+                    Some(selected)
                 )
                 .is_err()
         );
@@ -780,13 +898,7 @@ mod tests {
             nyatidraw_png_io::encode_png_bytes(&page).unwrap(),
         )
         .unwrap();
-        let expected_root = format!("{:?}", session.tiles().root());
         drop(db);
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "native_canvas::color_adjustment::tests::correction_previews_cancel_without_history_and_confirmed_selected_pixels_reopen_in_fresh_process", "--nocapture"])
-            .env(REOPEN, &path).env(ROOT, expected_root).status().unwrap();
-        assert!(status.success());
-        std::fs::remove_file(path.with_extension("png")).unwrap();
-        std::fs::remove_file(path).unwrap();
+        verify_saved_project(&path, &expected, 2);
     }
 }

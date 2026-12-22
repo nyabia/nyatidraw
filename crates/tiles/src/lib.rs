@@ -2,6 +2,8 @@
 
 //! Immutable, content-addressed RGBA8 tiles.
 
+mod adjustment;
+pub use adjustment::adjustment_tiles;
 pub mod color;
 mod coverage;
 mod crop;

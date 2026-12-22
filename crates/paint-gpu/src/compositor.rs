@@ -15,6 +15,8 @@ use nyatidraw_document::{
 };
 use nyatidraw_input::{Point, ViewportTransform, ViewportValidationError};
 use nyatidraw_tiles::{CompositeCache, TILE_BYTE_LEN, TILE_EDGE, TileKey, TileObject};
+#[path = "compositor_adjustment.rs"]
+mod adjustment;
 #[path = "compositor_affine.rs"]
 mod affine;
 #[path = "move_preview.rs"]
@@ -344,6 +346,7 @@ impl CompositeSurface {
 
 #[derive(Clone, Copy)]
 enum StackInput {
+    Adjustment(LayerId),
     Page(LayerTreeNodeId),
     Sparse(SparseSurfaceKey),
     Scratch(usize),
@@ -354,7 +357,7 @@ enum StackInput {
 
 impl StackInput {
     fn source_origin(self, page_origin: [u32; 2]) -> [u32; 2] {
-        if matches!(self, Self::Affine | Self::Translation) {
+        if matches!(self, Self::Affine | Self::Translation | Self::Adjustment(_)) {
             [0; 2]
         } else {
             page_origin
@@ -616,6 +619,8 @@ pub struct GpuCompositeScene {
     live_backup: GpuWorkingTile,
     live_stroke: Option<ActiveLiveStroke>,
     affine_pipeline: Option<affine::AffinePipeline>,
+    adjustment_pipeline: Option<adjustment::Pipeline>,
+    adjustment_preview: Option<adjustment::Preview>,
     move_pipeline: Option<movement::Pipeline>,
     move_preview: Option<movement::Preview>,
     affine_preview: Option<affine::AffinePreview>,
@@ -703,6 +708,7 @@ impl GpuCompositeScene {
     ) -> Result<(), CompositeRenderError> {
         self.validate_document_replacement(size, &tree)?;
         self.end_artwork_move();
+        self.end_adjustment_preview();
         self.end_affine_preview();
         self.rasters.clear();
         self.groups.clear();
@@ -729,6 +735,7 @@ impl GpuCompositeScene {
     pub fn replace_tree(&mut self, tree: LayerTree) -> Result<(), CompositeRenderError> {
         let atlas_slots = self.replacement_atlas_slots(&tree)?;
         self.end_artwork_move();
+        self.end_adjustment_preview();
         self.end_affine_preview();
         if atlas_slots != self.sparse_atlas.slots.len() {
             self.sparse_atlas = SparseAtlas::new(
@@ -994,6 +1001,8 @@ impl GpuCompositeScene {
             live_backup,
             live_stroke: None,
             affine_pipeline: None,
+            adjustment_pipeline: None,
+            adjustment_preview: None,
             move_pipeline: None,
             move_preview: None,
             affine_preview: None,
@@ -1095,6 +1104,7 @@ impl GpuCompositeScene {
             ));
         }
         self.end_artwork_move();
+        self.end_adjustment_preview();
         self.end_affine_for_layer(layer);
         let submission = {
             let surface = self
@@ -1144,6 +1154,7 @@ impl GpuCompositeScene {
             return Err(LiveStrokeError::UnknownLayer(layer));
         }
         self.end_artwork_move();
+        self.end_adjustment_preview();
         self.end_affine_preview();
         let ordinal = self.next_live_ordinal;
         self.next_live_ordinal = ordinal
@@ -1679,6 +1690,7 @@ impl GpuCompositeScene {
             });
         }
         self.end_artwork_move();
+        self.end_adjustment_preview();
         self.end_affine_for_layer(key.layer);
         let page_texture = self
             .rasters
@@ -1848,6 +1860,7 @@ impl GpuCompositeScene {
             });
         }
         self.end_artwork_move();
+        self.end_adjustment_preview();
         self.end_affine_for_layer(layer);
         let surface = self
             .rasters
@@ -1950,6 +1963,7 @@ impl GpuCompositeScene {
     ) -> Result<(), LayerTreeError> {
         let invalidation = self.tree.reorder(node, new_parent, index)?;
         self.end_artwork_move();
+        self.end_adjustment_preview();
         self.end_affine_preview();
         self.page_cache.apply_invalidation(&invalidation);
         self.sparse_cache.apply_invalidation(&invalidation);
@@ -1972,6 +1986,7 @@ impl GpuCompositeScene {
     ) -> Result<(), CompositeRenderError> {
         self.validate_empty_node_insert(parent, index, &node)?;
         self.end_artwork_move();
+        self.end_adjustment_preview();
         self.end_affine_preview();
         let node_id = node.id();
         let invalidation = self
@@ -2281,6 +2296,7 @@ impl GpuCompositeScene {
                     y: coordinate.y,
                 };
                 self.sparse_raster_has_original(key)
+                    || self.adjustment_touches(layer.id, coordinate)
                     || self.move_touches(layer.id, coordinate)
                     || self
                         .affine_preview
@@ -2549,6 +2565,16 @@ impl GpuCompositeScene {
                 .iter()
                 .copied()
                 .chain(affine_sparse)
+                .chain(
+                    self.adjustment_preview
+                        .iter()
+                        .flat_map(|preview| preview.keys.iter())
+                        .map(|key| key.coordinate())
+                        .filter(|&tile| {
+                            tile_requires_sparse(tile, self.document_size)
+                                && !self.sparse_coordinates.contains(&tile)
+                        }),
+                )
                 .chain(
                     self.move_preview
                         .iter()
@@ -2839,6 +2865,11 @@ impl GpuCompositeScene {
         sparse: bool,
     ) -> StackInput {
         if let LayerTreeNode::Raster(layer) = node
+            && self.adjustment_touches(layer.id, coordinate)
+        {
+            return StackInput::Adjustment(layer.id);
+        }
+        if let LayerTreeNode::Raster(layer) = node
             && self.move_touches(layer.id, coordinate)
         {
             return StackInput::Translation;
@@ -2876,6 +2907,12 @@ impl GpuCompositeScene {
     }
     fn stack_source(&self, input: StackInput) -> Result<&wgpu::BindGroup, CompositeRenderError> {
         match input {
+            StackInput::Adjustment(_) => Ok(&self
+                .adjustment_pipeline
+                .as_ref()
+                .expect("adjustment pipeline")
+                .tile
+                .source_bind_group),
             StackInput::Page(LayerTreeNodeId::Raster(id)) => self
                 .rasters
                 .get(&id)
@@ -3010,7 +3047,8 @@ impl GpuCompositeScene {
                 continue;
             }
             let owner = match operation.input {
-                StackInput::Page(LayerTreeNodeId::Raster(layer))
+                StackInput::Adjustment(layer)
+                | StackInput::Page(LayerTreeNodeId::Raster(layer))
                 | StackInput::Sparse(SparseSurfaceKey::Raster(TileKey { layer, .. })) => {
                     Some(layer)
                 }
@@ -3060,6 +3098,12 @@ impl GpuCompositeScene {
             });
         if moving {
             self.render_moved_tile(&mut encoder, coordinate);
+        }
+        if passes
+            .iter()
+            .any(|pass| matches!(pass.input, StackInput::Adjustment(_)))
+        {
+            self.copy_adjusted_tile(&mut encoder, coordinate);
         }
         for (offset, texture) in live_masks {
             masks::copy_mask(&mut encoder, texture, &self.mask_buffers.coverage, offset);

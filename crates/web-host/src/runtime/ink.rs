@@ -4,7 +4,7 @@ use nyatidraw_web_core::{BrushDab, CanvasUpdate, InkBatch, StrokePoint};
 use wasm_bindgen_futures::spawn_local;
 
 use super::{Editor, Runtime};
-use crate::{browser, gpu::InkReadback};
+use crate::{browser, gpu::TileReadback};
 
 // Keep pointer transitions and shortcuts ordered across the end-of-stroke fence.
 const MAX_PENDING_INPUTS: usize = 4096;
@@ -139,7 +139,7 @@ impl Editor {
         Ok(changed)
     }
 
-    fn seal_ink(&self, runtime: &mut Runtime, readback: InkReadback) {
+    fn seal_ink(&self, runtime: &mut Runtime, readback: TileReadback) {
         let editor = Rc::downgrade(&self.0);
         let fence = Rc::new(());
         runtime.ink.fence = Some(Rc::clone(&fence));

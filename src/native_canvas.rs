@@ -3226,6 +3226,7 @@ impl ActiveCanvas {
     ) -> Result<bool, CommandRejectReason> {
         let kind = match &request {
             WorkerRequest::Edit { .. } => "edit",
+            WorkerRequest::ColorAdjustment { .. } => "adjustment",
             WorkerRequest::TransformPose { .. } => "transform-pose",
             WorkerRequest::MoveHistory { .. } => "history",
             WorkerRequest::Animation { .. } => "animation",
@@ -3258,10 +3259,7 @@ impl ActiveCanvas {
             _ => None,
         };
         let color_adjustment = match &request {
-            WorkerRequest::Edit {
-                command: EditCommand::ColorAdjustment(command),
-                ..
-            } => Some(command.clone()),
+            WorkerRequest::ColorAdjustment { command, .. } => Some(command.clone()),
             _ => None,
         };
         if let Err(error) = self.discard_onion_display() {
@@ -3312,7 +3310,7 @@ impl ActiveCanvas {
         );
         edit.error = None;
         self.projection.stage_edit(edit);
-        if kind != "transform-pose" {
+        if !matches!(kind, "transform-pose" | "adjustment") {
             println!(
                 "native-canvas event=artwork-queued kind={kind} pending=1 response_capacity=1 wait=nonblocking"
             );
@@ -3481,9 +3479,20 @@ impl ActiveCanvas {
                 }
             }
             Ok(ArtworkOutcome::ColorAdjustment(outcome)) => {
-                if let Err(reason) = self.install_color_adjustment(outcome) {
-                    self.stroke.live_ink.publish_workspace_error(reason);
-                    return None;
+                match self.install_color_adjustment(outcome) {
+                    Ok(()) if self.color_adjustment_pending() => {
+                        self.artwork_job = None;
+                        return None;
+                    }
+                    Ok(()) => {}
+                    Err(EditFailure::Rejected(reason)) => {
+                        self.reject_color_adjustment(color_command.as_ref());
+                        error = Some(reason);
+                    }
+                    Err(EditFailure::Fatal(reason)) => {
+                        self.stroke.live_ink.publish_workspace_error(reason);
+                        return None;
+                    }
                 }
             }
             Ok(ArtworkOutcome::Edit(_)) | Err(EditFailure::Rejected(_)) if picker_cancelled => {}
@@ -3609,7 +3618,7 @@ impl ActiveCanvas {
         self.async_publication_base_revision
             .get_or_insert(self.projection.current().revision);
         self.publish_current_projection();
-        if !geometry_only {
+        if !geometry_only && color_command.is_none() {
             println!(
                 "native-canvas event=artwork-adopted selected_pixels={selected_pixels} pending=0"
             );
@@ -5781,6 +5790,12 @@ enum WorkerRequest {
         target: LayerId,
         reply: SyncSender<Result<ArtworkOutcome, EditFailure>>,
     },
+    ColorAdjustment {
+        command: nyatidraw_api::ColorAdjustmentCommand,
+        target: LayerId,
+        readback: Option<Result<nyatidraw_paint_gpu::PendingInkReadback, String>>,
+        reply: SyncSender<Result<ArtworkOutcome, EditFailure>>,
+    },
     TransformPose {
         transform: nyatidraw_api::AffineTransform,
         target: LayerId,
@@ -6650,6 +6665,58 @@ fn materialization_loop(
                 continue;
             }
             WorkerRequest::Stroke(request) => request,
+            WorkerRequest::ColorAdjustment {
+                command,
+                target,
+                readback,
+                reply,
+            } => {
+                if edit_tree.raster(target).is_none() {
+                    let _ = reply.send(Err(EditFailure::Rejected(
+                        "Color adjustment target is outside the current frame".into(),
+                    )));
+                    live_ink.request_redraw();
+                    continue;
+                }
+                let result = color_worker.resolve(readback).and_then(|tiles| {
+                    color_worker.execute(
+                        command,
+                        target,
+                        &preview_tree,
+                        &selection,
+                        &mut session,
+                        &mut next_id,
+                        db,
+                        tiles,
+                    )
+                });
+                if let Ok(outcome) = &result
+                    && outcome.history.is_some()
+                {
+                    last_export = None;
+                    live_ink.invalidate_navigator();
+                    thumbnail_generation = thumbnail_generation.saturating_add(1);
+                    publish_layer_thumbnail_frames(
+                        live_ink,
+                        thumbnail_generation,
+                        session.tiles(),
+                        &preview_tree,
+                        [target],
+                        preview_canvas,
+                    );
+                }
+                let failed = matches!(result, Err(EditFailure::Fatal(_)));
+                if let Err(EditFailure::Fatal(reason)) = &result {
+                    live_ink.publish_workspace_error(reason.clone());
+                }
+                let _ = reply.send(result.map(ArtworkOutcome::ColorAdjustment));
+                live_ink.request_redraw();
+                if failed {
+                    exit = WorkerExit::FailStop;
+                    break;
+                }
+                continue;
+            }
             WorkerRequest::Edit {
                 command,
                 target,
@@ -6693,42 +6760,6 @@ fn materialization_loop(
                     ProjectSink::UntitledRecovery { db, .. }
                     | ProjectSink::ExplicitProject { db, .. } => db,
                 };
-                if let EditCommand::ColorAdjustment(command) = command {
-                    let result = color_worker.execute(
-                        command,
-                        target,
-                        &preview_tree,
-                        &selection,
-                        &mut session,
-                        &mut next_id,
-                        db,
-                    );
-                    if let Ok(outcome) = &result
-                        && outcome.committed
-                    {
-                        live_ink.invalidate_navigator();
-                        thumbnail_generation = thumbnail_generation.saturating_add(1);
-                        publish_layer_thumbnail_frames(
-                            live_ink,
-                            thumbnail_generation,
-                            session.tiles(),
-                            &preview_tree,
-                            raster_layer_ids(&animation_state.edit_tree(&preview_tree)),
-                            preview_canvas,
-                        );
-                    }
-                    let failed = matches!(result, Err(EditFailure::Fatal(_)));
-                    if let Err(EditFailure::Fatal(reason)) = &result {
-                        live_ink.publish_workspace_error(reason.clone());
-                    }
-                    let _ = reply.send(result.map(ArtworkOutcome::ColorAdjustment));
-                    live_ink.request_redraw();
-                    if failed {
-                        exit = WorkerExit::FailStop;
-                        break;
-                    }
-                    continue;
-                }
                 if color_worker.active() {
                     let _ = reply.send(Err(EditFailure::Rejected(
                         "색 보정을 확정하거나 취소한 뒤 편집하세요.".into(),

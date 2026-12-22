@@ -1,4 +1,4 @@
-use crate::{CanvasUpdate, WebDocument, WebError, transform::BrowserTransform};
+use crate::{CanvasUpdate, TileKey, WebDocument, WebError, transform::BrowserTransform};
 use nyatidraw_api::{ColorAdjustmentCommand, ColorAdjustmentProjection};
 use nyatidraw_editor::transform::TransformError;
 
@@ -8,9 +8,24 @@ impl WebDocument {
         self.color_adjustment.projection()
     }
 
+    pub fn invalidate_adjustment_preview(&mut self) {
+        self.color_adjustment.invalidate_preview();
+    }
+
+    /// # Errors
+    /// Rejects stale previews and invalid or incomplete GPU results before editing history.
+    pub fn accept_adjustment(
+        &mut self,
+        generation: u64,
+        tiles: Vec<(TileKey, Vec<u8>)>,
+    ) -> Result<CanvasUpdate, WebError> {
+        self.apply_color_adjustment(ColorAdjustmentCommand::Commit { generation }, Some(tiles))
+    }
+
     pub(super) fn apply_color_adjustment(
         &mut self,
         command: ColorAdjustmentCommand,
+        confirmed_tiles: Option<Vec<(TileKey, Vec<u8>)>>,
     ) -> Result<CanvasUpdate, WebError> {
         if self.is_drawing() || self.transform_projection().is_some() {
             return Err(WebError::StrokeInProgress);
@@ -30,6 +45,7 @@ impl WebDocument {
                 active: target,
             },
             &mut next,
+            confirmed_tiles,
         );
         self.color_adjustment = adjustment;
         let outcome = result.map_err(|error| match error {
@@ -38,16 +54,10 @@ impl WebDocument {
             }
         })?;
         self.next_layer_id = next;
-        let committed = outcome.committed;
-        self.color_adjustment_preview = if outcome.projection.is_some() {
-            Some(outcome)
-        } else {
-            None
-        };
         Ok(CanvasUpdate {
-            structure_changed: true,
-            changed: committed,
-            committed,
+            dirty_tiles: outcome.changed,
+            changed: outcome.committed,
+            committed: outcome.committed,
             ..CanvasUpdate::default()
         })
     }

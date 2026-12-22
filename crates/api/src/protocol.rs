@@ -251,7 +251,7 @@ pub struct TransformProjection {
     pub can_commit: bool,
 }
 
-/// Artwork corrections in straight sRGB; zero is an exact identity.
+/// A straight-sRGB correction or a linear-light blur. Zero is an exact identity.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ColorAdjustment {
     pub hue_degrees: i16,
@@ -259,6 +259,33 @@ pub struct ColorAdjustment {
     pub value_percent: i16,
     pub brightness_percent: i16,
     pub contrast_percent: i16,
+    /// Gaussian support in pixels (sigma = radius / 2). Use with neutral color values.
+    pub blur_radius_px: u16,
+}
+
+impl ColorAdjustment {
+    pub const MAX_BLUR_RADIUS_PX: u16 = 32;
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        if self.blur_radius_px != 0 {
+            return self.blur_radius_px <= Self::MAX_BLUR_RADIUS_PX
+                && self
+                    == Self {
+                        blur_radius_px: self.blur_radius_px,
+                        ..Self::default()
+                    };
+        }
+        (-180..=180).contains(&self.hue_degrees)
+            && [
+                self.saturation_percent,
+                self.value_percent,
+                self.brightness_percent,
+                self.contrast_percent,
+            ]
+            .into_iter()
+            .all(|v| (-100..=100).contains(&v))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

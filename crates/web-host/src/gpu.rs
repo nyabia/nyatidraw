@@ -11,8 +11,8 @@ use wgpu::CurrentSurfaceTexture as Frame;
 
 mod ink;
 
-pub(crate) use ink::InkReadback;
 use ink::{ErrorScopes, InkSession, ValidationQueue};
+pub(crate) use ink::{ReadbackStatus, TileReadback};
 
 struct SelectionGpu {
     source: Arc<nyatidraw_paint_cpu::SelectionMask>,
@@ -210,6 +210,7 @@ impl WebRenderer {
         let size = document_size(doc);
         validate_texture_size(&self.device, size)?;
         self.checked_update("canvas sync", |renderer| {
+            renderer.scene.end_adjustment_preview();
             renderer
                 .scene
                 .replace_document(size, doc.display_layers().clone())
@@ -217,6 +218,28 @@ impl WebRenderer {
             upload_snapshot(&mut renderer.scene, doc)?;
             renderer.sync_chrome(doc)
         })
+    }
+
+    pub(crate) fn stage_adjustment(&mut self, doc: &WebDocument) -> Result<(), String> {
+        self.check_device()?;
+        let draft = doc
+            .color_adjustment_projection()
+            .ok_or("Missing adjustment preview")?;
+        let selection = doc
+            .selection()
+            .map(|mask| (mask.origin(), mask.dimensions(), mask.coverage_bytes()));
+        self.checked_update("adjustment preview", |renderer| {
+            renderer.scene.stage_adjustment_preview(
+                doc.snapshot(),
+                draft.target,
+                selection,
+                draft.adjustment,
+            )
+        })
+    }
+
+    pub(crate) fn end_adjustment(&mut self) {
+        self.scene.end_adjustment_preview();
     }
 
     pub fn sync_onion_scene(&mut self, doc: &WebDocument) -> Result<(), String> {

@@ -61,6 +61,7 @@ impl Drop for TransferReservation {
 /// One submitted copy of a stroke's dirty base-mip tiles, independent of the
 /// scene's lifetime. No texture access is needed once the copy is queued.
 pub struct GpuInkReadback {
+    adjustment_generation: Option<u32>,
     mask: bool,
     buffer: Option<wgpu::Buffer>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -73,6 +74,7 @@ pub struct GpuInkReadback {
 impl GpuInkReadback {
     fn empty() -> Self {
         Self {
+            adjustment_generation: None,
             mask: false,
             buffer: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -116,6 +118,23 @@ impl GpuInkReadback {
         let Some(buffer) = self.buffer else {
             return Ok(Vec::new());
         };
+        // WebGPU may reject a compute submission asynchronously. A mapped copy
+        // alone cannot distinguish a skipped dispatch from transparent artwork.
+        if let Some(generation) = self.adjustment_generation {
+            let offset = (self.keys.len() * TILE_BYTE_LEN) as u64;
+            let markers = buffer
+                .slice(offset..)
+                .get_mapped_range()
+                .map_err(GpuReadbackError::MapRange)?;
+            if markers
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|word| u32::from_le_bytes(*word) != generation)
+            {
+                return Err(GpuReadbackError::SubmissionFailed);
+            }
+        }
         let mut tiles = Vec::with_capacity(self.keys.len());
         let tile_bytes = if self.mask {
             super::masks::PADDED_BYTES
@@ -175,6 +194,67 @@ impl PendingInkReadback {
 }
 
 impl GpuCompositeScene {
+    /// Copies the exact previewed raw layer, including transparent replacements.
+    /// # Errors
+    /// Rejects an absent preview, an over-budget transfer or failed submission.
+    pub fn copy_adjustment_preview(&self) -> Result<GpuInkReadback, String> {
+        let preview = self
+            .adjustment_preview
+            .as_ref()
+            .ok_or("No adjustment preview")?;
+        if preview.keys.is_empty() {
+            return Ok(GpuInkReadback::empty());
+        }
+        let pixels = (preview.keys.len() * TILE_BYTE_LEN) as u64;
+        let markers = preview.keys.len() as u64 * 4;
+        let bytes = pixels + markers;
+        #[cfg(not(target_arch = "wasm32"))]
+        let reservation = TransferReservation::reserve(
+            &self.ink_in_flight,
+            bytes,
+            self.device.limits().max_buffer_size,
+        )
+        .map_err(|e| format!("Adjustment transfer: {e:?}"))?;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nyatidraw-adjustment-readback"),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_buffer_to_buffer(&preview.output, 0, &buffer, 0, pixels);
+        encoder.copy_buffer_to_buffer(
+            &preview.output,
+            (preview.capacity * TILE_BYTE_LEN) as u64,
+            &buffer,
+            pixels,
+            markers,
+        );
+        let submission = self.queue.submit([encoder.finish()]);
+        #[cfg(target_arch = "wasm32")]
+        let _ = submission;
+        Ok(GpuInkReadback {
+            adjustment_generation: Some(preview.generation),
+            mask: false,
+            buffer: Some(buffer),
+            #[cfg(not(target_arch = "wasm32"))]
+            submission: Some(submission.ok_or("Adjustment copy failed")?),
+            #[cfg(not(target_arch = "wasm32"))]
+            _reservation: Some(reservation),
+            keys: preview.keys.clone(),
+        })
+    }
+
+    /// Starts a single asynchronous transfer for explicit confirmation.
+    /// # Errors
+    /// Returns preview or copy errors before beginning the map.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_adjustment_async(&self) -> Result<PendingInkReadback, String> {
+        Ok(self.copy_adjustment_preview()?.start_mapping(&self.device))
+    }
+
     /// Shares this scene's device for strokes which exceed live atlas residency.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
@@ -314,6 +394,7 @@ impl GpuCompositeScene {
         #[cfg(target_arch = "wasm32")]
         let _ = submission;
         Ok(GpuInkReadback {
+            adjustment_generation: None,
             mask: active.mask.is_some(),
             buffer: Some(buffer),
             #[cfg(not(target_arch = "wasm32"))]
@@ -508,6 +589,7 @@ impl TileRenderer {
             }
             let submission = self.queue.submit([encoder.finish()]);
             let packed = GpuInkReadback {
+                adjustment_generation: None,
                 mask: false,
                 buffer: Some(buffer),
                 keys,

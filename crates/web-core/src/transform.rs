@@ -65,9 +65,6 @@ impl WebDocument {
     }
 
     fn edit_display_snapshot(&self) -> &TileSnapshot {
-        if let Some(preview) = &self.color_adjustment_preview {
-            return &preview.tiles;
-        }
         self.transform_preview
             .as_ref()
             .map_or(self.snapshot(), |preview| &preview.tiles)

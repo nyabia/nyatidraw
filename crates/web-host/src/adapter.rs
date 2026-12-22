@@ -867,6 +867,13 @@ impl WebUiBackend {
                 || document.color_adjustment_projection().is_some();
             projection.edit.transform = document.transform_projection().cloned();
             projection.edit.color_adjustment = document.color_adjustment_projection().cloned();
+            if runtime.adjustment_pending()
+                && let Some(draft) = &mut projection.edit.color_adjustment
+            {
+                projection.edit.busy = true;
+                projection.edit.can_cancel = false;
+                draft.can_commit = false;
+            }
             projection.edit.has_selection = document.selection().is_some();
             projection.edit.selected_pixels = document
                 .selection()

@@ -5,7 +5,6 @@
 
 mod affine;
 mod affine_draft;
-mod color_adjustment;
 mod compositing;
 mod flat_fill;
 mod fragment;
@@ -21,7 +20,6 @@ mod transform;
 pub mod wet;
 pub use affine::{AffineResult, affine_preview_corners, transform_selection_affine};
 pub use affine_draft::{AffineDraft, AffineDraftError};
-pub use color_adjustment::{ColorAdjustment, adjust_raster_colors};
 pub use flat_fill::{FloodFillRequest, flood_fill, wand_selection_signed};
 pub use fragment::{RasterFragment, copy_selection, cut_selection, paste_fragment};
 pub use selection::{

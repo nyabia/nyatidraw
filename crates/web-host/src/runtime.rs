@@ -19,6 +19,7 @@ use crate::{browser, gpu::WebRenderer};
 
 mod animation;
 mod artwork_move;
+mod color_adjustment;
 mod frame_previews;
 mod ink;
 mod recovery_status;
@@ -200,6 +201,7 @@ pub struct Runtime {
     animation_onion: bool,
     transform_drag: Option<(nyatidraw_editor::transform_gesture::TransformGesture, u64)>,
     pending_transform: Option<PendingTransform>,
+    adjustment: color_adjustment::State,
     pub project_epoch: u64,
     pub preview_generation: u64,
     preview_dirty: bool,
@@ -496,6 +498,9 @@ impl Editor {
     }
 
     pub(crate) fn try_edit_command(&self, command: EditCommand) -> Result<(), String> {
+        if let EditCommand::ColorAdjustment(command) = command {
+            return self.try_adjustment(command);
+        }
         let begin_transform = matches!(
             command,
             EditCommand::FreeTransform(
@@ -533,6 +538,9 @@ impl Editor {
             }
             if runtime.gpu_failed {
                 return Err("화면이 중단되었습니다. 작업 저장 후 새로고침해주세요.".into());
+            }
+            if runtime.adjustment_pending() {
+                return Err("색 보정 결과를 읽는 중입니다.".into());
             }
             runtime.cancel_artwork_move();
             runtime.clear_transform_drag();
@@ -798,6 +806,9 @@ impl Editor {
                     runtime.pan_start = None;
                     let had_transform = runtime.document.transform_projection().is_some();
                     let was_drawing = runtime.document.is_drawing();
+                    if runtime.adjustment_pending() {
+                        return Ok(());
+                    }
                     let update = if runtime.document.color_adjustment_projection().is_some() {
                         runtime
                             .document
@@ -1144,6 +1155,7 @@ impl Editor {
                 if result.is_err() {
                     runtime.animation_playback = None;
                     runtime.gpu_failed = true;
+                    runtime.discard_failed_adjustment();
                     if !runtime.ink.closing() {
                         let _ = runtime.cancel_brush();
                     }
@@ -1776,14 +1788,14 @@ impl Editor {
                 runtime.document.is_drawing()
                     || runtime.gesture.is_some()
                     || runtime.transform_drag.is_some()
-                    || runtime.document.transform_projection().is_some(),
+                    || runtime.has_edit_draft(),
                 runtime.recovery_enabled,
             )
         }) else {
             return;
         };
         if editing {
-            self.warn("진행 중인 획 또는 변형을 완료한 뒤 다시 시도해주세요.");
+            self.warn("진행 중인 편집을 확정하거나 취소한 뒤 다시 시도해주세요.");
             return;
         }
         self.integration_busy.set(true);
@@ -2046,6 +2058,9 @@ impl Editor {
             if runtime.document.is_drawing() {
                 return Err("먼저 현재 획을 마쳐주세요.".into());
             }
+            if runtime.document.color_adjustment_projection().is_some() {
+                return Err("색 보정을 확정하거나 취소하세요.".into());
+            }
             runtime.tool_preferences.restore_fallback(&mut document)?;
             runtime
                 .renderer
@@ -2131,6 +2146,7 @@ impl Runtime {
             animation_onion: false,
             transform_drag: None,
             pending_transform: None,
+            adjustment: color_adjustment::State::Idle,
             artwork_move: None,
             project_epoch: 1,
             preview_generation: 1,
@@ -2225,6 +2241,7 @@ impl Runtime {
     fn sync_edit(&mut self, update: &CanvasUpdate, begin_transform: bool) -> Result<(), String> {
         if let Err(error) = self.apply(update) {
             self.gpu_failed = true;
+            self.discard_failed_adjustment();
             return Err(error);
         }
         if begin_transform {
@@ -2264,6 +2281,8 @@ impl Runtime {
     }
 
     fn apply_update(&mut self, update: &CanvasUpdate, defer_upload: bool) -> Result<(), String> {
+        let adjustment_ended =
+            self.document.color_adjustment_projection().is_none() && self.end_adjustment();
         if self.document.transform_projection().is_none() {
             self.renderer.end_affine_preview();
         }
@@ -2275,7 +2294,7 @@ impl Runtime {
         // same cached ghosts; do not flatten neighbors on the pointer path.
         let rebuild_overlay = update.structure_changed
             || (had_overlay && self.has_edit_draft())
-            || (self.animation_onion && !had_overlay && update.committed);
+            || (self.animation_onion && !had_overlay && (update.committed || adjustment_ended));
         if rebuild_overlay && let Err(error) = self.rebuild_onion(self.animation_onion) {
             self.animation_onion = false;
             self.document.set_animation_display(None);

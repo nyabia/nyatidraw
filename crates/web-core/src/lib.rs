@@ -293,7 +293,6 @@ pub struct WebDocument {
     transform: nyatidraw_editor::transform::TransformSession,
     transform_preview: Option<nyatidraw_editor::transform::TransformOutcome>,
     color_adjustment: nyatidraw_editor::color_adjustment::ColorAdjustmentSession,
-    color_adjustment_preview: Option<nyatidraw_editor::color_adjustment::ColorAdjustmentOutcome>,
     revision: u128,
     active_frame: Option<nyatidraw_api::FrameId>,
     playback_frame: Option<nyatidraw_api::FrameId>,
@@ -354,7 +353,6 @@ impl WebDocument {
             transform: nyatidraw_editor::transform::TransformSession::default(),
             transform_preview: None,
             color_adjustment: nyatidraw_editor::color_adjustment::ColorAdjustmentSession::default(),
-            color_adjustment_preview: None,
             revision: 1,
             active_frame: None,
             playback_frame: None,
@@ -772,7 +770,7 @@ impl WebDocument {
     fn require_idle(&self) -> Result<(), WebError> {
         if self.stroke.is_some()
             || self.transform_preview.is_some()
-            || self.color_adjustment_preview.is_some()
+            || self.color_adjustment_projection().is_some()
         {
             Err(WebError::StrokeInProgress)
         } else {

@@ -233,6 +233,7 @@ impl GpuCompositeScene {
     ) -> Result<(), String> {
         if self.live_stroke.is_some()
             || self.affine_preview.is_some()
+            || self.has_adjustment_preview()
             || self.move_preview.is_some()
             || self.sparse_preview_tiles.iter().any(|k| k.layer == layer)
             || !self.mask_surfaces.is_empty()

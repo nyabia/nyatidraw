@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use nyatidraw_api::{
-    AffineTransform, ContentRootId, GroupId, LayerBlendMode, LayerId, MaskId, TileCoordinate,
-    TransformProjection,
+    AffineTransform, ColorAdjustment, ContentRootId, GroupId, LayerBlendMode, LayerId, MaskId,
+    TileCoordinate, TransformProjection,
 };
 use nyatidraw_document::{GroupNode, LayerMask, LayerNode, LayerTree, LayerTreeNode};
 use nyatidraw_input::{Point, ViewportTransform};
@@ -200,6 +200,194 @@ fn assert_display(scene: &GpuCompositeScene, expected: &TileSnapshot, delta: u8)
         assert_eq!(actual[3], 255);
     }
     display.pixels
+}
+
+#[test]
+fn adjustments_keep_signed_halos_partial_coverage_and_committed_composites_in_sync() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .unwrap();
+    let info = adapter.get_info();
+    eprintln!("GPU adjustment {} {:?}", info.name, info.backend);
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let (mut tree, _, _) = fixture();
+    let key = TileKey::from_pixel(INK, 128, 0, 0);
+    let mut pixels = vec![0; TILE_BYTE_LEN];
+    pixels[..8].copy_from_slice(&[255, 0, 0, 255, 0, 0, 255, 0]);
+    let source = TileSnapshot::from_tiles([(key, pixels)]).unwrap();
+    let build = |tree: &LayerTree, tiles: &TileSnapshot| {
+        let mut scene = GpuCompositeScene::new(&device, &queue, PAGE, tree.clone()).unwrap();
+        for (key, tile) in tiles.iter() {
+            scene.upload_snapshot_tile(key, Some(tile)).unwrap();
+        }
+        scene.render_viewport(VIEW).unwrap();
+        scene
+    };
+    let transfer = |scene: &GpuCompositeScene| {
+        source
+            .with_replacements(scene.read_adjustment_async().unwrap().resolve().unwrap())
+            .unwrap()
+    };
+    let mut scene = build(&tree, &source);
+    let before = scene.readback_display().unwrap().unwrap().pixels;
+    let blur = ColorAdjustment {
+        blur_radius_px: 2,
+        ..Default::default()
+    };
+    scene
+        .stage_adjustment_preview(&source, INK, None, blur)
+        .unwrap();
+    scene.render_viewport(VIEW).unwrap();
+    let after = transfer(&scene);
+    assert_eq!(after.len(), 4);
+    assert_eq!(
+        &after.get(key).unwrap().pixels()[..8],
+        &[41, 0, 0, 41, 25, 0, 0, 25]
+    );
+    let diagonal = TileKey {
+        x: -1,
+        y: -1,
+        ..key
+    };
+    assert_eq!(
+        &after.get(diagonal).unwrap().pixels()[TILE_BYTE_LEN - 4..],
+        &[15, 0, 0, 15]
+    );
+    let committed = build(&tree, &after)
+        .readback_display()
+        .unwrap()
+        .unwrap()
+        .pixels;
+    assert_eq!(scene.readback_display().unwrap().unwrap().pixels, committed);
+    assert_ne!(before, committed);
+    scene.end_adjustment_preview();
+    scene.render_viewport(VIEW).unwrap();
+    assert_eq!(scene.readback_display().unwrap().unwrap().pixels, before);
+    scene
+        .stage_adjustment_preview(&source, INK, Some(([-1, 0], [2, 1], &[128, 0])), blur)
+        .unwrap();
+    let selected = transfer(&scene);
+    assert_eq!(source.get(key), selected.get(key));
+    let left = TileKey { x: -1, ..key };
+    assert_eq!(
+        &selected.get(left).unwrap().pixels()[508..512],
+        &[13, 0, 0, 13]
+    );
+    scene.end_adjustment_preview();
+    tree.set_alpha_locked(INK, true).unwrap();
+    let mut scene = build(&tree, &source);
+    check_locked_adjustments(&mut scene, &source, key);
+    let (tree, original, _) = fixture();
+    let mut scene = build(&tree, &original);
+    for layer in [OVER, CLIP] {
+        scene
+            .stage_adjustment_preview(&original, layer, None, blur)
+            .unwrap();
+        scene.render_viewport(VIEW).unwrap();
+        let read = scene.read_adjustment_async().unwrap().resolve().unwrap();
+        let accepted = original.with_replacements(read).unwrap();
+        assert_ne!(accepted, original);
+        let expected = build(&tree, &accepted).readback_display().unwrap().unwrap();
+        assert_eq!(
+            scene.readback_display().unwrap().unwrap().pixels,
+            expected.pixels
+        );
+        scene.end_adjustment_preview();
+    }
+    check_batch_boundary(&mut scene);
+}
+
+fn check_locked_adjustments(scene: &mut GpuCompositeScene, source: &TileSnapshot, key: TileKey) {
+    for (value, expected) in [
+        (
+            ColorAdjustment {
+                blur_radius_px: 32,
+                ..Default::default()
+            },
+            [255, 0, 0, 255],
+        ),
+        (
+            ColorAdjustment {
+                hue_degrees: 120,
+                ..Default::default()
+            },
+            [0, 255, 0, 255],
+        ),
+        (
+            ColorAdjustment {
+                brightness_percent: 100,
+                ..Default::default()
+            },
+            [255; 4],
+        ),
+        (
+            ColorAdjustment {
+                contrast_percent: -100,
+                ..Default::default()
+            },
+            [55, 55, 55, 255],
+        ),
+    ] {
+        scene
+            .stage_adjustment_preview(source, INK, None, value)
+            .unwrap();
+        let read = source
+            .with_replacements(scene.read_adjustment_async().unwrap().resolve().unwrap())
+            .unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(&read.get(key).unwrap().pixels()[..4], &expected);
+        assert_eq!(&read.get(key).unwrap().pixels()[4..8], &[0, 0, 255, 0]);
+    }
+    assert!(
+        scene
+            .stage_adjustment_preview(
+                source,
+                INK,
+                None,
+                ColorAdjustment {
+                    blur_radius_px: 33,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+    );
+    assert!(scene.copy_adjustment_preview().is_err());
+}
+
+fn check_batch_boundary(scene: &mut GpuCompositeScene) {
+    let at = (64 * 128 + 64) * 4;
+    let source = TileSnapshot::from_tiles((0..65).map(|x| {
+        let mut bytes = vec![0; TILE_BYTE_LEN];
+        bytes[at..at + 4].copy_from_slice(if x == 64 {
+            &[0, 0, 255, 255]
+        } else {
+            &[255, 0, 0, 255]
+        });
+        (
+            TileKey {
+                layer: INK,
+                mip: 0,
+                x,
+                y: 0,
+            },
+            bytes,
+        )
+    }))
+    .unwrap();
+    let adjustment = ColorAdjustment {
+        blur_radius_px: 2,
+        ..Default::default()
+    };
+    scene
+        .stage_adjustment_preview(&source, INK, None, adjustment)
+        .unwrap();
+    let tiles = scene.read_adjustment_async().unwrap().resolve().unwrap();
+    assert_eq!(tiles.len(), 65);
+    assert_eq!(&tiles[63].1[at..at + 4], &[41, 0, 0, 41]);
+    assert_eq!(&tiles[64].1[at..at + 4], &[0, 0, 41, 41]);
 }
 
 #[test]

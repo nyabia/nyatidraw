@@ -1000,56 +1000,97 @@ fn image_import_preserves_page_clipboard_and_cancel_then_commits_one_undo() {
 
 #[test]
 fn color_preview_never_enters_saved_artwork_and_confirmation_is_one_reversible_edit() {
-    // Risk: previews leak into save/history or committed color leaves composite readers stale.
+    for adjustment in [
+        nyatidraw_api::ColorAdjustment {
+            hue_degrees: 120,
+            ..Default::default()
+        },
+        nyatidraw_api::ColorAdjustment {
+            blur_radius_px: 3,
+            ..Default::default()
+        },
+    ] {
+        check_adjustment_history(adjustment);
+    }
+}
+
+// Fixture bytes exercise history and recovery independently of the filter math.
+fn adjustment_readback(layer: LayerId, blur: bool) -> Vec<(TileKey, Vec<u8>)> {
+    let mut tile = vec![0; TILE_BYTE_LEN];
+    let key = TileKey {
+        layer,
+        x: 0,
+        y: 0,
+        mip: 0,
+    };
+    if !blur {
+        tile[..4].copy_from_slice(&[0, 255, 0, 255]);
+        return vec![(key, tile)];
+    }
+    tile[..4].copy_from_slice(&[19, 0, 0, 19]);
+    let mut readback = vec![(key, tile)];
+    let row = TILE_EDGE as usize * 4;
+    for (x, y, offset) in [
+        (-1, -1, TILE_BYTE_LEN - 4),
+        (-1, 0, row - 4),
+        (0, -1, TILE_BYTE_LEN - row),
+    ] {
+        let mut neighbor = vec![0; TILE_BYTE_LEN];
+        neighbor[offset..offset + 4].copy_from_slice(&[12, 0, 0, 12]);
+        readback.push((TileKey { x, y, ..key }, neighbor));
+    }
+    readback
+}
+
+fn check_adjustment_history(adjustment: nyatidraw_api::ColorAdjustment) {
     use nyatidraw_api::{ColorAdjustment, ColorAdjustmentCommand as C, EditCommand as E};
-    let mut doc = WebDocument::import_rgba8(2, 1, &[255, 0, 0, 255, 60, 100, 160, 128]).unwrap();
+    let mut doc = WebDocument::import_rgba8(1, 1, &[255, 0, 0, 255]).unwrap();
     let original = doc.snapshot().clone();
     let original_history = doc.undo_len();
-    let hue = ColorAdjustment {
-        hue_degrees: 120,
-        ..Default::default()
-    };
+    let readback = adjustment_readback(doc.active_layer(), adjustment.blur_radius_px != 0);
+    let expected = original.with_replacements(readback.clone()).unwrap();
     assert!(
         !doc.apply_edit(E::ColorAdjustment(C::Begin))
             .unwrap()
             .changed
     );
     assert!(
-        !doc.apply_edit(E::ColorAdjustment(C::Preview(hue)))
+        !doc.apply_edit(E::ColorAdjustment(C::Preview(adjustment)))
             .unwrap()
             .changed
     );
-    let preview = doc.display_snapshot().clone();
     let generation = doc.color_adjustment_projection().unwrap().generation;
-    assert_ne!(preview, original);
+    assert_eq!(doc.display_snapshot(), &original);
     assert_eq!(doc.snapshot(), &original);
     assert_eq!(doc.undo_len(), original_history);
     assert!(doc.apply_edit(E::ClearActiveLayer).is_err());
     assert!(doc.undo().is_err());
     assert!(
-        doc.apply_edit(E::ColorAdjustment(C::Commit {
-            generation: generation - 1
-        }))
-        .is_err()
+        doc.apply_edit(E::ColorAdjustment(C::Commit { generation }))
+            .is_err()
     );
-    doc.apply_edit(E::ColorAdjustment(C::Preview(hue))).unwrap();
-    assert_eq!(
-        doc.display_snapshot(),
-        &preview,
-        "preview must restart from pinned original"
-    );
+    assert!(doc.accept_adjustment(generation, vec![]).is_err());
+    doc.apply_edit(E::ColorAdjustment(C::Preview(adjustment)))
+        .unwrap();
+    assert!(doc.accept_adjustment(generation, readback.clone()).is_err());
     doc.apply_edit(E::ColorAdjustment(C::Preview(ColorAdjustment::default())))
         .unwrap();
     assert_eq!(doc.display_snapshot(), &original);
+    doc.apply_edit(E::ColorAdjustment(C::Preview(adjustment)))
+        .unwrap();
+    let cancelled = doc.color_adjustment_projection().unwrap().generation;
     assert!(
         !doc.apply_edit(E::ColorAdjustment(C::Cancel))
             .unwrap()
             .changed
     );
+    assert_eq!(doc.display_snapshot(), &original);
     assert_eq!(doc.snapshot(), &original);
     assert_eq!(doc.undo_len(), original_history);
     doc.apply_edit(E::ColorAdjustment(C::Begin)).unwrap();
-    doc.apply_edit(E::ColorAdjustment(C::Preview(hue))).unwrap();
+    doc.apply_edit(E::ColorAdjustment(C::Preview(adjustment)))
+        .unwrap();
+    assert!(doc.accept_adjustment(cancelled, readback.clone()).is_err());
     assert!(
         doc.apply_edit(E::ColorAdjustment(C::Preview(ColorAdjustment {
             hue_degrees: 181,
@@ -1060,23 +1101,24 @@ fn color_preview_never_enters_saved_artwork_and_confirmation_is_one_reversible_e
     let invalid = doc.color_adjustment_projection().unwrap();
     assert!(!invalid.can_commit);
     assert!(
-        doc.apply_edit(E::ColorAdjustment(C::Commit {
-            generation: invalid.generation
-        }))
-        .is_err()
+        doc.accept_adjustment(invalid.generation, readback.clone())
+            .is_err()
     );
-    doc.apply_edit(E::ColorAdjustment(C::Preview(hue))).unwrap();
-    let generation = doc.color_adjustment_projection().unwrap().generation;
-    let committed = doc
-        .apply_edit(E::ColorAdjustment(C::Commit { generation }))
+    doc.apply_edit(E::ColorAdjustment(C::Preview(adjustment)))
         .unwrap();
+    let generation = doc.color_adjustment_projection().unwrap().generation;
+    let committed = doc.accept_adjustment(generation, readback).unwrap();
     assert!(committed.changed && committed.committed);
-    assert_eq!(doc.snapshot(), &preview);
+    assert!(!committed.structure_changed);
+    assert_eq!(committed.dirty_tiles, expected.keys().collect::<Vec<_>>());
+    assert_eq!(doc.snapshot(), &expected);
     assert_eq!(doc.undo_len(), original_history + 1);
     doc.undo().unwrap();
     assert_eq!(doc.snapshot(), &original);
     doc.redo().unwrap();
-    assert_eq!(doc.snapshot(), &preview);
+    assert_eq!(doc.snapshot(), &expected);
+    let reopened = WebDocument::decode_portable(&doc.encode_portable().unwrap()).unwrap();
+    assert_eq!(reopened.snapshot(), &expected);
     doc.apply_edit(E::ColorAdjustment(C::Begin)).unwrap();
     let generation = doc.color_adjustment_projection().unwrap().generation;
     let neutral = doc
@@ -1121,15 +1163,7 @@ fn row_color_adjustment_never_edits_the_selected_layer_by_mistake() {
         doc.apply_edit(E::ColorAdjustment(C::BeginLayer(target)))
             .unwrap();
         doc.apply_edit(E::ColorAdjustment(C::Preview(hue))).unwrap();
-        let preview = doc.display_snapshot();
-        assert_ne!(
-            preview.get(target_key).unwrap().pixels(),
-            original.get(target_key).unwrap().pixels()
-        );
-        assert_eq!(
-            preview.get(active_key).unwrap().pixels(),
-            original.get(active_key).unwrap().pixels()
-        );
+        assert_eq!(doc.display_snapshot(), &original);
         assert!(matches!(
             doc.encode_portable(),
             Err(WebError::StrokeInProgress)
@@ -1137,14 +1171,24 @@ fn row_color_adjustment_never_edits_the_selected_layer_by_mistake() {
 
         let draft = doc.color_adjustment_projection().unwrap();
         assert_eq!(draft.target, target);
-        let finish = if commit {
-            C::Commit {
-                generation: draft.generation,
-            }
+        if commit {
+            let generation = draft.generation;
+            let mut green = vec![0; TILE_BYTE_LEN];
+            green[..4].copy_from_slice(&[0, 255, 0, 255]);
+            assert!(
+                doc.accept_adjustment(generation, vec![(active_key, green.clone())])
+                    .is_err()
+            );
+            doc.accept_adjustment(generation, vec![(target_key, green)])
+                .unwrap();
+            assert_eq!(
+                &doc.snapshot().get(target_key).unwrap().pixels()[..4],
+                &[0, 255, 0, 255]
+            );
         } else {
-            C::Cancel
-        };
-        doc.apply_edit(E::ColorAdjustment(finish)).unwrap();
+            doc.apply_edit(E::ColorAdjustment(C::Cancel)).unwrap();
+        }
+        assert_eq!(doc.snapshot().get(active_key), original.get(active_key));
         assert_eq!(doc.snapshot() == &original, !commit);
         assert_eq!(doc.active_layer(), active);
     }

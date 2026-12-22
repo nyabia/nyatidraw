@@ -191,11 +191,11 @@ struct ActiveInk {
 
 enum InkPhase {
     Painting(ErrorScopes),
-    Reading(Rc<Cell<InkStatus>>),
+    Reading(Rc<Cell<ReadbackStatus>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum InkStatus {
+pub(crate) enum ReadbackStatus {
     Reading,
     Ready,
     Cancelled,
@@ -207,15 +207,52 @@ struct MapCompletion {
     waker: Option<Waker>,
 }
 
-pub(crate) struct InkReadback {
+pub(crate) struct TileReadback {
     packed: GpuInkReadback,
     mapped: Option<Rc<RefCell<MapCompletion>>>,
-    status: Rc<Cell<InkStatus>>,
+    status: Rc<Cell<ReadbackStatus>>,
     validation: ValidationQueue,
     failure: Arc<Mutex<Option<String>>>,
 }
 
-impl InkReadback {
+impl TileReadback {
+    fn new(
+        packed: GpuInkReadback,
+        validation: &ValidationQueue,
+        failure: &Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        let mapped = packed.buffer().map(|buffer| {
+            let completion = Rc::new(RefCell::new(MapCompletion::default()));
+            let notify = Rc::clone(&completion);
+            // BrowserWebGPU drives the callback; polling or blocking here
+            // would prevent the browser from delivering the mapping Promise.
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let waker = {
+                        let mut notify = notify.borrow_mut();
+                        notify.result = Some(result);
+                        notify.waker.take()
+                    };
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                });
+            completion
+        });
+        Self {
+            packed,
+            mapped,
+            status: Rc::new(Cell::new(ReadbackStatus::Reading)),
+            validation: validation.clone(),
+            failure: Arc::clone(failure),
+        }
+    }
+
+    pub(crate) fn ticket(&self) -> Rc<Cell<ReadbackStatus>> {
+        Rc::clone(&self.status)
+    }
+
     pub(crate) async fn resolve(self) -> Result<Vec<(TileKey, Vec<u8>)>, String> {
         // Includes verified CPU-authoritative uploads issued before Begin as
         // well as validation of all live draws and the final buffer copy.
@@ -233,21 +270,21 @@ impl InkReadback {
                 }
             })
             .await
-            .map_err(|error| format!("Map WebGPU ink: {error}"))?;
+            .map_err(|error| format!("Map WebGPU tiles: {error}"))?;
         }
         check_failure(&self.failure)?;
         self.check_current()?;
         let tiles = self
             .packed
             .into_tiles()
-            .map_err(|error| format!("Read WebGPU ink: {error:?}"))?;
-        self.status.set(InkStatus::Ready);
+            .map_err(|error| format!("Read WebGPU tiles: {error:?}"))?;
+        self.status.set(ReadbackStatus::Ready);
         Ok(tiles)
     }
 
     fn check_current(&self) -> Result<(), String> {
-        if self.status.get() == InkStatus::Cancelled {
-            Err("WebGPU ink was cancelled".to_owned())
+        if self.status.get() == ReadbackStatus::Cancelled {
+            Err("WebGPU readback was cancelled".to_owned())
         } else {
             Ok(())
         }
@@ -349,7 +386,7 @@ impl WebRenderer {
         Ok(())
     }
 
-    pub(crate) fn read_ink(&mut self) -> Result<InkReadback, String> {
+    pub(crate) fn read_ink(&mut self) -> Result<TileReadback, String> {
         self.check_device()?;
         let active = self.ink.active.as_mut().ok_or("WebGPU ink is not active")?;
         if !matches!(active.phase, InkPhase::Painting(_)) {
@@ -359,38 +396,25 @@ impl WebRenderer {
             .scene
             .copy_live_ink(active.token)
             .map_err(|error| format!("Copy WebGPU ink: {error:?}"))?;
-        let mapped = packed.buffer().map(|buffer| {
-            let completion = Rc::new(RefCell::new(MapCompletion::default()));
-            let notify = Rc::clone(&completion);
-            // BrowserWebGPU drives the callback; polling or blocking here
-            // would prevent the browser from delivering the mapping Promise.
-            buffer
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |result| {
-                    let waker = {
-                        let mut notify = notify.borrow_mut();
-                        notify.result = Some(result);
-                        notify.waker.take()
-                    };
-                    if let Some(waker) = waker {
-                        waker.wake();
-                    }
-                });
-            completion
-        });
-        let status = Rc::new(Cell::new(InkStatus::Reading));
+        let readback = TileReadback::new(packed, &self.validation, &self.failure);
         let InkPhase::Painting(scopes) =
-            std::mem::replace(&mut active.phase, InkPhase::Reading(Rc::clone(&status)))
+            std::mem::replace(&mut active.phase, InkPhase::Reading(readback.ticket()))
         else {
             unreachable!("ink phase checked before copy")
         };
         self.validation.track(scopes, "ink readback", &self.failure);
-        Ok(InkReadback {
-            packed,
-            mapped,
-            status,
-            validation: self.validation.clone(),
-            failure: Arc::clone(&self.failure),
+        Ok(readback)
+    }
+
+    pub(crate) fn read_adjustment(&mut self) -> Result<TileReadback, String> {
+        self.check_device()?;
+        self.checked_update("adjustment readback", |renderer| {
+            let packed = renderer.scene.copy_adjustment_preview()?;
+            Ok(TileReadback::new(
+                packed,
+                &renderer.validation,
+                &renderer.failure,
+            ))
         })
     }
 
@@ -401,7 +425,7 @@ impl WebRenderer {
         let scopes = match active.phase {
             InkPhase::Painting(scopes) => scopes,
             InkPhase::Reading(status) => {
-                status.set(InkStatus::Cancelled);
+                status.set(ReadbackStatus::Cancelled);
                 ErrorScopes::new(&self.device)
             }
         };
@@ -419,7 +443,8 @@ impl WebRenderer {
     pub(crate) fn commit_ink(&mut self, doc: &WebDocument) -> Result<(), String> {
         self.check_device()?;
         let active = self.ink.active.as_ref().ok_or("WebGPU ink is not active")?;
-        if !matches!(&active.phase, InkPhase::Reading(status) if status.get() == InkStatus::Ready) {
+        if !matches!(&active.phase, InkPhase::Reading(status) if status.get() == ReadbackStatus::Ready)
+        {
             return Err("Cannot commit WebGPU ink without a successful readback".to_owned());
         }
         self.scene
