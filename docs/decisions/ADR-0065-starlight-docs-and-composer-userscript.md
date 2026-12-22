@@ -1,5 +1,7 @@
 # ADR-0065: 정적 Starlight 문서와 범용 작성창 유저스크립트
 
+> 현재 문서 빌드 도구 버전은 [ADR-0073](ADR-0073-stable-dependencies.md)에서 갱신했다.
+
 ## 결정
 
 홈페이지 사용자 문서를 `site-docs/src/content/docs/`의 Markdown/MDX로 작성한다.

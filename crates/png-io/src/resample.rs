@@ -76,7 +76,9 @@ fn encode_reduced(
             for x in start..end {
                 let pixel = reduced_pixel(surface, [width, height], [x, y]);
                 for (channel, value) in row[(x - start) as usize * 8..][..8]
-                    .chunks_exact_mut(2)
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
                     .zip(pixel)
                 {
                     channel.copy_from_slice(&value.to_be_bytes());
@@ -192,7 +194,7 @@ mod tests {
             decoder.set_transformations(png::Transformations::STRIP_16);
             let mut reader = decoder.read_info().unwrap();
             assert!(reader.info().srgb.is_some());
-            let mut result = vec![0; reader.output_buffer_size()];
+            let mut result = vec![0; reader.output_buffer_size().unwrap()];
             reader.next_frame(&mut result).unwrap();
             for (actual, expected) in result.iter().zip(&expected) {
                 assert!(i16::from(*actual).abs_diff(i16::from(*expected)) <= 1);

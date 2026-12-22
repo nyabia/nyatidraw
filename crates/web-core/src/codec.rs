@@ -392,7 +392,9 @@ fn decode_tiles(
             _ => return Err(WebError::InvalidPortable),
         };
         if pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|pixel| pixel[..3].iter().any(|value| *value > pixel[3]))
             || pixels.iter().all(|byte| *byte == 0)
         {
@@ -447,7 +449,7 @@ fn decode_runs(bytes: &[u8]) -> Result<Vec<u8>, WebError> {
         return Err(WebError::InvalidPortable);
     }
     let mut pixels = Vec::with_capacity(TILE_BYTE_LEN);
-    for run in bytes.chunks_exact(6) {
+    for run in bytes.as_chunks::<6>().0 {
         let count = usize::from(u16::from_le_bytes([run[0], run[1]]));
         if count == 0 || pixels.len() + count * 4 > TILE_BYTE_LEN {
             return Err(WebError::InvalidPortable);

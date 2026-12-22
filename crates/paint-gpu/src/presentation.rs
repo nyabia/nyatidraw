@@ -4,7 +4,7 @@ pub(super) const SPARSE_MIP_LEVELS: u32 = 8;
 pub(super) const ACCUMULATION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 pub(super) fn mip_levels(size: [u32; 2]) -> u32 {
-    u32::BITS - size[0].max(size[1]).leading_zeros()
+    size[0].max(size[1]).bit_width()
 }
 
 pub(super) fn mip_bytes(size: [u32; 2]) -> u64 {
@@ -49,7 +49,7 @@ impl AreaReducer {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nyatidraw-presentation-reduce-layout"),
-            bind_group_layouts: &[crate::pipeline_slot(source_layout)],
+            bind_group_layouts: &[Some(source_layout)],
             ..Default::default()
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -74,9 +74,6 @@ impl AreaReducer {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            #[cfg(not(target_arch = "wasm32"))]
-            multiview: None,
-            #[cfg(target_arch = "wasm32")]
             multiview_mask: None,
             cache: None,
         });

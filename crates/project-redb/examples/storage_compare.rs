@@ -26,7 +26,7 @@ fn main() -> Result<()> {
     ));
     fs::create_dir(&scratch)?;
     println!(
-        "release={} redb=4.2.0 sqlite={} repetitions=3 edits=160 open_samples=32",
+        "release={} redb=5.0.1 sqlite={} repetitions=3 edits=160 open_samples=32",
         !cfg!(debug_assertions),
         rusqlite::version()
     );

@@ -70,8 +70,8 @@ impl TexturePresenter {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nayati-desktop-present-pipeline-layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("nayati-desktop-present-pipeline"),
@@ -87,7 +87,7 @@ impl TexturePresenter {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some(if format.is_srgb() {
+                entry_point: Some(if format.has_srgb_suffix() {
                     "fragment_main"
                 } else {
                     "fragment_encoded"
@@ -99,7 +99,7 @@ impl TexturePresenter {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         Self {
@@ -198,6 +198,7 @@ impl TexturePresenter {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
@@ -256,6 +257,7 @@ impl Backdrop {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         self.0

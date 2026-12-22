@@ -161,7 +161,7 @@ fn load(path: &Path) -> std::io::Result<Pins> {
         return Err(invalid());
     }
     let mut pins = [None; CAPACITY];
-    for (index, entry) in bytes[8..].chunks_exact(5).enumerate() {
+    for (index, entry) in bytes[8..].as_chunks::<5>().0.iter().enumerate() {
         let color = [entry[1], entry[2], entry[3], entry[4]];
         match entry[0] {
             0 if color == [0; 4] => {}

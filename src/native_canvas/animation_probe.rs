@@ -208,8 +208,10 @@ impl Probe {
         if [still.width, still.height] != [32, 32]
             || still
                 .pixels
-                .chunks_exact(4)
-                .any(|pixel| pixel != [255, 0, 0, 255])
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&pixel| pixel != [255, 0, 0, 255])
         {
             return Err("saved PNG was not the selected red edit frame".into());
         }
@@ -233,10 +235,10 @@ impl Probe {
             }
             let (left, top) = key.pixel_origin();
             let edge = i64::from(nyatidraw_tiles::TILE_EDGE);
-            for (index, pixel) in tile.pixels().chunks_exact(4).enumerate() {
+            for (index, pixel) in tile.pixels().as_chunks::<4>().0.iter().enumerate() {
                 let index = i64::try_from(index).map_err(|error| error.to_string())?;
                 let (x, y) = (left + index % edge, top + index / edge);
-                if (!(0..32).contains(&x) || !(0..32).contains(&y)) && pixel != [0, 0, 0, 0] {
+                if (!(0..32).contains(&x) || !(0..32).contains(&y)) && *pixel != [0, 0, 0, 0] {
                     return Err(format!(
                         "probe fixture painted outside the 32px page at {x},{y} layer={:?}",
                         key.layer
@@ -263,7 +265,13 @@ impl Probe {
             } else {
                 [0, 0, 255, 255]
             };
-            if page.pixels.chunks_exact(4).any(|pixel| pixel != expected) {
+            if page
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&pixel| pixel != expected)
+            {
                 return Err("cross-cel pixel contamination".into());
             }
             writeln!(proof, "{:?}", page.pixels).map_err(|error| error.to_string())?;

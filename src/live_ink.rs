@@ -75,6 +75,7 @@ impl CanvasViewportSnapshot {
         }
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn recorder_mapping(self) -> Option<nyatidraw_input_platform::ViewportSnapshot> {
         let transform = self.window_viewport_transform()?;
         let origin = transform.window_origin_physical;
@@ -99,6 +100,7 @@ impl CanvasViewportSnapshot {
         })
     }
 
+    #[cfg(windows)]
     pub(crate) fn contains_document_point(self, point: Point) -> bool {
         let Some(transform) = self.window_viewport_transform() else {
             return false;
@@ -123,7 +125,8 @@ impl CanvasViewportSnapshot {
         ])
     }
 
-    pub(crate) fn contains_client_point(self, point: Point) -> bool {
+    #[cfg(windows)]
+    fn contains_client_point(self, point: Point) -> bool {
         let Some(origin) = self.origin_client_px else {
             return false;
         };
@@ -133,6 +136,7 @@ impl CanvasViewportSnapshot {
             && point.y < origin.y + f64::from(self.height_px)
     }
 
+    #[cfg(windows)]
     pub(crate) fn document_point_for_client(self, point: Point) -> Option<Point> {
         if !self.contains_client_point(point) {
             return None;
@@ -1541,6 +1545,7 @@ impl LiveInkBridge {
         first
     }
 
+    #[cfg(any(windows, test))]
     /// Framework teardown cannot reopen admission when an in-flight Save As
     /// releases its ordinary pause. Both lanes stay closed until process exit.
     pub(crate) fn begin_retirement(&self) {

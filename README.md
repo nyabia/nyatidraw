@@ -71,11 +71,11 @@ Web Locks를 지원하는 최신 브라우저가 필요합니다. 데스크톱 �
 
 데스크톱과 웹은 같은 GPUI 편집기를 사용합니다. 저장소 루트의 `nyatidraw` 실행 파일 하나로 편집기와 터미널 명령을 실행합니다. Windows에서는 Visual Studio C++ 빌드 도구가 필요합니다.
 
-소스에서 설치할 때는 Rustup과 WebAssembly를 지원하는 LLVM Clang을 준비하세요. 아래 명령은 Outlink에 필요한 웹 편집기와 저장 Worker까지 빌드해 실행 파일에 넣습니다.
+소스에서 설치할 때는 Rustup과 WebAssembly를 지원하는 LLVM Clang을 준비하세요. Windows, Linux, macOS와 웹 모두 최신 Rust stable을 사용합니다. 아래 명령은 Outlink에 필요한 웹 편집기와 저장 Worker까지 빌드해 실행 파일에 넣습니다.
 
 ```sh
-rustup toolchain install nightly-2026-06-09 --profile minimal --target wasm32-unknown-unknown
-cargo install --locked --path .
+rustup toolchain install stable --target wasm32-unknown-unknown
+cargo +stable install --locked --path .
 nyatidraw
 nyatidraw --help
 nyatidraw validate sketch.ntdr
@@ -83,7 +83,7 @@ nyatidraw validate sketch.ntdr
 
 설치 없이 실행하려면 `cargo run --locked`, 명령을 확인하려면 `cargo run --locked -- --help`를 사용하세요. `cargo test --workspace --locked`로 전체 검사를 실행합니다. 웹 번들을 한 번 만들어 여러 번 사용할 때는 `NYATIDRAW_WEB_BUNDLE`에 완성된 `public` 디렉터리의 절대 경로를 지정하세요. 이 경우 웹 소스를 바꿀 때마다 번들을 다시 만들어야 합니다. [빌드 구조와 검사](docs/decisions/ADR-0071-one-executable.md)
 
-macOS에서는 GPUI 창 라이브러리에 필요한 Rust 1.100.1을 사용합니다. `RUSTUP_TOOLCHAIN=1.100.1 pwsh -File tools/build-dev.ps1`로 빌드할 수 있습니다.
+저장소 루트에서는 `rust-toolchain.toml`을 따르므로 `cargo install --locked --path .`도 가능합니다. 위의 `+stable`은 Cargo가 설치할 때 도구 모음이 자동 선택됐다는 경고를 피하기 위해 명시했습니다. 저장소 밖에서는 첫 명령으로 타깃을 준비한 뒤 `cargo +stable install --locked --git https://github.com/nyabia/nyatidraw nyatidraw`를 사용하세요.
 
 Linux에서도 같은 편집기 실행 명령을 사용합니다. Rust 외에 C/C++ 빌드 도구, pkg-config, GPUI용 그래픽·글꼴·입력 라이브러리, Vulkan 드라이버가 필요합니다. 현재 Linux는 마우스 드로잉과 파일 저장을 확인한 실험 단계입니다. 전용 펜 입력과 시스템 클립보드 교환은 지원하지 않습니다. macOS 실행 경로는 실기 검증 전입니다.
 
@@ -92,7 +92,7 @@ Linux에서도 같은 편집기 실행 명령을 사용합니다. Rust 외에 C/
 웹판은 동일한 Rust 뷰를 WebAssembly로 컴파일합니다. LLVM Clang을 준비한 뒤 실행합니다.
 
 ```powershell
-rustup toolchain install nightly-2026-06-09 --profile minimal --target wasm32-unknown-unknown
+rustup update stable
 ./tools/build-web.ps1
 python -m http.server 8768 --bind 127.0.0.1 --directory target/gpui-web/release/public
 ```

@@ -7,7 +7,9 @@ use std::{
 use nyatidraw_project::{
     Envelope, ProjectOpenError, RecordKind, decode_root_manifest, preflight_stroke_decode,
 };
-use redb::{Database, DatabaseError, ReadableTable, ReadableTableMetadata, StorageBackend};
+use redb::{
+    BackendError, Database, DatabaseError, ReadableTable, ReadableTableMetadata, StorageBackend,
+};
 
 use crate::{ProjectDatabase, ProjectDb};
 
@@ -57,7 +59,8 @@ impl MemoryProjectDb {
         if bytes.is_empty() {
             project.write_marker()?;
             if let ProjectDatabase::Writable(db) = &mut project.db {
-                db.compact().map_err(storage_error)?;
+                db.compact(redb::CompactionMode::Balanced)
+                    .map_err(storage_error)?;
             }
         } else {
             preflight_decode_budget(&project)?;
@@ -270,18 +273,18 @@ impl MemoryBackend {
 }
 
 impl StorageBackend for MemoryBackend {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> Result<u64, BackendError> {
         Ok(self.lock()?.bytes.len() as u64)
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         let state = self.lock()?;
         let range = Self::range(offset, out.len(), state.bytes.len())?;
         out.copy_from_slice(&state.bytes[range]);
         Ok(())
     }
 
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         let mut state = self.lock()?;
         let grow = |state: &mut MemoryState| {
             let len = usize::try_from(len)
@@ -300,14 +303,14 @@ impl StorageBackend for MemoryBackend {
         if let Err(error) = &result {
             state.write_failure = Some(error.to_string());
         }
-        result
+        result.map_err(Into::into)
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         Ok(())
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         let mut state = self.lock()?;
         match Self::range(offset, data.len(), state.bytes.len()) {
             Ok(range) => {
@@ -316,7 +319,7 @@ impl StorageBackend for MemoryBackend {
             }
             Err(error) => {
                 state.write_failure = Some(error.to_string());
-                Err(error)
+                Err(error.into())
             }
         }
     }

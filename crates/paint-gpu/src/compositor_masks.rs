@@ -319,6 +319,7 @@ fn mask_tile(
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     if let Some(previous) = original {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());

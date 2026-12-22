@@ -742,16 +742,19 @@ fn valid_png(bytes: &[u8]) -> bool {
     let Ok(mut reader) = decoder.read_info() else {
         return false;
     };
+    let Some(size) = reader.output_buffer_size() else {
+        return false;
+    };
     let info = reader.info();
     if info.width == 0
         || info.height == 0
         || info.width > MAX_CANVAS_EDGE
         || info.height > MAX_CANVAS_EDGE
-        || reader.output_buffer_size() > 128 * 1024 * 1024
+        || size > 128 * 1024 * 1024
     {
         return false;
     }
-    let mut pixels = vec![0; reader.output_buffer_size()];
+    let mut pixels = vec![0; size];
     reader.next_frame(&mut pixels).is_ok()
 }
 

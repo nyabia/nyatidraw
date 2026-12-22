@@ -103,8 +103,10 @@ fn assert_alpha_and_other_layer(before: &TileSnapshot, after: &TileSnapshot) {
         } else {
             for (a, b) in old
                 .pixels()
-                .chunks_exact(4)
-                .zip(new.pixels().chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(new.pixels().as_chunks::<4>().0)
             {
                 assert_eq!(a[3], b[3], "native alpha-locked stroke changed silhouette");
                 assert!(b[..3].iter().all(|channel| *channel <= b[3]));
@@ -184,8 +186,10 @@ fn check_png(path: &std::path::Path, pixels: &TileSnapshot, tree: &LayerTree) {
     assert_eq!(saved.canvas, PAGE);
     if let Some((index, (actual, wanted))) = decoded
         .pixels
-        .chunks_exact(4)
-        .zip(flat.pixels.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(flat.pixels.as_chunks::<4>().0)
         .enumerate()
         .find(|(_, (a, b))| a != b)
     {
@@ -200,11 +204,12 @@ fn check_png(path: &std::path::Path, pixels: &TileSnapshot, tree: &LayerTree) {
 fn actor_shading_alpha_stroke_history_and_fresh_reopen_match() {
     // Product risk: metadata controls are decorative, alpha lock is lost between
     // native Begin and writer, or clipping/Multiply diverges after Undo/reopen.
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
-        force_fallback_adapter: false,
+        ..Default::default()
     }))
     .unwrap();
     let info = adapter.get_info();

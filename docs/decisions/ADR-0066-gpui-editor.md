@@ -1,6 +1,6 @@
 # ADR-0066. Windows와 웹에서 Longbridge GPUI Kit 편집기 공유
 
-> [후속 결정 0072](ADR-0072-gpu-ink.md)에서 Linux와 macOS 네이티브 화면 경로를 추가했다. 아래는 당시 결정이다.
+> [후속 결정 0071](ADR-0071-one-executable.md)에서 GPUI Kit 버전과 웹 빌드를 갱신했고 [0072](ADR-0072-gpu-ink.md)에서 Linux와 macOS 네이티브 화면 경로를 추가했다. 아래는 당시 결정이다.
 
 ## 결정
 
@@ -25,7 +25,7 @@ Windows 작업 메뉴와 대화상자가 열린 동안에는 네이티브 캔버
 
 Windows 기본 진입점은 `cargo run --locked -p nyatidraw-desktop`이다. `tools/build-dev.ps1`로 release 실행 파일을 만들 수 있다. 개발 설치 및 Velopack 패키징은 이 실행 파일을 사용한다.
 
-`tools/build-web.ps1`은 `target/gpui-web/release/public`에 정적 편집기를 생성한다. GPUI 웹 의존성인 `wasm_thread`에 nightly가 필요하여 웹 UI 빌드에 `nightly-2026-06-09`를 사용한다. 저장 Worker는 기존 도구 모음과 `wasm-bindgen-cli 0.2.127`을 사용한다. 호스팅할 때 편집기 JS, WASM, Worker 및 연동 파일을 같은 빌드의 디렉터리에서 배포한다.
+`tools/build-web.ps1`은 `target/gpui-web/release/public`에 정적 편집기를 생성한다. 초기 웹 UI 빌드에서는 `wasm_thread`가 필요했다. 현재는 [공통 stable 빌드](ADR-0071-one-executable.md)를 사용한다. 호스팅할 때 편집기 JS, WASM, Worker 및 연동 파일을 같은 빌드의 디렉터리에서 배포한다.
 
 Windows와 웹에서 빌드하는 편집 UI는 GPUI 하나다. 구형 실행 대상·전용 의존성·설치 도구는 유지하지 않는다. 회귀 비교는 해당 시점의 Git 리비전으로 하고, 기존 `.ntdr` 읽기와 사용자 레이아웃 이관은 현재 호스트에서 유지한다.
 

@@ -490,7 +490,9 @@ fn decode(bytes: &[u8], name: String) -> Result<(String, FlattenedRgba8, Vec<u8>
     }
     let dimensions = bytes.get(16..24).ok_or("잘린 PNG 헤더입니다.")?;
     if dimensions
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|d| u32::from_be_bytes([d[0], d[1], d[2], d[3]]) > MAX_EDGE)
     {
         return Err("참조 이미지는 가로·세로 4096 px까지 열 수 있습니다.".into());

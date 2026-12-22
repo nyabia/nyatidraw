@@ -1,6 +1,7 @@
 use super::{META, ProjectDb, ProjectOpenError, ROOTS, decode_root_manifest, root_codec};
 use nyatidraw_document::LayerTree;
 use nyatidraw_tiles::{ContentRoot, TileSnapshot};
+use redb::ReadableTable;
 
 impl ProjectDb {
     pub(super) fn validate_mask_transition(
@@ -25,7 +26,7 @@ impl ProjectDb {
         masks: impl Iterator<Item = nyatidraw_api::MaskId>,
         tree: Option<&LayerTree>,
     ) -> Result<(), ProjectOpenError> {
-        let owned = tree.map(LayerTree::mask_ids).unwrap_or_default();
+        let owned = tree.map_or_default(LayerTree::mask_ids);
         if masks.into_iter().any(|mask| !owned.contains(&mask)) {
             return Err(self.corrupt("coverage plane has no unique layer owner"));
         }

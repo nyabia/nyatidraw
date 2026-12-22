@@ -404,9 +404,9 @@ CI 성공만으로 설치·실제 펜·GUI 검증을 대신하지 않는다.
 
 모든 workflow는 GitHub 기본 실행 환경을 사용한다. 외부 PR은 읽기 권한이며 배포하지 않는다.
 집 머신 runner, 유료 대형 runner, 상시 서버, 매 커밋 바이너리 보관은 사용하지 않는다.
-Windows에는 Rust 1.96.0과 Velopack SDK/packager 1.2.0을 사용한다.
-GPUI 웹 UI는 Rust `nightly-2026-06-09`로 빌드하며, 웹과 복구 Worker의
-바인딩은 wasm-bindgen CLI 0.2.127로 생성한다.
+Windows, Linux, macOS, 웹 편집기와 복구 Worker는 최신 Rust stable로 빌드한다.
+Windows 패키징은 Velopack SDK/packager 1.2.161을 사용한다.
+두 웹 모듈의 바인딩은 `wasm-bindgen-cli-support 0.2.130`로 생성한다.
 
 ## 로컬 패키징
 

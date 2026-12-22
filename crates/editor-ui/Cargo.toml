@@ -8,7 +8,6 @@ license.workspace = true
 nyatidraw-api.workspace = true
 nyatidraw-brush.workspace = true
 nyatidraw-input.workspace = true
-nyatidraw-paint-cpu.workspace = true
 nyatidraw-tiles.workspace = true
 nyatidraw-png-io.workspace = true
 

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch] $DebugBuild, [string] $Toolchain = 'nightly-2026-06-09')
+param([switch] $DebugBuild)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -29,7 +29,7 @@ Push-Location $workspace
 try {
     Assert-BundlePath $staging
     New-Item -ItemType Directory -Path $staging -Force | Out-Null
-    & cargo run --locked --package nyatidraw-web-bundle --example stage -- $staging $profile $Toolchain
+    & cargo run --locked --package nyatidraw-web-bundle --example stage -- $staging $profile
     if ($LASTEXITCODE -ne 0) { throw 'Web editor or recovery worker build failed.' }
     $guard = [IO.File]::Open((Join-Path $outputRoot '.publish.lock'), 'OpenOrCreate', 'Write', 'None')
     try {

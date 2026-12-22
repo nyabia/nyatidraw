@@ -25,6 +25,7 @@ pub enum GpuInkReadbackError {
     SizeOverflow,
     BufferLimit { bytes: u64, limit: u64 },
     MissingTile(TileKey),
+    SubmissionFailed,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -36,7 +37,7 @@ struct TransferReservation {
 #[cfg(not(target_arch = "wasm32"))]
 impl TransferReservation {
     fn reserve(used: &Arc<AtomicU64>, bytes: u64, limit: u64) -> Result<Self, GpuInkReadbackError> {
-        used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |in_flight| {
+        used.try_update(Ordering::Relaxed, Ordering::Relaxed, |in_flight| {
             in_flight.checked_add(bytes).filter(|&total| total <= limit)
         })
         .map_err(|in_flight| GpuInkReadbackError::BufferLimit {
@@ -110,9 +111,7 @@ impl GpuInkReadback {
     /// Copies top-down, row-major linear premultiplied RGBA8 into owned tiles.
     ///
     /// # Errors
-    /// Returns a mapped-range error if the browser cannot provide the bytes.
-    /// # Panics
-    /// On native, panics if the caller did not successfully map the buffer.
+    /// Returns a mapped-range error if the device cannot provide the bytes.
     pub fn into_tiles(self) -> Result<Vec<(TileKey, Vec<u8>)>, GpuReadbackError> {
         let Some(buffer) = self.buffer else {
             return Ok(Vec::new());
@@ -127,14 +126,16 @@ impl GpuInkReadback {
             let offset = (index * tile_bytes) as u64;
             let mapped = buffer
                 .slice(offset..offset + tile_bytes as u64)
-                .get_mapped_range();
-            #[cfg(target_arch = "wasm32")]
-            let mapped = mapped.map_err(GpuReadbackError::MapRange)?;
+                .get_mapped_range()
+                .map_err(GpuReadbackError::MapRange)?;
             // Read one view at a time: WebGPU may stage these bytes into WASM
             // memory. Avoid a second full-gesture host allocation.
             let bytes = if self.mask {
                 let mut coverage = Vec::with_capacity(nyatidraw_tiles::COVERAGE_TILE_BYTE_LEN);
-                for row in mapped.chunks_exact(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) {
+                for row in mapped
+                    .as_chunks::<{ wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize }>()
+                    .0
+                {
                     coverage.extend_from_slice(&row[..TILE_EDGE as usize]);
                 }
                 coverage
@@ -316,7 +317,7 @@ impl GpuCompositeScene {
             mask: active.mask.is_some(),
             buffer: Some(buffer),
             #[cfg(not(target_arch = "wasm32"))]
-            submission: Some(submission),
+            submission: Some(submission.ok_or(GpuInkReadbackError::SubmissionFailed)?),
             #[cfg(not(target_arch = "wasm32"))]
             _reservation: Some(reservation),
             keys: active.dirty_tiles.iter().copied().collect(),
@@ -510,7 +511,7 @@ impl TileRenderer {
                 mask: false,
                 buffer: Some(buffer),
                 keys,
-                submission: Some(submission),
+                submission: Some(submission.ok_or("GPU tile copy was not submitted")?),
                 _reservation: None,
             };
             result.extend(

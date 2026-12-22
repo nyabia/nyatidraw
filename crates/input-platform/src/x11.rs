@@ -1,4 +1,4 @@
-/// Undo gpui-pre-linux 0.3.12's XI2 divisor. Recheck the adapter on upgrade.
+/// Undo the XI2 divisor in `gpui_platform_linux` 0.3.0. Recheck on upgrade.
 #[must_use]
 #[allow(clippy::cast_possible_truncation)]
 pub fn x11_physical_pixel(logical: f32, scale: f64) -> f64 {

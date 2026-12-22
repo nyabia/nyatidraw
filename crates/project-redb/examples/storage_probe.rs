@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = ProjectDb::open(&path)?;
     for index in 1_u16..=160 {
         let mut pixels = vec![0; TILE_BYTE_LEN];
-        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             if i % 128 < usize::from(index % 100 + 1) {
                 pixel.copy_from_slice(&[32, 96, 160, 255]);
             }
@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     compare_sqlite(&path, &scratch.join("populated-sqlite.ntdr"))?;
     let mut raw = redb::Database::open(&path)?;
-    raw.compact()?;
+    raw.compact(redb::CompactionMode::Balanced)?;
     drop(raw);
     report(&path, "compacted")?;
     // Only the exact scratch file created by this process is removed.

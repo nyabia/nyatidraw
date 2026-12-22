@@ -25,13 +25,6 @@ use std::sync::mpsc;
 use nyatidraw_brush::BrushDab;
 use wgpu::util::DeviceExt;
 
-// WebGPU 30 permits holes in pipeline slots. Our brush and compositor bind every listed slot.
-#[cfg(target_arch = "wasm32")]
-use std::option::Option::Some as pipeline_slot;
-
-#[cfg(not(target_arch = "wasm32"))]
-use std::convert::identity as pipeline_slot;
-
 pub const WORKING_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 const FLOATS_PER_INSTANCE: usize = 12;
@@ -121,8 +114,8 @@ pub enum GpuReadbackError {
     Poll(wgpu::PollError),
     /// Mapping the staging buffer for CPU read access failed.
     Map(wgpu::BufferAsyncError),
-    #[cfg(target_arch = "wasm32")]
     MapRange(wgpu::MapRangeError),
+    SubmissionFailed,
     /// The GPU callback exited without reporting a mapping result.
     CallbackDisconnected,
 }
@@ -311,7 +304,7 @@ fn stage_level(
         width,
         height,
         #[cfg(not(target_arch = "wasm32"))]
-        submitted,
+        submitted: submitted.ok_or(GpuReadbackError::SubmissionFailed)?,
         #[cfg(not(target_arch = "wasm32"))]
         device: device.clone(),
     })
@@ -322,16 +315,11 @@ fn wait_for_readback(
     device: &wgpu::Device,
     submission: wgpu::SubmissionIndex,
 ) -> Result<(), GpuReadbackError> {
-    // wgpu 26 DX12 shares an auto-reset fence event. Concurrent blocking
-    // polls can consume each other's wakeup and stall for a full timeout.
-    #[cfg(windows)]
-    let _wait = {
-        static POLL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        POLL.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
     device
-        .poll(wgpu::PollType::WaitForSubmissionIndex(submission))
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        })
         .map_err(GpuReadbackError::Poll)?;
     Ok(())
 }
@@ -383,10 +371,6 @@ impl StagedPlane {
         self.unpack()
     }
 
-    #[cfg_attr(
-        not(target_arch = "wasm32"),
-        allow(clippy::unnecessary_wraps, reason = "WebGPU maps ranges fallibly")
-    )]
     fn unpack(self) -> Result<Rgba8Readback, GpuReadbackError> {
         let Self {
             staging,
@@ -395,9 +379,10 @@ impl StagedPlane {
             height,
             ..
         } = self;
-        let mapped = staging.slice(..).get_mapped_range();
-        #[cfg(target_arch = "wasm32")]
-        let mapped = mapped.map_err(GpuReadbackError::MapRange)?;
+        let mapped = staging
+            .slice(..)
+            .get_mapped_range()
+            .map_err(GpuReadbackError::MapRange)?;
         let mut pixels = Vec::with_capacity(layout.tight_bytes);
         for row in mapped
             .chunks_exact(layout.padded_bytes_per_row_usize)
@@ -587,10 +572,7 @@ impl GpuRoundDabPainter {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nayati-round-dab-pipeline-layout"),
-            bind_group_layouts: &[
-                crate::pipeline_slot(&brush_layout),
-                crate::pipeline_slot(&selection.layout),
-            ],
+            bind_group_layouts: &[Some(&brush_layout), Some(&selection.layout)],
             ..Default::default()
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -600,7 +582,7 @@ impl GpuRoundDabPainter {
                 module: &shader,
                 entry_point: Some("vertex_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[crate::pipeline_slot(wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: INSTANCE_STRIDE,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &[
@@ -663,9 +645,6 @@ impl GpuRoundDabPainter {
                     },
                 })],
             }),
-            #[cfg(not(target_arch = "wasm32"))]
-            multiview: None,
-            #[cfg(target_arch = "wasm32")]
             multiview_mask: None,
             cache: None,
         });
@@ -756,6 +735,7 @@ impl GpuRoundDabPainter {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self

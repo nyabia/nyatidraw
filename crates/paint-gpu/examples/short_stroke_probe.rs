@@ -53,8 +53,8 @@ fn render(preset: &BrushPreset, samples: &[StylusSample]) -> (usize, usize, u8) 
     let alphas: Vec<_> = tiles
         .iter()
         .filter(|(key, _)| key.x == 0 && key.y == 0)
-        .flat_map(|(_, pixels)| pixels.chunks_exact(128 * 4).take(64))
-        .flat_map(|row| row[..64 * 4].chunks_exact(4))
+        .flat_map(|(_, pixels)| pixels.as_chunks::<{ 128 * 4 }>().0.iter().take(64))
+        .flat_map(|row| row[..64 * 4].as_chunks::<4>().0)
         .map(|rgba| rgba[3])
         .collect();
     (

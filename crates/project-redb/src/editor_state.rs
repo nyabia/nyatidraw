@@ -1,5 +1,5 @@
 use nyatidraw_api::{FrameId, LayerId};
-use redb::Durability;
+use redb::{Durability, ReadableTable};
 
 use super::{ProjectDb, ProjectOpenError, STATE};
 

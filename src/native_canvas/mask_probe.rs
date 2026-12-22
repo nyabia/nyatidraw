@@ -8,6 +8,7 @@ use std::io::Write as _;
 
 pub(super) struct Trace {
     pub(super) remaining: u8,
+    #[cfg(windows)]
     pub(super) present: bool,
 }
 
@@ -95,8 +96,10 @@ impl Probe {
             .map_err(|error| format!("Probe inactive flatten: {error:?}"))?;
         if page
             .pixels
-            .chunks_exact(4)
-            .any(|pixel| pixel != [0, 0, 255, 255])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&pixel| pixel != [0, 0, 255, 255])
         {
             return Err("Inactive cel image was damaged by mask editing".into());
         }
@@ -241,8 +244,10 @@ impl Probe {
                     .map_err(|error| format!("Disabled probe render: {error:?}"))?;
                 if page
                     .pixels
-                    .chunks_exact(4)
-                    .any(|pixel| pixel != [255, 0, 0, 255])
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|&pixel| pixel != [255, 0, 0, 255])
                 {
                     return Err("Disabled mask did not restore exact source appearance".into());
                 }

@@ -165,7 +165,17 @@ impl MaskPresentTrace {
             };
             match pending.receiver.try_recv() {
                 Ok(Ok(())) => {
-                    let bytes = pending.buffer.slice(..).get_mapped_range();
+                    let bytes = match pending.buffer.slice(..).get_mapped_range() {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            pending.buffer.unmap();
+                            eprintln!(
+                                "native-mask-present-trace {} map-range-error={error:?}",
+                                pending.context
+                            );
+                            continue;
+                        }
+                    };
                     let mut pixel = [bytes[0], bytes[1], bytes[2], bytes[3]];
                     drop(bytes);
                     pending.buffer.unmap();

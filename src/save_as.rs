@@ -86,8 +86,7 @@ pub(crate) fn current_surface(
         .map_err(|error| error.to_string())?;
     let tiles = reopened
         .as_ref()
-        .map(|value| value.current_tiles().clone())
-        .unwrap_or_default();
+        .map_or_default(|value| value.current_tiles().clone());
     let canvas = database
         .load_canvas_spec()
         .map_err(|error| error.to_string())?;

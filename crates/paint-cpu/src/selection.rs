@@ -673,7 +673,7 @@ fn masked_layer_surface(
         .crop_base_layer_rgba8_to_canvas(target, canvas)
         .map_err(|error| EditError::Composite(CpuCompositeError::Flatten(error)))?;
     if layer.mask.is_some_and(|mask| mask.enabled) {
-        for (index, pixel) in image.pixels.chunks_exact_mut(4).enumerate() {
+        for (index, pixel) in image.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = i32::try_from(index % canvas.width_px as usize)
                 .map_err(|_| EditError::CoordinateOutOfRange)?;
             let y = i32::try_from(index / canvas.width_px as usize)
@@ -751,7 +751,7 @@ pub fn lasso_selection(
             crossings.push((numerator, dy));
         }
         crossings.sort_unstable_by(|(a, b), (c, d)| (a * d).cmp(&(c * b)));
-        for pair in crossings.chunks_exact(2) {
+        for pair in crossings.as_chunks::<2>().0 {
             let boundary = |(n, d): (i128, i128)| {
                 let numerator = n - d;
                 let denominator = 2 * d;
@@ -1361,11 +1361,11 @@ mod tests {
         assert_eq!(cleared.after.len(), 1);
         assert_eq!(cleared.after.get(key(2, 0)), original.get(key(2, 0)));
         assert_eq!(original.root(), root);
-        assert!(
+        assert_eq!(
             clear_raster(&cleared.after, &tree(false), LayerId(1))
                 .expect("empty clear")
-                .changed_tiles
-                .is_empty()
+                .changed_tiles,
+            []
         );
         assert!(matches!(
             clear_raster(&original, &tree(true), LayerId(1)),
@@ -1672,7 +1672,7 @@ mod tests {
             EditLimits::default(),
         )
         .expect("transparent source-over");
-        assert!(noop.changed_tiles.is_empty());
+        assert_eq!(noop.changed_tiles, []);
         assert_eq!(noop.after, snapshot);
     }
 }

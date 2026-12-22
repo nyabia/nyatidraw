@@ -197,17 +197,13 @@ impl ProjectDb {
         }
         let envelope =
             decode_envelope(RecordKind::CanvasSpec, bytes).map_err(|error| self.corrupt(error))?;
-        if envelope.payload.len() != 12 {
+        let ([width, height, resolution], []) = envelope.payload.as_chunks::<4>() else {
             return Err(self.corrupt("invalid page payload length"));
-        }
-        let mut fields = envelope
-            .payload
-            .chunks_exact(4)
-            .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four-byte field")));
+        };
         CanvasSpec {
-            width_px: fields.next().expect("width"),
-            height_px: fields.next().expect("height"),
-            pixels_per_inch: fields.next().expect("resolution"),
+            width_px: u32::from_le_bytes(*width),
+            height_px: u32::from_le_bytes(*height),
+            pixels_per_inch: u32::from_le_bytes(*resolution),
         }
         .validate()
         .map_err(|error| self.corrupt(format!("invalid snapshot page: {error:?}")))

@@ -704,7 +704,7 @@ impl WebDocument {
             flatten_layer_tree_rgba8(self.snapshot(), self.render_layers(), self.canvas())
                 .map_err(|_| WebError::InvalidPixels)?
                 .pixels;
-        for pixel in image.chunks_exact_mut(4) {
+        for pixel in image.as_chunks_mut::<4>().0 {
             let rgba = [pixel[0], pixel[1], pixel[2], pixel[3]];
             pixel.copy_from_slice(&linear_premultiplied_to_srgb8(rgba).unwrap_or([0; 4]));
         }

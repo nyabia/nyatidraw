@@ -22,15 +22,15 @@ nyatidraw-history.workspace = true
 nyatidraw-project.workspace = true
 nyatidraw-stroke.workspace = true
 nyatidraw-tiles.workspace = true
-redb = "=4.2.0"
+redb = "=5.0.1"
 same-file = "=1.0.6"
-zstd = { version = "=0.14.0", default-features = false }
-redb-legacy = { package = "redb", version = "=2.6.3", optional = true }
+zstd.workspace = true
+redb-legacy = { package = "redb", version = "=2.6.4", optional = true }
 blake3 = { workspace = true, optional = true }
 
 [dev-dependencies]
 nyatidraw-paint-gpu.workspace = true
-rusqlite = { version = "=0.40.2", features = ["bundled"] }
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
 nyatidraw-brush.workspace = true
 nyatidraw-editor.workspace = true
 nyatidraw-input.workspace = true

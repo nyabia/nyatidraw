@@ -286,7 +286,12 @@ pub fn opaque_white_layer_tiles(canvas: CanvasSpec, layer: LayerId) -> TileSnaps
         let height = (canvas.height_px - y * TILE_EDGE).min(TILE_EDGE) as usize;
         let tile = templates.entry((width, height)).or_insert_with(|| {
             let mut pixels = vec![0; TILE_BYTE_LEN];
-            for row in pixels.chunks_exact_mut(TILE_EDGE as usize * 4).take(height) {
+            for row in pixels
+                .as_chunks_mut::<{ TILE_EDGE as usize * 4 }>()
+                .0
+                .iter_mut()
+                .take(height)
+            {
                 row[..width * 4].fill(u8::MAX);
             }
             TileObject::new(pixels).expect("fixed-size white tile")

@@ -169,7 +169,7 @@ pub fn decode_brush_presets(bytes: &[u8]) -> Option<Vec<NamedBrushPreset>> {
         return None;
     }
     let mut presets = Vec::with_capacity(count);
-    for record in bytes[9..].chunks_exact(110) {
+    for record in bytes[9..].as_chunks::<110>().0 {
         let raw_name: [u8; 96] = record[..96].try_into().ok()?;
         let name =
             BrushPresetName::new(std::str::from_utf8(&raw_name).ok()?.trim_end_matches('\0'))?;
@@ -271,12 +271,17 @@ mod tests {
         legacy[8] = 5;
         legacy[..8].copy_from_slice(b"NYBRSH02");
         let mut legacy_presets = presets[..5].to_vec();
-        for record in legacy[9..].chunks_exact_mut(110) {
+        for record in legacy[9..].as_chunks_mut::<110>().0 {
             record[102] &= 7;
         }
         assert_eq!(decode_brush_presets(&legacy), Some(legacy_presets.clone()));
         legacy[..8].copy_from_slice(b"NYBRSH01");
-        for (record, preset) in legacy[9..].chunks_exact_mut(110).zip(&mut legacy_presets) {
+        for (record, preset) in legacy[9..]
+            .as_chunks_mut::<110>()
+            .0
+            .iter_mut()
+            .zip(&mut legacy_presets)
+        {
             record[102] &= 3;
             preset.values.settings.mode = BrushMode::Soft;
         }

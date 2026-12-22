@@ -874,7 +874,7 @@ mod tests {
             .iter()
             .filter_map(|(key, _)| (key.y == 1).then_some(key))
             .collect();
-        assert!(!preview_only.is_empty());
+        assert_ne!(preview_only, []);
         let update = doc.end_stroke(point(40)).unwrap();
         for key in preview_only {
             assert!(doc.snapshot().get(key).is_none());
@@ -1170,8 +1170,8 @@ mod tests {
     #[test]
     fn wet_live_pixels_survive_cancel_undo_redo_and_portable_reopen_without_foreground_ink() {
         let mut rgba = vec![0; 160 * 16 * 4];
-        for row in rgba.chunks_exact_mut(160 * 4) {
-            for pixel in row[..128 * 4].chunks_exact_mut(4) {
+        for row in rgba.as_chunks_mut::<{ 160 * 4 }>().0 {
+            for pixel in row[..128 * 4].as_chunks_mut::<4>().0 {
                 pixel.copy_from_slice(&[255, 0, 0, 255]);
             }
         }

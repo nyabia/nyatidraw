@@ -5,7 +5,7 @@ Astro + Starlight 정적 사이트. 홈페이지의 `/nyatidraw/docs/`로 이어
 
 ## 작업
 
-Node.js 22.12 이상, npm 10.8.2 이상. `site-docs`에서 `npm ci` 후 `npm run dev`로 미리본다.
+Node.js 22.23.4 이상, npm 10.8.2 이상. `site-docs`에서 `npm ci` 후 `npm run dev`로 미리본다.
 문서는 `src/content/docs/`에 Markdown 또는 MDX로 추가한다.
 사용 안내는 `guide/`, 외부 웹 연동은 `integration/`이며 sidebar는 자동 생성된다.
 frontmatter `title`, `description`, 필요하면 `sidebar.order`를 지정한다.

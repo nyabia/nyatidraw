@@ -32,8 +32,10 @@ fn verify_alpha(before: &TileSnapshot, after: &TileSnapshot) {
         let actual = after.get(key).unwrap();
         for (old, new) in original
             .pixels()
-            .chunks_exact(4)
-            .zip(actual.pixels().chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(actual.pixels().as_chunks::<4>().0)
         {
             assert_eq!(old[3], new[3], "alpha lock changed existing coverage");
             assert!(new[..3].iter().all(|channel| *channel <= new[3]));

@@ -104,7 +104,7 @@ pub fn decode_png_bytes(
 }
 
 fn decode_png_reader(
-    reader: impl std::io::Read,
+    reader: impl std::io::BufRead + std::io::Seek,
     layer: LayerId,
     max_pixels: u64,
 ) -> Result<ImportedPng, PngIoError> {
@@ -127,7 +127,10 @@ fn decode_png_reader(
     if pixels > max_pixels {
         return Err(PngIoError::DimensionsTooLarge);
     }
-    let mut frame_buffer = vec![0; reader.output_buffer_size()];
+    let size = reader
+        .output_buffer_size()
+        .ok_or(PngIoError::DimensionsTooLarge)?;
+    let mut frame_buffer = vec![0; size];
     let output = reader
         .next_frame(&mut frame_buffer)
         .map_err(PngIoError::Decode)?;
@@ -196,7 +199,7 @@ fn encode_png_writer(
     );
     for source_row in surface.pixels.chunks_exact(row_bytes) {
         row.clear();
-        for pixel in source_row.chunks_exact(4) {
+        for pixel in source_row.as_chunks::<4>().0 {
             let alpha = pixel[3];
             for channel in &pixel[..3] {
                 let channel_srgb = table[usize::from(alpha) * 256 + usize::from(*channel)];
@@ -458,7 +461,7 @@ mod tests {
             raw.info().srgb,
             Some(png::SrgbRenderingIntent::RelativeColorimetric)
         );
-        let mut encoded = vec![0; raw.output_buffer_size()];
+        let mut encoded = vec![0; raw.output_buffer_size().unwrap()];
         raw.next_frame(&mut encoded).unwrap();
         let index = (128 * 129 / 2 + 64) * 8;
         assert_eq!(

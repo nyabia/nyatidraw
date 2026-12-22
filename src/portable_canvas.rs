@@ -48,6 +48,8 @@ struct Frame {
 struct Mailbox {
     latest: Mutex<Option<Frame>>,
     backdrop: Mutex<Option<BackdropRequest>>,
+    surface_lost: AtomicBool,
+    replacement: Mutex<Option<Result<wgpu::Surface<'static>, String>>>,
     reopen: AtomicBool,
     stopped: AtomicBool,
     hidden: AtomicBool,
@@ -58,6 +60,7 @@ struct Mailbox {
 pub(crate) struct DesktopCanvasHandle(Rc<Canvas>);
 struct Canvas {
     ink: LiveInkBridge,
+    instance: wgpu::Instance,
     scroll: PenScroll,
     pending: Arc<Mailbox>,
     wake: SyncSender<()>,
@@ -176,6 +179,7 @@ impl Drop for Canvas {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        self.pending.replacement.lock().unwrap().take();
     }
 }
 
@@ -191,6 +195,7 @@ impl DesktopCanvasHandle {
         let pending = Arc::new(Mailbox::default());
         let worker = pending.clone();
         let bridge = ink.clone();
+        let ui_instance = instance.clone();
         let renderer = std::thread::Builder::new()
             .name("nyatidraw-portable-render".into())
             .spawn(move || {
@@ -207,6 +212,7 @@ impl DesktopCanvasHandle {
         let coordinates = PointerSpace::new(window);
         Ok(Self(Rc::new(Canvas {
             ink: ink.clone(),
+            instance: ui_instance,
             scroll: PenScroll::default(),
             pending,
             wake,
@@ -404,8 +410,21 @@ impl Canvas {
             size: [bounds.size.width, bounds.size.height].map(f32::from),
             scale,
         };
-        if self.visible.get() && self.placement.replace(Some(placement)) != Some(placement) {
-            self.child.borrow_mut().position(placement);
+        let replace = self.visible.get() && self.pending.surface_lost.swap(false, Ordering::AcqRel);
+        if self.visible.get()
+            && (self.placement.replace(Some(placement)) != Some(placement) || replace)
+        {
+            if replace {
+                let replacement =
+                    platform::Child::new(window, &self.instance).map(|(mut child, surface)| {
+                        child.position(placement);
+                        self.child.replace(child);
+                        surface
+                    });
+                *self.pending.replacement.lock().unwrap() = Some(replacement);
+            } else {
+                self.child.borrow_mut().position(placement);
+            }
             self.pending.hidden.store(false, Ordering::Release);
             self.ink.set_canvas_client_css_origin(Some([0., 0.]));
             self.ink.request_redraw();

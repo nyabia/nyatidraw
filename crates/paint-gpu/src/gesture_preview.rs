@@ -55,7 +55,7 @@ impl GesturePreview {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nyatidraw-gesture-pipeline-layout"),
-            bind_group_layouts: &[crate::pipeline_slot(&layout)],
+            bind_group_layouts: &[Some(&layout)],
             ..Default::default()
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -65,7 +65,7 @@ impl GesturePreview {
                 module: &shader,
                 entry_point: Some("vertex_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[crate::pipeline_slot(wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: SEGMENT_BYTES,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2],
@@ -84,9 +84,6 @@ impl GesturePreview {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            #[cfg(not(target_arch = "wasm32"))]
-            multiview: None,
-            #[cfg(target_arch = "wasm32")]
             multiview_mask: None,
             cache: None,
         });
@@ -159,7 +156,9 @@ impl GesturePreview {
         }
         let mut dimensions = [0; 16];
         for (slot, value) in dimensions[..8]
-            .chunks_exact_mut(4)
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .zip(viewport.physical_size)
         {
             slot.copy_from_slice(&(value as f32).to_ne_bytes());

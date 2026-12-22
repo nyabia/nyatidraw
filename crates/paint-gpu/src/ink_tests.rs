@@ -141,7 +141,9 @@ fn wet_alpha_lock_cannot_expand_or_erode_translucent_edges() {
         assert_eq!(pixel(&tiles, 0, 0)[3], 60);
         assert_eq!(pixel(&tiles, 1, 0), [0; 4]);
         assert!(tiles.values().all(|tile| {
-            tile.chunks_exact(4)
+            tile.as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[..3].iter().all(|&channel| channel <= p[3]))
         }));
     }
@@ -276,7 +278,12 @@ fn pencil_grain_and_fractional_coverage_do_not_shift_across_tile_edges() {
             painter.apply(&part, &[tip.to_local(x, 0)]);
             let tile = part.readback_rgba8(&gpu.device, &gpu.queue).unwrap().pixels;
             let first = usize::try_from(x).unwrap() * 4;
-            for (row, split) in pixels.chunks_exact(256 * 4).zip(tile.chunks_exact(128 * 4)) {
+            for (row, split) in pixels
+                .as_chunks::<{ 256 * 4 }>()
+                .0
+                .iter()
+                .zip(tile.as_chunks::<{ 128 * 4 }>().0)
+            {
                 assert_eq!(&row[first..][..128 * 4], split);
             }
         }

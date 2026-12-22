@@ -115,7 +115,9 @@ fn nondestructive_layer_colors_agree_across_artwork_consumers_and_stack_rules() 
                 };
                 let pixels = tile
                     .pixels()
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|pixel| {
                         apply_layer_color_effect([pixel[0], pixel[1], pixel[2], pixel[3]], effect)
                     })
@@ -477,8 +479,10 @@ fn alpha_locked_fill_gradient_and_delete_preserve_stored_silhouettes() {
             .get(key)
             .unwrap()
             .pixels()
-            .chunks_exact(4)
-            .zip(after.get(key).unwrap().pixels().chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(after.get(key).unwrap().pixels().as_chunks::<4>().0)
         {
             assert_eq!(before[3], after[3]);
             assert!(after[..3].iter().all(|value| *value <= after[3]));

@@ -355,7 +355,7 @@ fn visit_alpha(
     mut visit: impl FnMut([i32; 2], u8),
 ) {
     for (key, tile) in snapshot.iter().filter(|(key, _)| key.layer == target) {
-        for (index, pixel) in tile.pixels().chunks_exact(4).enumerate() {
+        for (index, pixel) in tile.pixels().as_chunks::<4>().0.iter().enumerate() {
             if pixel[3] != 0 {
                 // Coordinates and every target tile were preflighted above.
                 #[allow(clippy::cast_possible_truncation)]

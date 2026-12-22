@@ -1333,12 +1333,14 @@ fn brush_cannot_change_pixels_outside_the_selection() {
     let pixels = doc.export_rgba8().unwrap();
     assert!(
         pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .all(|(index, pixel)| pixel[3] == 0
                 || ((4..8).contains(&(index % 32)) && (4..8).contains(&(index / 32))))
     );
-    assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
+    assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
 }
 
 #[test]

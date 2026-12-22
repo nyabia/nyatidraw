@@ -66,7 +66,7 @@ fn white_canvas_checkpoint_keeps_paint_separate_and_active_on_reopen() {
     reopened.set_layer_visible(background, false).unwrap();
     let ink = reopened.export_rgba8().unwrap();
     assert_eq!(&ink[..4], &[0; 4]);
-    assert!(ink.chunks_exact(4).any(|pixel| pixel[3] != 0));
+    assert!(ink.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
 }
 
 #[test]

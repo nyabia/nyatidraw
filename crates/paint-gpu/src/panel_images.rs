@@ -60,6 +60,7 @@ impl Thumbnail {
             format: WORKING_TEXTURE_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
@@ -103,11 +104,14 @@ impl GpuCompositeScene {
             return Err("invalid layer crop".into());
         }
         let mut params = [0u8; 32];
-        for (dst, value) in
-            params
-                .chunks_exact_mut(4)
-                .zip([x, y, crop_width, crop_height, width, height])
-        {
+        for (dst, value) in params.as_chunks_mut::<4>().0.iter_mut().zip([
+            x,
+            y,
+            crop_width,
+            crop_height,
+            width,
+            height,
+        ]) {
             dst.copy_from_slice(&value.to_le_bytes());
         }
         self.queue.write_buffer(&target.params, 0, &params);

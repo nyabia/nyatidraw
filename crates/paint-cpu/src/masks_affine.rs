@@ -229,7 +229,9 @@ fn decode_mask(
     for (key, tile) in transformed.iter() {
         let values: Vec<_> = tile
             .pixels()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| {
                 let value = u32::from(pixel[0])
                     + (u32::from(mask.default_coverage) * (255 - u32::from(pixel[3])) + 127) / 255;

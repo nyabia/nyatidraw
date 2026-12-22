@@ -46,7 +46,7 @@ portrait.png       colocated game-ready export target
 CLI 산출물은 explicit PPM이며, desktop은 colocated alpha PNG를 별도 worker로 저장한다.
 PNG activation/Save/restart와 export 실패 복구의 실행 근거는 구현 현황 문서에 기록한다.
 
-현재 native backend는 `redb 4.2.0`을 사용한다. `redb 2.6.3`은 알파 자동 변환
+네이티브와 웹의 저장소는 [redb 5.0.1](decisions/ADR-0073-stable-dependencies.md)을 사용한다. `redb 2.6.4`는 기존 알파 파일 자동 변환
 전용 feature에만 남긴다. 이것은 장기 포맷 호환성 유지 약속이 아니다.
 
 ## 논리 객체 모델

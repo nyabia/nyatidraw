@@ -204,14 +204,15 @@ impl SelectionBinding {
     fn write_coordinates(&self, queue: &wgpu::Queue) {
         let [width, height] = self.dimensions().unwrap_or([0, 0]);
         let mut bytes = [0; 32];
-        for (slot, value) in
-            bytes[..16]
-                .chunks_exact_mut(4)
-                .zip([u32::from(self.mask.is_some()), width, height, 0])
-        {
+        for (slot, value) in bytes[..16].as_chunks_mut::<4>().0.iter_mut().zip([
+            u32::from(self.mask.is_some()),
+            width,
+            height,
+            0,
+        ]) {
             slot.copy_from_slice(&value.to_le_bytes());
         }
-        for (slot, value) in bytes[16..].chunks_exact_mut(4).zip([
+        for (slot, value) in bytes[16..].as_chunks_mut::<4>().0.iter_mut().zip([
             self.origin[0],
             self.origin[1],
             self.mask_origin()[0],

@@ -72,7 +72,7 @@ fn snapshot(clips: bool) -> TileSnapshot {
         }
         for x in -1..=1 {
             let mut bytes = vec![0; TILE_BYTE_LEN];
-            for (index, pixel) in bytes.chunks_exact_mut(4).enumerate() {
+            for (index, pixel) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let color = if layer == LayerId(1) {
                     [20, 40, 60, 255]
                 } else {
@@ -162,11 +162,12 @@ fn verify(
 
 #[allow(clippy::too_many_lines)]
 fn main() {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
-        force_fallback_adapter: false,
+        ..Default::default()
     }))
     .unwrap();
     let info = adapter.get_info();

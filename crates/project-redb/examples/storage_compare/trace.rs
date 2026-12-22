@@ -27,7 +27,7 @@ pub fn capture(path: &Path, noisy: bool) -> Result<Trace> {
     for index in 1_u16..=160 {
         let slot = usize::from(index - 1) % tiles.len();
         let mut random = u32::from(index);
-        for (offset, pixel) in tiles[slot].chunks_exact_mut(4).enumerate() {
+        for (offset, pixel) in tiles[slot].as_chunks_mut::<4>().0.iter_mut().enumerate() {
             if noisy {
                 random ^= random << 13;
                 random ^= random >> 17;

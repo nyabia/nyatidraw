@@ -46,7 +46,8 @@ fn oversized_preview_preserves_end_cancel_and_next_stroke_after_reopen() {
         verify_reopened(std::path::Path::new(&path));
         return;
     }
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .unwrap();

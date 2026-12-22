@@ -126,7 +126,7 @@ fn raw_tile(
             })?;
             let mut pixels = tile.pixels().to_vec();
             if layer.color_effect.is_some_and(|effect| effect.enabled) {
-                for pixel in pixels.chunks_exact_mut(4) {
+                for pixel in pixels.as_chunks_mut::<4>().0 {
                     let mapped = nyatidraw_tiles::color::apply_layer_color_effect(
                         [pixel[0], pixel[1], pixel[2], pixel[3]],
                         layer.color_effect,
@@ -141,7 +141,7 @@ fn raw_tile(
                     x: coordinate.x,
                     y: coordinate.y,
                 });
-                for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+                for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let value = u32::from(
                         coverage.map_or(mask.default_coverage, |tile| tile.pixels()[index]),
                     );
@@ -165,7 +165,12 @@ fn blend_tile(
     atop: bool,
 ) {
     let blend = |destination: &mut [u8], mode| {
-        for (destination, source) in destination.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+        for (destination, source) in destination
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(source.as_chunks::<4>().0)
+        {
             blend_pixel(destination, source, opacity, mode, atop);
         }
     };

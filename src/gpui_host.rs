@@ -62,23 +62,29 @@ pub(crate) fn launch() -> Result<(), String> {
             }),
             ..Default::default()
         };
-        let mut startup_error = None;
-        let opened = cx.open_window(options, |window, cx| {
+        let startup_error = launch_error.clone();
+        let opened = cx.open_window(options, move |window, cx| {
             let host = DesktopHost::new(window, cx, live_ink, legacy_heights);
             let content: gpui_kit::AnyView = match host {
                 Ok(host) => Rc::new(host).start(window, cx).into(),
                 Err(reason) => {
-                    startup_error = Some(reason);
+                    *startup_error.borrow_mut() = Some(reason);
                     cx.new(|_| gpui_kit::Empty).into()
                 }
             };
             cx.new(|cx| gpui_kit::base::Root::new(content, window, cx))
         });
-        if let Some(reason) = startup_error.or_else(|| opened.err().map(|error| error.to_string()))
-        {
-            *launch_error.borrow_mut() = Some(reason);
-            cx.quit();
-        }
+        cx.spawn(async move |cx| {
+            if let Err(error) = opened.await {
+                launch_error
+                    .borrow_mut()
+                    .get_or_insert_with(|| error.to_string());
+            }
+            if launch_error.borrow().is_some() {
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

@@ -1,5 +1,7 @@
 # ADR-0072. GPU 잉크를 그대로 저장한다
 
+> 현재 GPU와 플랫폼 라이브러리 버전은 [ADR-0073](ADR-0073-stable-dependencies.md)에서 갱신했다.
+
 **로컬 채택** · [0005의 CPU 재실행](ADR-0005-stroke-materialization.md)을 대체한다. [0068의 웹 타일 확정](ADR-0068-web-ink.md)을 데스크톱, 마스크와 물감 도구로 넓힌다.
 
 ## 이유

@@ -124,7 +124,7 @@ impl Store {
     pub fn compact(&mut self) -> Result<()> {
         match self {
             Self::Redb(db) => {
-                db.compact()?;
+                db.compact(redb::CompactionMode::Balanced)?;
             }
             Self::Sqlite(db) => db.execute_batch("VACUUM;")?,
         }

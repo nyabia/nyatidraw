@@ -7,11 +7,11 @@ const WIDTH: u32 = 37;
 const HEIGHT: u32 = 29;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
-        force_fallback_adapter: false,
+        ..Default::default()
     }))?;
     let adapter_info = adapter.get_info();
     let pixels = closed_snapshot(&adapter)?;

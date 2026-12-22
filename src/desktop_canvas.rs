@@ -1708,7 +1708,7 @@ fn current_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> 
 }
 
 pub(crate) struct CanvasSurfaceRenderer {
-    _instance: wgpu::Instance,
+    instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     // Drop the surface before releasing its composition target and COM apartment.
     composition: composition_surface::CompositionSurface,
@@ -1742,9 +1742,9 @@ impl CanvasSurfaceRenderer {
     }
 
     pub(crate) fn new(hwnd: HWND, live_ink: LiveInkBridge) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         // SAFETY: the parent destroys this HWND only after the render actor retires.
         let parent = unsafe { GetParent(hwnd) }
@@ -1754,7 +1754,7 @@ impl CanvasSurfaceRenderer {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::None,
             compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
+            ..Default::default()
         }))
         .map_err(|error| format!("request WGPU adapter: {error}"))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -1767,7 +1767,7 @@ impl CanvasSurfaceRenderer {
             .formats
             .iter()
             .copied()
-            .find(wgpu::TextureFormat::is_srgb)
+            .find(wgpu::TextureFormat::has_srgb_suffix)
             .or_else(|| capabilities.formats.first().copied())
             .ok_or("WGPU surface exposes no texture format")?;
         let info = adapter.get_info();
@@ -1792,6 +1792,7 @@ impl CanvasSurfaceRenderer {
             present_mode,
             alpha_mode,
             view_formats: Vec::new(),
+            color_space: wgpu::SurfaceColorSpace::Auto,
             desired_maximum_frame_latency: 2,
         };
         let presenter = TexturePresenter::new(&device, format);
@@ -1808,7 +1809,7 @@ impl CanvasSurfaceRenderer {
             info.backend, info.name, info.vendor, info.device, info.driver, info.driver_info,
         );
         Ok(Self {
-            _instance: instance,
+            instance,
             surface,
             composition,
             device,
@@ -1839,6 +1840,29 @@ impl CanvasSurfaceRenderer {
     fn configure_surface(&self) -> Result<(), String> {
         self.surface.configure(&self.device, &self.config);
         self.composition.commit()
+    }
+
+    fn acquire_frame(&mut self) -> Result<Option<wgpu::SurfaceTexture>, String> {
+        use wgpu::CurrentSurfaceTexture as Frame;
+
+        // Resize and window-region changes can invalidate the swap chain mid-frame.
+        let frame = match self.surface.get_current_texture() {
+            Frame::Lost => {
+                self.surface = self.composition.create_surface(&self.instance)?;
+                self.configure_surface()?;
+                self.surface.get_current_texture()
+            }
+            Frame::Outdated => {
+                self.configure_surface()?;
+                self.surface.get_current_texture()
+            }
+            frame => frame,
+        };
+        match frame {
+            Frame::Success(frame) | Frame::Suboptimal(frame) => Ok(Some(frame)),
+            Frame::Timeout | Frame::Occluded | Frame::Lost | Frame::Outdated => Ok(None),
+            Frame::Validation => Err("WGPU surface validation failed".into()),
+        }
     }
 
     fn try_resize_geometry(&mut self, geometry: Geometry) -> Result<(), String> {
@@ -1924,18 +1948,10 @@ impl CanvasSurfaceRenderer {
 
         let acquire_timing = Span::new(Stage::SurfaceAcquire);
         frame_mark(FrameMark::AcquireBegin);
-        let acquired = self.surface.get_current_texture();
+        let acquired = self.acquire_frame();
         frame_mark(FrameMark::AcquireEnd);
-        let frame = match acquired {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
-                self.configure_surface()?;
-                return Ok(());
-            }
-            Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => return Ok(()),
-            Err(wgpu::SurfaceError::OutOfMemory) => {
-                return Err("WGPU surface is out of memory".to_owned());
-            }
+        let Some(frame) = acquired? else {
+            return Ok(());
         };
         drop(acquire_timing);
         self.present_display(frame, &display);
@@ -1966,7 +1982,7 @@ impl CanvasSurfaceRenderer {
             },
         );
         self.trace_present(&frame, display);
-        frame.present();
+        self.queue.present(frame);
         self.mask_present_trace
             .after_present(&self.device, &self.live_ink);
         // Retain only a GPU handle, never a CPU readback or durable copy. The
@@ -2030,38 +2046,25 @@ impl CanvasSurfaceRenderer {
         if !self.configured {
             return Ok(());
         }
-        let Some(texture) = self.last_presented.as_ref() else {
+        let Some(texture) = self.last_presented.clone() else {
             return Ok(());
         };
-        // One bounded retry handles surface invalidation caused by native
-        // window-region changes without scheduling a continuous redraw loop.
-        let acquired = match self.surface.get_current_texture() {
-            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
-                self.configure_surface()?;
-                self.surface.get_current_texture()
-            }
-            result => result,
-        };
-        let frame = match acquired {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::OutOfMemory) => {
-                return Err("WGPU surface is out of memory".into());
-            }
-            Err(_) => return Ok(()),
+        let Some(frame) = self.acquire_frame()? else {
+            return Ok(());
         };
         let target = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         self.presenter.set_brush_cursor(&self.queue, None);
         self.presenter
-            .present(&self.device, &self.queue, texture, &target, None);
+            .present(&self.device, &self.queue, &texture, &target, None);
         self.mask_present_trace.sample_retained(
             &self.device,
             &self.queue,
             &frame.texture,
             &self.config,
         );
-        frame.present();
+        self.queue.present(frame);
         self.mask_present_trace
             .after_present(&self.device, &self.live_ink);
         Ok(())

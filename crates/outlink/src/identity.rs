@@ -81,7 +81,7 @@ fn create(directory: &Path, address: Ipv4Addr) -> Result<(), String> {
         params.use_authority_key_identifier_extension = true;
         let server_key = KeyPair::generate().map_err(|e| e.to_string())?;
         let server = params
-            .signed_by(&server_key, &root, &ca_key)
+            .signed_by(&server_key, &rcgen::Issuer::new(ca, ca_key))
             .map_err(|e| e.to_string())?;
         fs::write(staging.join("NyatiDraw.cer"), root.der()).map_err(|e| e.to_string())?;
         fs::write(staging.join("server.der"), server.der()).map_err(|e| e.to_string())?;
@@ -127,7 +127,7 @@ pub fn load(root: &Path, address: Ipv4Addr) -> Result<(ServerConfig, PathBuf, St
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(read(
         &identity.join("server.key"),
     )?));
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     roots.add(chain[1].clone()).map_err(|e| e.to_string())?;
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(

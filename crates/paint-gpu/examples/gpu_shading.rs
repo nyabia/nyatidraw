@@ -278,11 +278,12 @@ fn verify_cached_fit(device: &wgpu::Device, queue: &wgpu::Queue) -> usize {
 
 #[allow(clippy::too_many_lines)]
 fn main() {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
-        force_fallback_adapter: false,
+        ..Default::default()
     }))
     .unwrap();
     let info = adapter.get_info();
@@ -601,7 +602,7 @@ fn main() {
             .with_replacements(tiles.iter().filter(|(key, _)| key.layer == LayerId(1)).map(
                 |(key, tile)| {
                     let mut pixels = tile.pixels().to_vec();
-                    for pixel in pixels.chunks_exact_mut(4) {
+                    for pixel in pixels.as_chunks_mut::<4>().0 {
                         if pixel[3] != 0 {
                             pixel.copy_from_slice(&[64, 0, 0, 64]);
                         }

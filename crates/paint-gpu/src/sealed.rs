@@ -174,7 +174,7 @@ mod tests {
             right.after.root(),
             "same seal must produce the same immutable root"
         );
-        assert!(!left.changed_tiles.is_empty());
+        assert_ne!(left.changed_tiles, []);
         let reopened = MaterializedStroke::from_snapshot(&commit, &before, right.after).unwrap();
         assert_eq!(reopened, left);
         assert!(matches!(
@@ -260,12 +260,9 @@ mod tests {
             for (key, original) in before.iter() {
                 let actual = first.after.get(key).unwrap();
                 let (origin_x, origin_y) = key.pixel_origin();
-                for (index, (before, after)) in original
-                    .pixels()
-                    .chunks_exact(4)
-                    .zip(actual.pixels().chunks_exact(4))
-                    .enumerate()
-                {
+                let original = original.pixels().as_chunks::<4>().0;
+                let actual = actual.pixels().as_chunks::<4>().0;
+                for (index, (before, after)) in original.iter().zip(actual).enumerate() {
                     assert_eq!(
                         before[3], after[3],
                         "alpha byte must remain exact across all dabs"
@@ -375,7 +372,7 @@ mod tests {
                 }
                 if empty {
                     assert_eq!(clipped.after, before);
-                    assert!(clipped.changed_tiles.is_empty());
+                    assert_eq!(clipped.changed_tiles, []);
                 } else {
                     assert_ne!(
                         clipped.after.root(),
@@ -438,7 +435,7 @@ mod tests {
                 }
                 for (key, original) in before.iter() {
                     let after = output.after.get(key).unwrap();
-                    for (index, pixel) in after.pixels().chunks_exact(4).enumerate() {
+                    for (index, pixel) in after.pixels().as_chunks::<4>().0.iter().enumerate() {
                         assert!(pixel[..3].iter().all(|&value| value <= pixel[3]));
                         if alpha_locked {
                             assert_eq!(pixel[3], original.pixels()[index * 4 + 3]);

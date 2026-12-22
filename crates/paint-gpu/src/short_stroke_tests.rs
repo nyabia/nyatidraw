@@ -54,7 +54,7 @@ fn render(preset: BrushPreset, samples: &[StylusSample]) -> Vec<u8> {
 }
 
 fn has_ink(pixels: &[u8]) -> bool {
-    pixels.chunks_exact(4).any(|pixel| pixel[3] != 0)
+    pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0)
 }
 
 #[test]
@@ -72,7 +72,9 @@ fn artist_pencil_taps_mark_light_contact_without_ghost_ink_or_losing_tones() {
             };
             let mass = |p| {
                 render(preset, &[sample(1, center, p, PointerPhase::Begin)])
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|pixel| u32::from(pixel[3]))
                     .sum::<u32>()
             };

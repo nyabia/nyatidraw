@@ -159,7 +159,7 @@ pub fn validate_ink_tile(
     }
     let old = before.get(key).map(TileObject::pixels);
     let (ox, oy) = key.pixel_origin();
-    for (index, pixel) in bytes.chunks_exact(4).enumerate() {
+    for (index, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let alpha = pixel[3];
         if pixel[0] > alpha || pixel[1] > alpha || pixel[2] > alpha {
             return Err(invalid);

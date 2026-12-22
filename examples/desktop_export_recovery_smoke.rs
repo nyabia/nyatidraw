@@ -968,8 +968,7 @@ mod windows_probe {
         if pid == state.0
             && unsafe { IsWindowVisible(hwnd) }.as_bool()
             && usize::try_from(length)
-                .ok()
-                .is_some_and(|length| String::from_utf16_lossy(&title[..length]) == "NyatiDraw")
+                .is_ok_and(|length| String::from_utf16_lossy(&title[..length]) == "NyatiDraw")
         {
             state.1 = hwnd;
         }

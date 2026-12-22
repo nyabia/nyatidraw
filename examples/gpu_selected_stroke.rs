@@ -78,8 +78,10 @@ fn compare(
         let (origin_x, origin_y) = key.pixel_origin();
         for (index, (actual, expected)) in actual
             .pixels
-            .chunks_exact(4)
-            .zip(tile.pixels().chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(tile.pixels().as_chunks::<4>().0)
             .enumerate()
         {
             let x = origin_x + i64::try_from(index % 128)?;
@@ -231,9 +233,9 @@ fn main() -> Result<()> {
         Some("vulkan") => wgpu::Backends::VULKAN,
         _ => return Err("specify dx12 or vulkan".into()),
     };
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: backend,
-        ..Default::default()
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;

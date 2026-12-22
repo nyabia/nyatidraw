@@ -121,7 +121,7 @@ mod platform {
                 mode.c_cc[libc::VINTR] = 3;
                 mode.c_cc[libc::VMIN] = 1;
                 mode.c_cc[libc::VTIME] = 0;
-                if libc::tcsetattr(stdin, libc::TCSANOW, &mode) != 0 {
+                if libc::tcsetattr(stdin, libc::TCSANOW, &raw const mode) != 0 {
                     return Err(io::Error::last_os_error().to_string());
                 }
                 Ok(Self {
@@ -145,7 +145,7 @@ mod platform {
             // SAFETY: The descriptor is borrowed and the read buffer has
             // storage for exactly the requested byte.
             unsafe {
-                if libc::poll(&mut fd, 1, 0) < 0 {
+                if libc::poll(&raw mut fd, 1, 0) < 0 {
                     let error = io::Error::last_os_error();
                     return if error.kind() == io::ErrorKind::Interrupted {
                         Ok(false)
@@ -179,7 +179,7 @@ mod platform {
         fn drop(&mut self) {
             if let Some(original) = self.original {
                 // SAFETY: This mode was read from the same terminal.
-                unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original) };
+                unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const original) };
             }
         }
     }

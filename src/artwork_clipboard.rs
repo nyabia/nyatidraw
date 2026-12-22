@@ -152,10 +152,13 @@ impl ArtworkClipboard for MemoryClipboard {
     }
 }
 
-const HEADER: &[u8; 8] = b"NTDRCLP1";
-const HEADER_BYTES: usize = 24;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
+#[cfg(any(windows, test))]
+const HEADER: &[u8; 8] = b"NTDRCLP1";
+#[cfg(any(windows, test))]
+const HEADER_BYTES: usize = 24;
 
+#[cfg(any(windows, test))]
 fn encode_exact(fragment: &RasterFragment) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(HEADER_BYTES + fragment.pixels().len());
     bytes.extend_from_slice(HEADER);
@@ -169,6 +172,7 @@ fn encode_exact(fragment: &RasterFragment) -> Vec<u8> {
     bytes
 }
 
+#[cfg(any(windows, test))]
 fn decode_exact(bytes: &[u8]) -> Result<RasterFragment, String> {
     if bytes.len() < HEADER_BYTES || &bytes[..8] != HEADER || bytes.len() > MAX_BYTES {
         return Err("잘못된 NyatiDraw 클립보드 데이터입니다.".into());

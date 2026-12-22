@@ -595,55 +595,58 @@ pub fn run() -> Result<(), JsValue> {
             editor: editor.clone(),
             pen_scroll: PenScroll::default(),
         });
-        match gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| EditorView::new(host.clone(), window, cx))
-        }) {
-            Ok((window_handle, view)) => {
-                let host_toolbar = Closure::<dyn Fn(String)>::new(|command: String| {
-                    host_toolbar_action(&command);
-                });
-                install_host_toolbar(host_toolbar.as_ref().unchecked_ref());
-                let scroll = host.pen_scroll.clone();
-                let scroll_view = view.downgrade();
-                let pen_scroll = Closure::<PenScrollRoute>::new(move |phase, id, x, y| {
-                    let at = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
-                    let result = match phase {
-                        0 => return u8::from(scroll.begin(id, at)),
-                        1 => scroll.update(id, at),
-                        2 => scroll.end(id, at),
-                        _ => return u8::from(scroll.cancel(id)),
-                    };
-                    match result {
-                        PenScrollResult::Pass => 0,
-                        PenScrollResult::Consumed => 1,
-                        PenScrollResult::Scrolled => {
-                            APPLICATION.with_borrow(|app| {
-                                if let Some(app) = app {
-                                    app.update(|cx| {
-                                        let _ = scroll_view.update(cx, |_, cx| cx.notify());
-                                    });
-                                }
-                            });
-                            1
-                        }
-                        PenScrollResult::Tap => 2,
+        let window_host = host.clone();
+        let opened = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+            cx.new(|cx| EditorView::new(window_host, window, cx))
+        });
+        spawn_local(async move {
+            let (window_handle, view) = match opened.await {
+                Ok(window) => window,
+                Err(error) => return startup_error(&error.to_string()),
+            };
+            let host_toolbar = Closure::<dyn Fn(String)>::new(|command: String| {
+                host_toolbar_action(&command);
+            });
+            install_host_toolbar(host_toolbar.as_ref().unchecked_ref());
+            let scroll = host.pen_scroll.clone();
+            let scroll_view = view.downgrade();
+            let pen_scroll = Closure::<PenScrollRoute>::new(move |phase, id, x, y| {
+                let at = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+                let result = match phase {
+                    0 => return u8::from(scroll.begin(id, at)),
+                    1 => scroll.update(id, at),
+                    2 => scroll.end(id, at),
+                    _ => return u8::from(scroll.cancel(id)),
+                };
+                match result {
+                    PenScrollResult::Pass => 0,
+                    PenScrollResult::Consumed => 1,
+                    PenScrollResult::Scrolled => {
+                        APPLICATION.with_borrow(|app| {
+                            if let Some(app) = app {
+                                app.update(|cx| {
+                                    let _ = scroll_view.update(cx, |_, cx| cx.notify());
+                                });
+                            }
+                        });
+                        1
                     }
+                    PenScrollResult::Tap => 2,
+                }
+            });
+            install_pen_scroll(pen_scroll.as_ref());
+            EDITOR.with_borrow_mut(|state| {
+                *state = Some(WebSession {
+                    host,
+                    view,
+                    window: window_handle,
+                    _host_toolbar: host_toolbar,
+                    _pen_scroll: pen_scroll,
                 });
-                install_pen_scroll(pen_scroll.as_ref());
-                EDITOR.with_borrow_mut(|state| {
-                    *state = Some(WebSession {
-                        host,
-                        view,
-                        window: window_handle,
-                        _host_toolbar: host_toolbar,
-                        _pen_scroll: pen_scroll,
-                    });
-                });
-                schedule_refresh();
-                spawn_local(async move { Box::pin(editor.initialize()).await });
-            }
-            Err(error) => startup_error(&error.to_string()),
-        }
+            });
+            schedule_refresh();
+            Box::pin(editor.initialize()).await;
+        });
     });
     APPLICATION.with_borrow_mut(|app| *app = Some(handle));
     Ok(())

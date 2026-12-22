@@ -31,7 +31,7 @@ impl Barcode {
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             }),
         )
@@ -57,6 +57,7 @@ impl Barcode {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&self.0);
         pass.set_scissor_rect(4, 4, 60, 12);

@@ -290,7 +290,7 @@ fn verify_selection(project: &Path, stage: u128, nodes: usize) -> Result<()> {
         let mut changed_alpha = 0;
         for (key, tile) in reopened.current_tiles().iter() {
             let old = batch.before.get(key);
-            for (index, pixel) in tile.pixels().chunks_exact(4).enumerate() {
+            for (index, pixel) in tile.pixels().as_chunks::<4>().0.iter().enumerate() {
                 let old_alpha = old.map_or(0, |tile| tile.pixels()[index * 4 + 3]);
                 if (eraser && pixel[3] > old_alpha) || (!eraser && pixel[3] < old_alpha) {
                     return Err("native stroke changed alpha in the wrong direction".into());
@@ -319,7 +319,12 @@ fn verify_selection(project: &Path, stage: u128, nodes: usize) -> Result<()> {
             .get(key)
             .map_or_else(|| vec![0; TILE_BYTE_LEN], |tile| tile.pixels().to_vec());
         let (origin_x, origin_y) = key.pixel_origin();
-        for (index, (old, current)) in old.chunks_exact(4).zip(current.chunks_exact(4)).enumerate()
+        for (index, (old, current)) in old
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(current.as_chunks::<4>().0)
+            .enumerate()
         {
             let x = origin_x + i64::try_from(index % 128)?;
             let y = origin_y + i64::try_from(index / 128)?;

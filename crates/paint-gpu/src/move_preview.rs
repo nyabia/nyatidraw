@@ -76,6 +76,7 @@ impl Pipeline {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let mask_view = mask.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
@@ -127,9 +128,6 @@ fn pack<'a>(
     });
     let mut addresses = BTreeMap::new();
     {
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut mapped = buffer.slice(..).get_mapped_range_mut();
-        #[cfg(target_arch = "wasm32")]
         let mut mapped = buffer
             .slice(..)
             .get_mapped_range_mut()
@@ -138,9 +136,6 @@ fn pack<'a>(
         for (coordinate, bytes) in tiles {
             let start = u32::try_from(offset / 4).map_err(|_| "move offset overflow")?;
             addresses.insert([coordinate.x, coordinate.y], start);
-            #[cfg(not(target_arch = "wasm32"))]
-            mapped[offset..offset + bytes.len()].copy_from_slice(bytes);
-            #[cfg(target_arch = "wasm32")]
             mapped
                 .slice(offset..offset + bytes.len())
                 .copy_from_slice(bytes);
@@ -191,7 +186,7 @@ impl Preview {
                 .chain(sources.map(mask))
                 .map(u32::to_le_bytes),
         );
-        for (chunk, word) in bytes.chunks_exact_mut(4).zip(words) {
+        for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             chunk.copy_from_slice(&word);
         }
         bytes

@@ -166,7 +166,7 @@ fn pixel(scene: &GpuCompositeScene, p: [i32; 2]) -> [u8; 4] {
 fn assert_display(scene: &GpuCompositeScene, expected: &TileSnapshot, delta: u8) -> Vec<u8> {
     let display = scene.readback_display().unwrap().unwrap();
     let width = usize::try_from(display.width).unwrap();
-    for (at, actual) in display.pixels.chunks_exact(4).enumerate() {
+    for (at, actual) in display.pixels.as_chunks::<4>().0.iter().enumerate() {
         let [x, y] = [
             i32::try_from(at % width).unwrap() - 32,
             i32::try_from(at / width).unwrap() - 24,
@@ -182,7 +182,7 @@ fn assert_display(scene: &GpuCompositeScene, expected: &TileSnapshot, delta: u8)
         let outside_x = (-x).max(x - 277);
         let outside_y = (-y).max(y - 111);
         if (1..=2).contains(&outside_x.max(outside_y)) {
-            assert_eq!(actual, [0, 0, 0, 255], "viewport page border at {x},{y}");
+            assert_eq!(*actual, [0, 0, 0, 255], "viewport page border at {x},{y}");
             continue;
         }
         let background = match outside_x.max(outside_y) {
@@ -205,7 +205,8 @@ fn assert_display(scene: &GpuCompositeScene, expected: &TileSnapshot, delta: u8)
 #[test]
 fn affine_preview_matches_committable_artwork_and_restores_cached_stack() {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions::default())
             .await
@@ -308,7 +309,8 @@ fn dragging_selected_artwork_cannot_change_signed_pixels_or_linked_mask_on_relea
     use nyatidraw_paint_gpu::GpuSelectionMask;
     use nyatidraw_tiles::{COVERAGE_TILE_BYTE_LEN, CoverageTileKey};
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions::default())
             .await

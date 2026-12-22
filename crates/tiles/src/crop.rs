@@ -20,8 +20,8 @@ impl TileObject {
 
     fn scan_alpha(&self, [width, height]: [u32; 2]) -> Option<[u32; 4]> {
         let mut bounds = [width, height, 0, 0];
-        for (y, row) in (0..height).zip(self.pixels().chunks_exact(TILE_EDGE_USIZE * 4)) {
-            let mut pixels = row[..width as usize * 4].chunks_exact(4);
+        for (y, row) in (0..height).zip(self.pixels().as_chunks::<{ TILE_EDGE_USIZE * 4 }>().0) {
+            let mut pixels = row[..width as usize * 4].as_chunks::<4>().0.iter();
             let Some(first) = pixels.clone().position(|p| p[3] != 0) else {
                 continue;
             };

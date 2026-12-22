@@ -289,7 +289,7 @@ impl Pose {
 }
 
 fn write_words(bytes: &mut [u8], words: impl IntoIterator<Item = [u8; 4]>) {
-    for (out, word) in bytes.chunks_exact_mut(4).zip(words) {
+    for (out, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
         out.copy_from_slice(&word);
     }
 }
@@ -334,10 +334,7 @@ impl AffinePipeline {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nyatidraw-affine-raster-layout"),
-            bind_group_layouts: &[
-                crate::pipeline_slot(original_layout),
-                crate::pipeline_slot(&layout),
-            ],
+            bind_group_layouts: &[Some(original_layout), Some(&layout)],
             ..Default::default()
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -363,9 +360,6 @@ impl AffinePipeline {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             cache: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            multiview: None,
-            #[cfg(target_arch = "wasm32")]
             multiview_mask: None,
         });
         Self { pipeline, layout }
@@ -800,6 +794,7 @@ fn source_texture(
         format,
         usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 

@@ -8,7 +8,7 @@ use crate::{
 use std::sync::atomic::Ordering;
 
 pub(super) struct Output {
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     presenter: TexturePresenter,
     picker: Option<PickerOverlay>,
     config: wgpu::SurfaceConfiguration,
@@ -25,7 +25,7 @@ impl Output {
             .get_default_config(adapter, 0, 0)
             .ok_or("캔버스를 표시할 수 있는 GPU가 없습니다.")?;
         let caps = surface.get_capabilities(adapter);
-        if let Some(format) = caps.formats.iter().find(|f| f.is_srgb()) {
+        if let Some(format) = caps.formats.iter().find(|f| f.has_srgb_suffix()) {
             config.format = *format;
         }
         if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
@@ -34,7 +34,7 @@ impl Output {
         config.desired_maximum_frame_latency = 1;
         Ok(Self {
             presenter: TexturePresenter::new(device, config.format),
-            surface,
+            surface: Some(surface),
             picker: None,
             config,
             backdrop: Backdrop::default(),
@@ -74,32 +74,49 @@ impl Output {
         scale: f64,
     ) -> Result<bool, String> {
         use crate::performance::{FrameMark, Span, Stage, frame_mark};
+        use wgpu::CurrentSurfaceTexture as Frame;
+        let replacing = self.surface.is_none();
+        let surface = if let Some(surface) = &self.surface {
+            surface
+        } else {
+            let Some(replacement) = mailbox.replacement.lock().unwrap().take() else {
+                return Ok(false);
+            };
+            self.config.width = 0;
+            self.surface.insert(replacement?)
+        };
         let size = display.texture.size();
         if size.width != self.config.width || size.height != self.config.height {
             self.config.width = size.width;
             self.config.height = size.height;
-            self.surface.configure(device, &self.config);
+            surface.configure(device, &self.config);
         }
         let acquire = Span::new(Stage::SurfaceAcquire);
         frame_mark(FrameMark::AcquireBegin);
-        let result = self.surface.get_current_texture();
+        let result = surface.get_current_texture();
         frame_mark(FrameMark::AcquireEnd);
         drop(acquire);
         let frame = match result {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::OutOfMemory) => {
-                return Err("GPU 표시 메모리가 부족합니다.".into());
+            Frame::Success(frame) | Frame::Suboptimal(frame) => frame,
+            Frame::Lost if replacing => return Err("GPU 표시 화면을 복구할 수 없습니다.".into()),
+            Frame::Lost => {
+                // Release the surface before the UI thread replaces its native child.
+                self.surface = None;
+                mailbox.surface_lost.store(true, Ordering::Release);
+                ink.notify_ui();
+                return Ok(false);
             }
-            Err(reason) => {
-                if matches!(
-                    reason,
-                    wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated
-                ) {
-                    self.config.width = 0;
-                }
+            Frame::Outdated => {
+                self.config.width = 0;
                 ink.request_redraw();
                 return Ok(false);
             }
+            Frame::Timeout => {
+                ink.request_redraw();
+                return Ok(false);
+            }
+            Frame::Occluded => return Ok(false),
+            Frame::Validation => return Err("GPU 표시 화면의 설정이 잘못되었습니다.".into()),
         };
         let present = Span::new(Stage::SurfacePresent);
         frame_mark(FrameMark::PresentBegin);
@@ -127,7 +144,7 @@ impl Output {
         {
             return Ok(false);
         }
-        frame.present();
+        queue.present(frame);
         drop(guard);
         frame_mark(FrameMark::PresentEnd);
         drop(present);

@@ -59,7 +59,7 @@ fn encode(project: &WebProject, looping: bool) -> Result<Vec<u8>, String> {
                 canvas,
             )
             .map_err(|error| error.to_string())?;
-            for pixel in page.pixels.chunks_exact_mut(4) {
+            for pixel in page.pixels.as_chunks_mut::<4>().0 {
                 let rgba = [pixel[0], pixel[1], pixel[2], pixel[3]];
                 pixel.copy_from_slice(&linear_premultiplied_to_srgb8(rgba).unwrap_or([0; 4]));
             }

@@ -359,8 +359,10 @@ fn assert_alpha_locked_artwork(before: &TileSnapshot, actual: &TileSnapshot) {
         let actual = actual.get(key).unwrap();
         for (index, (original, actual)) in original
             .pixels()
-            .chunks_exact(4)
-            .zip(actual.pixels().chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(actual.pixels().as_chunks::<4>().0)
             .enumerate()
         {
             let x = index % 128;

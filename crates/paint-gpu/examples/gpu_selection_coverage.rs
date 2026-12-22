@@ -9,7 +9,8 @@ fn error(value: impl std::fmt::Debug) -> std::io::Error {
 
 #[allow(clippy::too_many_lines)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
@@ -89,9 +90,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     baseline.readback_rgba8(&device, &queue).map_err(error)?;
                 let mut changed = [0usize; 3];
                 for (index, ((old, new), full)) in before
-                    .chunks_exact(4)
-                    .zip(actual.pixels.chunks_exact(4))
-                    .zip(unselected_readback.pixels.chunks_exact(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(actual.pixels.as_chunks::<4>().0)
+                    .zip(unselected_readback.pixels.as_chunks::<4>().0)
                     .enumerate()
                 {
                     let selected = mask

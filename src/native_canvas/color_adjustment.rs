@@ -356,11 +356,12 @@ mod tests {
             flat_fill_gpu_acceptance::{actual_pixels, compare_gpu, display_pixel, settle},
         };
         use nyatidraw_api::{HistoryCommand, ProjectCommand};
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
-            force_fallback_adapter: false,
+            ..Default::default()
         }))
         .expect("explicit color acceptance requires a GPU adapter");
         let info = adapter.get_info();

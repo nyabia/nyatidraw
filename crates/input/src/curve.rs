@@ -571,7 +571,7 @@ mod tests {
         for phase in [PointerPhase::Cancel, PointerPhase::End] {
             let mut path = StrokePath::new(100);
             path.process(begin).unwrap();
-            assert!(path.process(pending).unwrap().as_slice().is_empty());
+            assert_eq!(path.process(pending).unwrap().as_slice(), []);
             assert_eq!(path.last_input(), Some(pending));
             let output = path.process(sample(3, phase, 1.0, 0.0)).unwrap();
             if phase == PointerPhase::Cancel {

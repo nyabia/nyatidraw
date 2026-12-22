@@ -174,14 +174,6 @@ impl EditorView {
     }
 }
 
-impl IntoElement for TouchGeometry {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for TouchGeometry {
     type RequestLayoutState = ();
     type PrepaintState = ();

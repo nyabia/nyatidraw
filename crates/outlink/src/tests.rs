@@ -18,7 +18,7 @@ fn send(
         .add(rustls::pki_types::CertificateDer::from(root))
         .unwrap();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -56,7 +56,7 @@ fn send(
         if line == "\r\n" {
             break;
         }
-        assert!(!line.is_empty());
+        assert_ne!(line, "");
         if let Some(value) = line.strip_prefix("Content-Length: ") {
             length = Some(value.trim().parse::<usize>().unwrap());
         }

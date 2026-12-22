@@ -1,5 +1,7 @@
 # ADR-0049: redb 4 and temporary alpha conversion
 
+> 현재 저장 엔진과 파일 잠금 버전은 [ADR-0073](ADR-0073-stable-dependencies.md)에서 갱신했다.
+
 ## Status
 
 Implemented in the actual `ProjectDb` adapter and compiled through the desktop

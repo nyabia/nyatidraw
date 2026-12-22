@@ -71,7 +71,9 @@ impl WebDocument {
             }
             if tile
                 .pixels()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|pixel| pixel[..3].iter().any(|c| *c > pixel[3]))
             {
                 return Err(WebError::InvalidPixels);

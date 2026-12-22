@@ -396,7 +396,7 @@ fn ppm_bytes(flattened: &FlattenedRgba8) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::with_capacity(pixel_bytes.saturating_add(32));
     write!(bytes, "P6\n{} {}\n255\n", flattened.width, flattened.height)
         .map_err(|error| format!("format PPM header: {error}"))?;
-    for rgba in flattened.pixels.chunks_exact(4) {
+    for rgba in flattened.pixels.as_chunks::<4>().0 {
         bytes.extend_from_slice(&rgba[..3]);
     }
     Ok(bytes)

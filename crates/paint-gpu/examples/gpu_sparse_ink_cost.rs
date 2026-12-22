@@ -14,7 +14,8 @@ type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 const INK: LayerId = LayerId(1);
 
 fn main() -> Result<()> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
@@ -47,7 +48,7 @@ fn measure(device: &wgpu::Device, queue: &wgpu::Queue, side: i32) -> Result<()> 
                 y: -y,
             };
             let color = [u8::try_from(11 * x)?, 47, u8::try_from(13 * y)?, 128];
-            for pixel in pixels.chunks_exact_mut(4) {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
                 pixel.copy_from_slice(&color);
             }
             scene.upload_closed_tile(key, &pixels).map_err(err)?;
@@ -94,7 +95,7 @@ fn measure(device: &wgpu::Device, queue: &wgpu::Queue, side: i32) -> Result<()> 
             .apply_live_dabs(&mut painter, token, &dabs)
             .map_err(err)?;
         scene.render_viewport(viewport).map_err(err)?;
-        device.poll(wgpu::PollType::Wait)?;
+        device.poll(wgpu::PollType::wait_indefinitely())?;
         if frame >= 4 {
             times.push(start.elapsed().as_micros());
         }

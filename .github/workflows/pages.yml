@@ -43,11 +43,11 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: main
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: npm
@@ -55,13 +55,12 @@ jobs:
       - name: Install documentation dependencies
         working-directory: site-docs
         run: npm ci --no-fund
-      - name: Install project Rust and WebAssembly target
+      - name: Install stable Rust and WebAssembly target
         run: |
-          $version = (Select-String '^channel = "([^"]+)"' rust-toolchain.toml).Matches.Groups[1].Value
-          rustup toolchain install $version --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+          rustup toolchain install stable --no-self-update --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --version
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: web-pages
           cache-on-failure: false
@@ -97,11 +96,7 @@ jobs:
       - name: Browser artwork and recovery core tests
         run: cargo test -p nyatidraw-brush -p nyatidraw-paint-cpu -p nyatidraw-project -p nyatidraw-web-core -p nyatidraw-project-web --locked
       - name: WebAssembly Clippy
-        run: cargo clippy -p nyatidraw-web -p nyatidraw-web-worker --target wasm32-unknown-unknown --locked -- -D warnings
-      - name: Install GPUI WebAssembly toolchain
-        run: rustup toolchain install nightly-2026-06-09 --profile minimal --target wasm32-unknown-unknown --component clippy
-      - name: Check shared GPUI browser application
-        run: cargo +nightly-2026-06-09 clippy -p nyatidraw-gpui-web --target wasm32-unknown-unknown --locked -- -D warnings
+        run: cargo clippy -p nyatidraw-web -p nyatidraw-web-worker -p nyatidraw-gpui-web --target wasm32-unknown-unknown --locked -- -D warnings
       - name: Build web editor
         run: ./tools/build-web.ps1
       - name: Assemble website and verified web output
@@ -115,7 +110,7 @@ jobs:
             $text = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($asset.FullName))
             if ($text -match $privatePath) { throw "Private source path found in public asset: $($asset.Name)" }
           }
-      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: target/site
   deploy:
@@ -130,7 +125,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - name: Deploy
         id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -46,6 +46,7 @@ fn main() {
         for path in [
             "Cargo.toml",
             "Cargo.lock",
+            "rust-toolchain.toml",
             "web",
             "web-integration",
             "crates",
@@ -56,14 +57,8 @@ fn main() {
         println!("cargo:rerun-if-env-changed=CC_wasm32_unknown_unknown");
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let bundle = tempfile::tempdir_in(&out).unwrap();
-        nyatidraw_web_bundle::build(
-            root,
-            &out.join("web-target"),
-            bundle.path(),
-            nyatidraw_web_bundle::TOOLCHAIN,
-            true,
-        )
-        .expect("could not build the embedded Outlink editor");
+        nyatidraw_web_bundle::build(root, &out.join("web-target"), bundle.path(), true)
+            .expect("could not build the embedded Outlink editor");
         include_editor(bundle.path(), bundle.path(), &mut code);
     }
     code.push(']');

@@ -7,13 +7,13 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $sourceExecutable = Join-Path $repositoryRoot 'target/release/nyatidraw.exe'
-$toolRoot = Join-Path $repositoryRoot '.nyatidraw/toolchains/vpk-1.2.0'
-$archive = Join-Path $repositoryRoot 'target/vpk-1.2.0.zip'
+$toolRoot = Join-Path $repositoryRoot '.nyatidraw/toolchains/vpk-1.2.161'
+$archive = Join-Path $repositoryRoot 'target/vpk-1.2.161.zip'
 $tool = Join-Path $toolRoot 'tools/net8.0/any/vpk.dll'
 if (-not (Test-Path $tool)) {
     New-Item -ItemType Directory -Force $toolRoot | Out-Null
-    Invoke-WebRequest 'https://github.com/velopack/velopack/releases/download/1.2.0/vpk.1.2.0.nupkg' -OutFile $archive
-    if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3e458a676be46d1122e522312db18411f36ea8c70e586f81a676695d43f89dbc') {
+    Invoke-WebRequest 'https://github.com/velopack/velopack/releases/download/1.2.161/vpk.1.2.161.nupkg' -OutFile $archive
+    if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '2b56ce117f803fc70c103cb423bd040e395e40370f6ff6e10818e9ff9c26a323') {
         throw 'Velopack archive checksum mismatch.'
     }
     Expand-Archive -LiteralPath $archive -DestinationPath $toolRoot -Force
@@ -55,7 +55,7 @@ foreach ($name in @('LICENSE-MIT', 'LICENSE-APACHE')) {
     Copy-Item -LiteralPath (Join-Path $repositoryRoot $name) -Destination $stage
 }
 $versionText = (Get-Item -LiteralPath $tool).VersionInfo.ProductVersion
-if ($versionText -notmatch '^1\.2\.0(?:\+|$)') { throw 'Expected Velopack packager 1.2.0.' }
+if ($versionText -notmatch '^1\.2\.161(?:\+|$)') { throw 'Expected Velopack packager 1.2.161.' }
 # Installed NyatiDraw copies use this feed name. Never reuse the legacy NyatiDraw.Alpha feed.
 & $Dotnet $tool pack --packId NyatiDraw --packVersion $Version --packDir $stage --mainExe nyatidraw.exe --packTitle NyatiDraw --packAuthors nyabia --channel nyatidraw-alpha --runtime win-x64 --delta None --shortcuts StartMenuRoot --icon (Join-Path $repositoryRoot 'assets/nyatidraw.ico') --outputDir $output
 if ($LASTEXITCODE -ne 0) { throw 'Installer packaging failed.' }

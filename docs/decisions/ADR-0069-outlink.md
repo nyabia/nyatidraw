@@ -1,5 +1,7 @@
 # ADR 0069 · Outlink 단일 편집자와 파일 소유권
 
+> 현재 TLS와 QR 코드 라이브러리 버전은 [ADR-0073](ADR-0073-stable-dependencies.md)에서 갱신했다.
+
 빌드와 명령줄 구성은 [ADR-0071](ADR-0071-one-executable.md)에서 변경했다. 연결과 저장의 소유권 규칙은 유지한다.
 
 ## 결정

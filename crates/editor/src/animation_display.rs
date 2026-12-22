@@ -131,8 +131,10 @@ fn add_onions(
             let context = flatten_ghost(tiles, source.root(), plan.context, canvas)?;
             for (pixel, stable) in surface
                 .pixels
-                .chunks_exact_mut(4)
-                .zip(context.pixels.chunks_exact(4))
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(context.pixels.as_chunks::<4>().0)
             {
                 if pixel == stable {
                     pixel[3] = 0;

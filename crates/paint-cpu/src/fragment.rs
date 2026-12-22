@@ -20,7 +20,9 @@ impl RasterFragment {
         let length = Self::byte_len(origin, size)?;
         if pixels.len() != length
             || pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|c| c[..3].iter().any(|v| *v > c[3]))
         {
             return Err(EditError::InvalidPaint);

@@ -67,7 +67,7 @@ impl Child {
         // Canvas joins the render thread before dropping its owned child and display connection.
         let surface = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle,
+                raw_display_handle: Some(raw_display_handle),
                 raw_window_handle,
             })
         }?;

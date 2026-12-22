@@ -186,7 +186,7 @@ impl Link {
                 }
                 last = None;
             }
-            let status = server.as_ref().map(OutlinkServer::poll).unwrap_or_default();
+            let status = server.as_ref().map_or_default(OutlinkServer::poll);
             if status.finished {
                 break;
             }

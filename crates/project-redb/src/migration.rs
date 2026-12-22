@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use super::{COMPRESSED_TILE_SCHEMA_FLAG, Envelope, ProjectDb, ProjectOpenError, root_codec};
 
@@ -266,7 +266,7 @@ fn rebuild_storage(source: &redb::Database, target: &Path) -> Result<(), String>
             meta.insert(STORAGE_REVISION, 2)?;
         }
         write.commit()?;
-        output.compact()?;
+        output.compact(redb::CompactionMode::Balanced)?;
         Ok(())
     })();
     result.map_err(|e| e.to_string())

@@ -779,8 +779,7 @@ mod windows_probe {
         let mut title = [0_u16; 128];
         let length = unsafe { GetWindowTextW(hwnd, &mut title) };
         if usize::try_from(length)
-            .ok()
-            .is_some_and(|n| String::from_utf16_lossy(&title[..n]) == "NyatiDraw")
+            .is_ok_and(|n| String::from_utf16_lossy(&title[..n]) == "NyatiDraw")
         {
             state.1 = hwnd;
             return BOOL(0);

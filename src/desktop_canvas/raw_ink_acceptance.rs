@@ -75,7 +75,8 @@ fn zoomed_raw_mouse_staircase_is_reduced_in_reopened_pixels() {
 fn draw_scratch_stroke() {
     let bridge = LiveInkBridge::with_capacity(128, nyatidraw_api::LayerId(1));
     let mut canvas = SharedGpuCanvas::new(bridge.clone());
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .unwrap();

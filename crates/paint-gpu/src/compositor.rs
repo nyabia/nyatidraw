@@ -60,11 +60,9 @@ const MAX_PRESENTATION_MIP_BYTES: u64 = 256 * 1024 * 1024;
 
 fn storage_buffer_limit(device: &wgpu::Device) -> u64 {
     let limits = device.limits();
-    let binding = limits.max_storage_buffer_binding_size;
-    // Native wgpu 26 reports u32, WebGPU 30 reports u64.
-    #[cfg(not(target_arch = "wasm32"))]
-    let binding = u64::from(binding);
-    limits.max_buffer_size.min(binding)
+    limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -228,6 +226,7 @@ impl SparseAtlas {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 
@@ -3253,10 +3252,10 @@ fn create_composite_pipeline(
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("nayati-composite-pipeline-layout"),
         bind_group_layouts: &[
-            crate::pipeline_slot(source_layout),
-            crate::pipeline_slot(source_layout),
-            crate::pipeline_slot(opacity_layout),
-            crate::pipeline_slot(color_transfer_layout),
+            Some(source_layout),
+            Some(source_layout),
+            Some(opacity_layout),
+            Some(color_transfer_layout),
         ],
         ..Default::default()
     });
@@ -3282,9 +3281,6 @@ fn create_composite_pipeline(
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
-        #[cfg(not(target_arch = "wasm32"))]
-        multiview: None,
-        #[cfg(target_arch = "wasm32")]
         multiview_mask: None,
         cache: None,
     })
@@ -3319,9 +3315,6 @@ fn create_viewport_binding(
         label: Some("nayati-viewport-sampler"),
         mag_filter: wgpu::FilterMode::Nearest,
         min_filter: wgpu::FilterMode::Linear,
-        #[cfg(not(target_arch = "wasm32"))]
-        mipmap_filter: wgpu::FilterMode::Linear,
-        #[cfg(target_arch = "wasm32")]
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
         address_mode_u: wgpu::AddressMode::ClampToEdge,
         address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -3356,10 +3349,7 @@ fn create_viewport_pipeline(
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("nayati-viewport-pipeline-layout"),
-        bind_group_layouts: &[
-            crate::pipeline_slot(source_layout),
-            crate::pipeline_slot(viewport_layout),
-        ],
+        bind_group_layouts: &[Some(source_layout), Some(viewport_layout)],
         ..Default::default()
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3384,9 +3374,6 @@ fn create_viewport_pipeline(
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
-        #[cfg(not(target_arch = "wasm32"))]
-        multiview: None,
-        #[cfg(target_arch = "wasm32")]
         multiview_mask: None,
         cache: None,
     })
@@ -3426,7 +3413,7 @@ fn create_tile_pipeline<const N: usize>(
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &layouts.map(crate::pipeline_slot),
+        bind_group_layouts: &layouts.map(Some),
         ..Default::default()
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3447,9 +3434,6 @@ fn create_tile_pipeline<const N: usize>(
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets,
         }),
-        #[cfg(not(target_arch = "wasm32"))]
-        multiview: None,
-        #[cfg(target_arch = "wasm32")]
         multiview_mask: None,
         cache: None,
     })
@@ -3509,6 +3493,7 @@ fn create_presentation_texture(
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor {
         mip_level_count: Some(1),

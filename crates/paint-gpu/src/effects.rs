@@ -266,10 +266,7 @@ impl Pipelines {
         });
         let pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nyatidraw-effect-pipeline"),
-            bind_group_layouts: &[
-                crate::pipeline_slot(&layout),
-                crate::pipeline_slot(selection),
-            ],
+            bind_group_layouts: &[Some(&layout), Some(selection)],
             ..Default::default()
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

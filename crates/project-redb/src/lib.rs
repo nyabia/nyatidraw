@@ -160,8 +160,14 @@ impl ProjectDb {
     /// # Errors
     /// Rejects missing/invalid files and containers requiring a writer's recovery.
     pub fn open_read_only(path: &Path) -> Result<Self, ProjectOpenError> {
-        let db = redb::ReadOnlyDatabase::open(path).map_err(|error| ProjectOpenError::Io {
-            path: path.to_owned(), message: format!("read-only project open: {error}; reopen in the editor if recovery or migration is needed"),
+        let db = locked_file::open_read_only(path).map_err(|error| match error {
+            DatabaseError::DatabaseAlreadyOpen => ProjectOpenError::Locked { path: path.into() },
+            _ => ProjectOpenError::Io {
+                path: path.into(),
+                message: format!(
+                    "read-only project open: {error}; reopen in the editor if recovery or migration is needed"
+                ),
+            },
         })?;
         let project = Self {
             db: ProjectDatabase::Validation(db),
@@ -215,7 +221,7 @@ impl ProjectDb {
                 .transpose()
                 .map_err(|error| locked_file::io_error(path, &error))?;
             if mode == OpenMode::OpenExisting {
-                match redb::ReadOnlyDatabase::open(path) {
+                match locked_file::open_read_only(path) {
                     Ok(db) => {
                         let check = Self {
                             db: ProjectDatabase::Validation(db),
@@ -279,10 +285,11 @@ impl ProjectDb {
                 // redb can otherwise retain a ~1MiB first-transaction allocation.
                 // Never run this on ordinary Save/Open/Close of existing artwork.
                 if let ProjectDatabase::Writable(db) = &mut this.db {
-                    db.compact().map_err(|error| ProjectOpenError::Io {
-                        path: path.to_owned(),
-                        message: error.to_string(),
-                    })?;
+                    db.compact(redb::CompactionMode::Balanced)
+                        .map_err(|error| ProjectOpenError::Io {
+                            path: path.to_owned(),
+                            message: error.to_string(),
+                        })?;
                 }
                 return Ok((this, file, Some(prepared)));
             }
@@ -2322,13 +2329,15 @@ mod tests {
                 assert!(
                     original
                         .pixels()
-                        .chunks_exact(4)
-                        .zip(after.pixels().chunks_exact(4))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(after.pixels().as_chunks::<4>().0)
                         .all(|(a, b)| a[3] == b[3]),
                     "durable recoloring must retain every alpha byte"
                 );
             }
-            assert!(!batch.materialized.changed_tiles.is_empty());
+            assert_ne!(batch.materialized.changed_tiles, []);
             durable = Some(batch);
         }
         let batch = durable.unwrap();
@@ -3486,15 +3495,15 @@ mod tests {
             }
             assert!(decode_stroke_commit(&bad, &template.before).is_err());
         }
-        assert!(!batch.materialized.changed_tiles.is_empty());
+        assert_ne!(batch.materialized.changed_tiles, []);
         for (key, tile) in batch.materialized.after.iter() {
             let (ox, oy) = key.pixel_origin();
-            for (index, pixel) in tile.pixels().chunks_exact(4).enumerate() {
+            for (index, pixel) in tile.pixels().as_chunks::<4>().0.iter().enumerate() {
                 let x = ox + i64::try_from(index % 128).unwrap();
                 let y = oy + i64::try_from(index / 128).unwrap();
                 if !(-16..0).contains(&x) || !(-4..12).contains(&y) {
                     assert_eq!(
-                        pixel, [0; 4],
+                        *pixel, [0; 4],
                         "selected replay must not leak outside signed mask"
                     );
                 }
@@ -4822,7 +4831,19 @@ mod tests {
                 if locked_path == &path
         ));
 
+        assert!(matches!(
+            ProjectDb::open_read_only(&path),
+            Err(ProjectOpenError::Locked { .. })
+        ));
         drop(owner);
+        let reader = ProjectDb::open_read_only(&path).expect("validate closed project");
+        let other = ProjectDb::open_read_only(&path).expect("share validation lock");
+        drop(reader);
+        assert!(matches!(
+            ProjectDb::open(&path),
+            Err(ProjectOpenError::Locked { .. })
+        ));
+        drop(other);
         let reopened = ProjectDb::open(&path).expect("reopen after lock owner drops");
         drop(reopened);
         let _ = std::fs::remove_file(path);

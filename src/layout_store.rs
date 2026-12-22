@@ -36,7 +36,7 @@ fn read_heights(path: &Path) -> std::io::Result<Option<[u16; 12]>> {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     let mut values = [0; 12];
-    for (slot, pair) in values.iter_mut().zip(bytes[8..].chunks_exact(2)) {
+    for (slot, pair) in values.iter_mut().zip(bytes[8..].as_chunks::<2>().0) {
         let height = u16::from_le_bytes([pair[0], pair[1]]);
         if height != 0 && !(64..=4096).contains(&height) {
             return Err(std::io::ErrorKind::InvalidData.into());

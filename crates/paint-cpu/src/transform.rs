@@ -562,7 +562,7 @@ fn cut_selected_source(
 ) -> Result<(), EditError> {
     let snapshot = replacements.before;
     for (key, tile) in snapshot.iter().filter(|(key, _)| key.layer == target) {
-        for (index, color) in tile.pixels().chunks_exact(4).enumerate() {
+        for (index, color) in tile.pixels().as_chunks::<4>().0.iter().enumerate() {
             let removed =
                 crate::fragment::covered_pixel(color, coverage_at(mask, point_at(key, index)));
             if removed != [0; 4] {
@@ -744,7 +744,7 @@ mod tests {
                     "turns={turns} offset={offset:?} size={size:?}"
                 );
                 if actual.after == before {
-                    assert!(actual.changed_tiles.is_empty());
+                    assert_eq!(actual.changed_tiles, []);
                 }
             }
         }
@@ -914,7 +914,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(identity.after, before);
-        assert!(identity.changed_tiles.is_empty());
+        assert_eq!(identity.changed_tiles, []);
         let flipped = transform_raster(
             &before,
             &tree(false),

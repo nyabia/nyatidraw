@@ -1180,16 +1180,12 @@ fn navigator_controls(ui: &PanelUi, p: &UiProjection) -> Div {
 
 fn panel_image((w, h, mut pixels): (u32, u32, Vec<u8>)) -> Option<Arc<RenderImage>> {
     let transfer = nyatidraw_tiles::color::layer_color_transfer_tables();
-    for bytes in pixels.chunks_exact_mut(4) {
-        let offset = usize::from(bytes[3]) * 256;
+    for bytes in pixels.as_chunks_mut::<4>().0 {
+        let [red, green, blue, alpha] = *bytes;
+        let offset = usize::from(alpha) * 256;
         let channel =
             |value: u8| u8::try_from(transfer[offset + usize::from(value)]).unwrap_or_default();
-        bytes.copy_from_slice(&[
-            channel(bytes[2]),
-            channel(bytes[1]),
-            channel(bytes[0]),
-            bytes[3],
-        ]);
+        *bytes = [channel(blue), channel(green), channel(red), alpha];
     }
     let data = ::image::RgbaImage::from_raw(w, h, pixels)?;
     Some(Arc::new(RenderImage::new([::image::Frame::new(data)])))

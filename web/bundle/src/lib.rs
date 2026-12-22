@@ -1,12 +1,13 @@
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs, io,
+    env,
+    fmt::Write as _,
+    fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
 use wasm_bindgen_cli_support::Bindgen;
 
-pub const TOOLCHAIN: &str = "nightly-2026-06-09";
 const TARGET: &str = "wasm32-unknown-unknown";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -14,13 +15,13 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 ///
 /// # Errors
 /// Fails if either module, its bindings or any required resource cannot be built.
-pub fn build(root: &Path, target: &Path, out: &Path, toolchain: &str, release: bool) -> Result<()> {
+pub fn build(root: &Path, target: &Path, out: &Path, release: bool) -> Result<()> {
     if out.read_dir()?.next().is_some() {
         return Err("the web bundle staging directory must be empty".into());
     }
     let editor = root.join("web/editor");
     let bindings = out.join("pkg");
-    let modules = compile(root, target, toolchain, release)?;
+    let modules = compile(root, target, release)?;
     generate(&modules, "nyatidraw_gpui_web", "editor", &bindings)?;
     let worker = worker_assets(root, &modules, &out.join("worker"))?;
 
@@ -78,19 +79,17 @@ pub fn build(root: &Path, target: &Path, out: &Path, toolchain: &str, release: b
     validate(out)
 }
 
-fn compile(root: &Path, target: &Path, toolchain: &str, release: bool) -> Result<PathBuf> {
+fn compile(root: &Path, target: &Path, release: bool) -> Result<PathBuf> {
     let flags = web_flags(root);
+    let executable = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     for (command, package) in [
         ("rustc", "nyatidraw-gpui-web"),
         ("build", "nyatidraw-web-worker"),
     ] {
-        let mut cargo = Command::new("rustup");
+        let mut cargo = Command::new(&executable);
         cargo
             .current_dir(root)
             .args([
-                "run",
-                toolchain,
-                "cargo",
                 command,
                 "--locked",
                 "--target",
@@ -109,9 +108,6 @@ fn compile(root: &Path, target: &Path, toolchain: &str, release: bool) -> Result
             }
         }
         for key in [
-            "RUSTC",
-            "RUSTDOC",
-            "RUSTUP_TOOLCHAIN",
             "RUSTC_WORKSPACE_WRAPPER",
             "CARGO_MAKEFLAGS",
             "MAKEFLAGS",
@@ -143,7 +139,7 @@ fn compile(root: &Path, target: &Path, toolchain: &str, release: bool) -> Result
         }
         if !cargo.status()?.success() {
             return Err(format!(
-                "Could not build {package}. Install Clang and run 'rustup toolchain install {toolchain} --profile minimal --target {TARGET}', or set NYATIDRAW_WEB_BUNDLE to a complete prebuilt editor."
+                "Could not build {package}. Check the compiler output, Clang and the {TARGET} target ('rustup target add {TARGET}'), or set NYATIDRAW_WEB_BUNDLE to a complete prebuilt editor."
             ).into());
         }
     }
@@ -192,8 +188,8 @@ fn worker_assets(root: &Path, modules: &Path, output: &Path) -> Result<String> {
     let tmp = tempfile::tempdir_in(output)?;
     generate(modules, "nyatidraw_web_worker", "ntdr", tmp.path())?;
     let write = |base: &str, ext: &str, bytes: &[u8]| -> io::Result<String> {
-        let hash = format!("{:x}", Sha256::digest(bytes));
-        let name = format!("{base}-{}.{ext}", &hash[..20]);
+        let hash = asset_id(Sha256::digest(bytes));
+        let name = format!("{base}-{hash}.{ext}");
         fs::write(output.join(&name), bytes)?;
         Ok(name)
     };
@@ -212,14 +208,22 @@ fn worker_assets(root: &Path, modules: &Path, output: &Path) -> Result<String> {
     Ok(json)
 }
 
+fn asset_id(digest: sha2::digest::Output<Sha256>) -> String {
+    let mut id = String::with_capacity(20);
+    for byte in &digest[..10] {
+        write!(id, "{byte:02x}").expect("writing into a String");
+    }
+    id
+}
+
 fn file_hash(path: &Path) -> io::Result<String> {
-    Ok(format!("{:x}", Sha256::digest(fs::read(path)?))[..20].to_owned())
+    Ok(asset_id(Sha256::digest(fs::read(path)?)))
 }
 
 fn package_name(dir: &Path) -> io::Result<String> {
     let mut hash = Sha256::new();
     hash_tree(dir, &mut hash)?;
-    Ok(format!("pkg-{}", &format!("{:x}", hash.finalize())[..20]))
+    Ok(format!("pkg-{}", asset_id(hash.finalize())))
 }
 
 fn hash_tree(dir: &Path, hash: &mut Sha256) -> io::Result<()> {
@@ -258,9 +262,9 @@ fn hashed_name<'a>(source: &'a str, prefix: &str, suffix: &str) -> Result<&'a st
 fn verify_asset(root: &Path, name: &str) -> Result<()> {
     let path = root.join(name);
     let bytes = fs::read(&path).map_err(|e| format!("embedded asset {name}: {e}"))?;
-    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let hash = asset_id(Sha256::digest(&bytes));
     if bytes.is_empty()
-        || !name.contains(&hash[..20])
+        || !name.contains(&hash)
         || (path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))

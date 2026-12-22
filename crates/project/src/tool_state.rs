@@ -266,11 +266,15 @@ fn decode_brushes(
         DrawingTool::Pencil,
         DrawingTool::Brush,
     ];
-    let brush_bytes = bytes[25..LEGACY_EDITOR_TOOL_STATE_BYTES].chunks_exact(12);
-    let smudge_bytes = separate_smudge.then(|| &bytes[GRADIENT_EDITOR_TOOL_STATE_BYTES..]);
+    let (brush_bytes, _) = bytes[25..LEGACY_EDITOR_TOOL_STATE_BYTES].as_chunks::<12>();
+    let smudge_bytes = if separate_smudge {
+        Some(bytes[GRADIENT_EDITOR_TOOL_STATE_BYTES..].first_chunk::<12>()?)
+    } else {
+        None
+    };
     for (index, ((slot, encoded), tool)) in remembered
         .iter_mut()
-        .zip(brush_bytes.chain(smudge_bytes))
+        .zip(brush_bytes.iter().chain(smudge_bytes))
         .zip(tools)
         .enumerate()
     {

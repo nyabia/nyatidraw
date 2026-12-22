@@ -1990,10 +1990,8 @@ impl Editor {
             let name = file.get(0).as_string().unwrap_or_default();
             let bytes = Uint8Array::new(&file.get(1)).to_vec();
             let (size, mut pixels) = decode_png_pixels(&bytes)?;
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.copy_from_slice(&nyatidraw_tiles::color::srgb8_to_linear_premultiplied([
-                    pixel[0], pixel[1], pixel[2], pixel[3],
-                ]));
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                *pixel = nyatidraw_tiles::color::srgb8_to_linear_premultiplied(*pixel);
             }
             let import = nyatidraw_api::RasterImport {
                 project_epoch: epoch,
@@ -2421,14 +2419,17 @@ fn decode_png_pixels(bytes: &[u8]) -> Result<([u32; 2], Vec<u8>), String> {
     if info.width > 4096 || info.height > 4096 {
         return Err("웹판 PNG는 최대 4096 × 4096입니다.".into());
     }
-    let mut buffer = vec![0; reader.output_buffer_size()];
+    let size = reader
+        .output_buffer_size()
+        .ok_or("PNG 데이터가 너무 큽니다.")?;
+    let mut buffer = vec![0; size];
     let info = reader.next_frame(&mut buffer).map_err(|e| e.to_string())?;
     buffer.truncate(info.buffer_size());
     let mut rgba = Vec::with_capacity(info.width as usize * info.height as usize * 4);
     match info.color_type {
         png::ColorType::Rgba => rgba = buffer,
         png::ColorType::Rgb => {
-            for pixel in buffer.chunks_exact(3) {
+            for pixel in buffer.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
             }
         }
@@ -2438,7 +2439,7 @@ fn decode_png_pixels(bytes: &[u8]) -> Result<([u32; 2], Vec<u8>), String> {
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for pixel in buffer.chunks_exact(2) {
+            for pixel in buffer.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
             }
         }

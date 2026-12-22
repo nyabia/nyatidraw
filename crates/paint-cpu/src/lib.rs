@@ -209,7 +209,12 @@ fn composite_group(
 
 fn composite_surface(destination: &mut [u8], source: &[u8], opacity_u16: u16) {
     debug_assert_eq!(destination.len(), source.len());
-    for (destination, source) in destination.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+    for (destination, source) in destination
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(source.as_chunks::<4>().0)
+    {
         compositing::blend_pixel(
             destination,
             source,
@@ -346,7 +351,7 @@ mod tests {
                     (i32::MAX, i32::MAX),
                 ] {
                     let mut bytes = vec![0; TILE_BYTE_LEN];
-                    for (index, pixel) in bytes.chunks_exact_mut(4).enumerate() {
+                    for (index, pixel) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let alpha = u8::try_from(index % 256).unwrap();
                         pixel.copy_from_slice(&[alpha / 2, alpha / 3, alpha, alpha]);
                     }

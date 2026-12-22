@@ -5,7 +5,9 @@ use std::{
     sync::Arc,
 };
 
-use redb::{Database, DatabaseError, StorageBackend, backends::FileBackend};
+use redb::{
+    BackendError, Database, DatabaseError, ReadOnlyDatabase, StorageBackend, backends::FileBackend,
+};
 use same_file::Handle;
 
 use super::{ProjectDatabase, ProjectDb, ProjectOpenError};
@@ -25,19 +27,19 @@ pub struct LockedProjectFile {
 struct SessionBackend(Arc<FileBackend>);
 
 impl StorageBackend for SessionBackend {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> Result<u64, BackendError> {
         self.0.len()
     }
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         self.0.read(offset, out)
     }
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         self.0.set_len(len)
     }
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         self.0.sync_data()
     }
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.0.write(offset, data)
     }
 }
@@ -53,12 +55,50 @@ pub(super) fn io_error(path: &Path, error: &io::Error) -> ProjectOpenError {
     }
 }
 
-#[cfg(feature = "legacy-migration")]
 pub(super) fn lock_error(path: &Path, error: &TryLockError) -> ProjectOpenError {
     match error {
         TryLockError::WouldBlock => ProjectOpenError::Locked { path: path.into() },
         TryLockError::Error(error) => io_error(path, error),
     }
+}
+
+#[derive(Clone, Copy)]
+enum ProjectAccess {
+    Reader,
+    Writer,
+}
+
+fn lock_backend(file: File, access: ProjectAccess) -> Result<Arc<FileBackend>, TryLockError> {
+    // Take the same nonblocking lock as older editors before redb can wait on
+    // a Windows query byte inside another editor's whole-file lock.
+    match access {
+        ProjectAccess::Reader => file.try_lock_shared()?,
+        ProjectAccess::Writer => file.try_lock()?,
+    }
+    let backend = FileBackend::new(file);
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        use std::ops::Bound::Unbounded;
+        // flock and redb 5's open file description locks are independent.
+        let acquired = match access {
+            ProjectAccess::Reader => backend.try_lock_shared_range(Unbounded, Unbounded),
+            ProjectAccess::Writer => backend.try_lock_range(Unbounded, Unbounded),
+        }
+        .map_err(|error| TryLockError::Error(error.into()))?;
+        if !acquired {
+            return Err(TryLockError::WouldBlock);
+        }
+    }
+    Ok(Arc::new(backend))
+}
+
+pub(super) fn open_read_only(path: &Path) -> Result<ReadOnlyDatabase, DatabaseError> {
+    let backend =
+        lock_backend(File::open(path)?, ProjectAccess::Reader).map_err(|error| match error {
+            TryLockError::WouldBlock => DatabaseError::DatabaseAlreadyOpen,
+            TryLockError::Error(error) => error.into(),
+        })?;
+    Database::builder().open_read_only_with_backend(SessionBackend(backend))
 }
 
 impl LockedProjectFile {
@@ -76,18 +116,12 @@ impl LockedProjectFile {
             .open(path)
             .map_err(io)?;
         let identity = Handle::from_file(file.try_clone().map_err(io)?).map_err(io)?;
-        let backend = FileBackend::new(file).map_err(|error| match error {
-            DatabaseError::DatabaseAlreadyOpen => ProjectOpenError::Locked { path: path.into() },
-            error => ProjectOpenError::Io {
-                path: path.into(),
-                message: error.to_string(),
-            },
-        })?;
+        let backend =
+            lock_backend(file, ProjectAccess::Writer).map_err(|error| lock_error(path, &error))?;
         let current = Handle::from_file(File::open(path).map_err(io)?).map_err(io)?;
         if current != identity || validated.is_some_and(|handle| *handle != identity) {
             return Ok(None); // A migration published a different inode during open.
         }
-        // redb 4.2 permits unlocked FileBackend instances on unsupported filesystems.
         // An independent handle must actually be excluded before any writer starts.
         match current.as_file().try_lock_shared() {
             Err(TryLockError::WouldBlock) => (),
@@ -100,7 +134,7 @@ impl LockedProjectFile {
         }
         Ok(Some(Self {
             path: path.into(),
-            backend: Arc::new(backend),
+            backend,
             identity,
         }))
     }
@@ -124,7 +158,7 @@ impl LockedProjectFile {
         self.backend
             .len()
             .map(|length| length == 0)
-            .map_err(|error| io_error(&self.path, &error))
+            .map_err(|error| io_error(&self.path, &error.into()))
     }
 
     fn require_closed(&self) -> io::Result<()> {

@@ -648,7 +648,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(identity.paint.after, before);
-        assert!(identity.paint.changed_tiles.is_empty());
+        assert_eq!(identity.paint.changed_tiles, []);
         assert_eq!(identity.selection, mask);
         assert_eq!(
             identity.corners,
@@ -804,7 +804,7 @@ mod tests {
             assert_eq!(pixel(&result.paint.after, layer, [0, 0]), [0; 4]);
             let mut partial = false;
             for (key, tile) in result.paint.after.iter() {
-                for (index, pixel) in tile.pixels().chunks_exact(4).enumerate() {
+                for (index, pixel) in tile.pixels().as_chunks::<4>().0.iter().enumerate() {
                     assert_eq!(
                         pixel[0], pixel[3],
                         "pure red must keep RGB/alpha ratio after filtering"

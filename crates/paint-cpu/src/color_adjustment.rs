@@ -76,7 +76,7 @@ pub fn adjust_raster_colors(
         let source = snapshot.get(key).ok_or(EditError::InvalidPaint)?;
         let mut pixels = source.pixels().to_vec();
         let (left, top) = key.pixel_origin();
-        for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let mut coverage = 255;
             if let Some(mask) = selection {
                 let index = u32::try_from(index).map_err(|_| EditError::LimitExceeded)?;
@@ -406,7 +406,7 @@ mod tests {
             y: -1,
         };
         let mut pixels = vec![0; TILE_BYTE_LEN];
-        for pixel in pixels[..24].chunks_exact_mut(4) {
+        for pixel in pixels[..24].as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[32, 16, 8, 128]);
         }
         let before = TileSnapshot::from_tiles([(key, pixels)]).unwrap();
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(&pixels[..4], &[32, 16, 8, 128]);
         assert_eq!(&pixels[12..16], &[80, 72, 68, 128]);
         assert_eq!(&pixels[20..24], &[128; 4]);
-        for pixel in pixels[..24].chunks_exact(4) {
+        for pixel in pixels[..24].as_chunks::<4>().0 {
             assert_eq!(pixel[3], 128);
         }
         assert_eq!(&pixels[24..], &before.get(key).unwrap().pixels()[24..]);

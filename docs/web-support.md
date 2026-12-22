@@ -333,12 +333,12 @@ Cache Storage에 따로 보관한다. 해당 모듈의 새 버전을 보관한 �
 다른 최상위 사이트, 비공개 세션, 저장소 차단·정리 등으로 캐시가 분리되거나 사라질 수 있다.
 이 경우에도 일반 HTTP 캐시와 네트워크로 시작할 수 있다. 오프라인 실행을 보장하지 않는다.
 
-프로젝트의 Rust toolchain, PowerShell, WASM 타깃을 지원하는 LLVM Clang을 사용한다.
+최신 Rust stable, PowerShell, WASM 타깃을 지원하는 LLVM Clang을 사용한다.
 Clang이 PATH에 없으면 `CC_wasm32_unknown_unknown`으로 지정한다. Windows 빌드 스크립트는
 기본 LLVM 설치 위치도 확인한다. 저장소 루트에서:
 
 ```powershell
-rustup toolchain install nightly-2026-06-09 --profile minimal --target wasm32-unknown-unknown
+rustup update stable
 ./tools/build-web.ps1 -DebugBuild -BasePath /
 python -m http.server 8766 --bind 127.0.0.1 --directory target/gpui-web/debug/public
 ```

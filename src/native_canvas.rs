@@ -1034,15 +1034,12 @@ impl SharedGpuCanvas {
         }
     }
 
-    /// Advances the renderer and returns its disposable RGBA display texture.
-    ///
-    /// A child-HWND host presents the returned texture to its own surface. The
-    /// origin is intentionally `(0, 0)`: Win32 input delivered to that child is
-    /// relative to the child, not to the GPUI parent.
+    #[cfg(windows)]
     pub(crate) fn mask_render_trace_authorized(&self) -> bool {
         matches!(&self.state, CanvasState::Active(canvas) if canvas.mask_trace.present || canvas.mask_trace.remaining > 0)
     }
 
+    #[cfg(windows)]
     pub(crate) fn mask_render_trace_page_size(&self) -> Option<[u32; 2]> {
         let CanvasState::Active(canvas) = &self.state else {
             return None;
@@ -1077,6 +1074,7 @@ impl SharedGpuCanvas {
         matches!(&self.state, CanvasState::Active(canvas) if canvas.artwork_job.is_some() && !canvas.stroke.live_ink.workspace_failed())
     }
 
+    /// A child HWND uses its own origin for both display and Win32 input.
     pub(crate) fn render(&mut self, width: u32, height: u32, scale: f64) -> Option<RenderedCanvas> {
         let CanvasState::Active(canvas) = &mut self.state else {
             return None;
@@ -1232,6 +1230,7 @@ impl ActiveCanvas {
             } else {
                 0
             };
+        #[cfg(windows)]
         let mask_present_trace_authorized =
             mask_probe.is_some() && std::env::var_os("NAYATI_MASK_PRESENT_TRACE").is_some();
         let reopened_root = materialization.initial_tiles.root();
@@ -1375,6 +1374,7 @@ impl ActiveCanvas {
             mask_probe,
             mask_trace: mask_probe::Trace {
                 remaining: mask_trace_remaining,
+                #[cfg(windows)]
                 present: mask_present_trace_authorized,
             },
             transform_display: None,
@@ -7701,14 +7701,14 @@ mod tests {
                 assert_eq!(key.mip, 0);
                 let origin_x = u32::try_from(key.x).unwrap() * TILE_EDGE;
                 let origin_y = u32::try_from(key.y).unwrap() * TILE_EDGE;
-                for (index, pixel) in tile.pixels().chunks_exact(4).enumerate() {
+                for (index, pixel) in tile.pixels().as_chunks::<4>().0.iter().enumerate() {
                     let x = origin_x + u32::try_from(index).unwrap() % TILE_EDGE;
                     let y = origin_y + u32::try_from(index).unwrap() / TILE_EDGE;
                     if x < width_px && y < height_px {
-                        assert_eq!(pixel, [255; 4]);
+                        assert_eq!(*pixel, [255; 4]);
                         white_pixels += 1;
                     } else {
-                        assert_eq!(pixel, [0; 4]);
+                        assert_eq!(*pixel, [0; 4]);
                     }
                 }
             }
@@ -7953,8 +7953,8 @@ mod tests {
                 .get(right)
                 .expect("pigment crossed the seam")
                 .pixels();
-            assert!(pixels.chunks_exact(4).any(|p| p[0] > 0));
-            assert!(pixels.chunks_exact(4).all(|p| p[1] == 0));
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 0));
+            assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[1] == 0));
             db.persist_history_cursor(undo.target()).unwrap();
             session.accept_history_cursor_move(undo, dragged).unwrap();
             let pen = db
@@ -9448,7 +9448,7 @@ mod tests {
             .flatten()
             .copied()
             .collect();
-        assert!(!live_dabs.is_empty());
+        assert_ne!(live_dabs, []);
         drop(pipeline);
         assert!(!live_ink.workspace_failed());
         let database = ProjectDb::open(&path).unwrap();
@@ -9478,7 +9478,13 @@ mod tests {
             CanvasSpec::default(),
         )
         .unwrap();
-        assert!(page.pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(
+            page.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] != 0)
+        );
         nyatidraw_png_io::encode_png(&path.with_extension("png"), &page).unwrap();
         drop(database);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -10204,11 +10210,12 @@ mod hidden_command_acceptance {
             assert_eq!([spec.width_px, spec.height_px], [64, 48]);
             return;
         }
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
-            force_fallback_adapter: false,
+            ..Default::default()
         }))
         .expect("GPU adapter required");
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
