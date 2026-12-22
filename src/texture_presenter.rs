@@ -2,10 +2,6 @@ pub(crate) struct BackdropRequest {
     pub size: [u32; 2],
     pub scale: f64,
     pub epoch: u64,
-    #[cfg(windows)]
-    pub urgent: bool,
-    #[cfg(windows)]
-    pub input_serial: u64,
     pub reply: async_channel::Sender<Result<image::Frame, String>>,
 }
 

@@ -55,13 +55,11 @@ impl EditorView {
                 self.dock_tools_visible(first) || self.dock_tools_visible(second)
             }
             DockNode::Tabs { active, panels } => {
-                let properties = PanelKind::ToolProperties;
-                let selected = (self.projection.edit.color_adjustment.is_some()
-                    && panels.contains(&properties)
-                    && self.visible(properties))
-                .then_some(properties)
-                .or_else(|| panels.get(*active).copied().filter(|p| self.visible(*p)))
-                .or_else(|| panels.iter().copied().find(|p| self.visible(*p)));
+                let selected = panels
+                    .get(*active)
+                    .copied()
+                    .filter(|p| self.visible(*p))
+                    .or_else(|| panels.iter().copied().find(|p| self.visible(*p)));
                 selected == Some(PanelKind::Tools)
             }
         }

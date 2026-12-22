@@ -208,17 +208,6 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if let Some(target) = self.panels.layer_interaction.correction
-            && self
-                .projection
-                .edit
-                .color_adjustment
-                .as_ref()
-                .is_some_and(|edit| edit.target == target)
-        {
-            self.panels.layer_interaction.correction = None;
-            self.reveal_layer_correction(cx);
-        }
         let settings = &mut self.panels.layer_interaction.settings;
         if settings
             .as_mut()
@@ -354,19 +343,6 @@ impl EditorView {
         true
     }
 
-    fn reveal_layer_correction(&mut self, cx: &mut Context<Self>) {
-        if self.compact_workspace && self.enabled_panel(PanelKind::ToolProperties) {
-            let page = crate::compact_workspace::Page::Panel(PanelKind::ToolProperties);
-            if self.compact_page != page {
-                self.compact_page = page;
-                cx.notify();
-            }
-        } else if self.compact_dock && self.compact_panels != crate::dock::CompactPanels::Tools {
-            self.compact_panels = crate::dock::CompactPanels::Tools;
-            cx.notify();
-        }
-    }
-
     fn invoke_layer_action(
         &mut self,
         node: LayerTreeNodeId,
@@ -417,16 +393,8 @@ impl EditorView {
                 self.finish_layer_command(true, window, cx);
             }
             Action::Correction(layer) => {
-                self.send_at(
-                    self.projection.revision,
-                    EditorCommand::Edit(EditCommand::ColorAdjustment(
-                        ColorAdjustmentCommand::BeginLayer(*layer),
-                    )),
-                    cx,
-                );
-                if self.finish_layer_command(false, window, cx) {
-                    self.panels.layer_interaction.correction = Some(*layer);
-                }
+                self.begin_adjustment(*layer, AdjustmentMode::Hue, cx);
+                self.finish_layer_command(false, window, cx);
             }
         }
     }
@@ -687,7 +655,7 @@ fn items(ui: &PanelUi, p: &UiProjection, layer: &LayerProjection) -> Vec<Item> {
             result.insert(
                 1,
                 Item::new(
-                    "색 조정",
+                    "색조·채도·명도",
                     Action::Correction(raster),
                     enabled && !layer.locked && ui.view.host.supports_command(&correction),
                 ),

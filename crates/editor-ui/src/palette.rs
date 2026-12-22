@@ -13,6 +13,7 @@ pub struct PaletteEntry {
 pub struct Palette {
     pub slots: [Option<PaletteEntry>; CAPACITY],
     observed: Vec<[u8; 4]>,
+    history: Vec<[u8; 4]>,
     clock: u64,
 }
 
@@ -28,6 +29,7 @@ impl Palette {
                 })
             }),
             observed: Vec::new(),
+            history: Vec::new(),
             clock: 0,
         }
     }
@@ -55,6 +57,9 @@ impl Palette {
             if color[3] == 0 {
                 continue;
             }
+            self.history.retain(|previous| *previous != color);
+            self.history.insert(0, color);
+            self.history.truncate(30);
             self.clock = self.clock.saturating_add(1);
             let slot = self
                 .slots
@@ -84,6 +89,16 @@ impl Palette {
         }
         self.order_recent_slots();
         self.observed = incoming.to_vec();
+    }
+
+    pub fn extra_colors(&self) -> impl Iterator<Item = [u8; 4]> {
+        self.history.iter().copied().filter(|color| {
+            !self
+                .slots
+                .iter()
+                .flatten()
+                .any(|entry| entry.color == *color)
+        })
     }
 
     fn order_recent_slots(&mut self) {

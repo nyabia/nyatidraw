@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, ops::RangeInclusive, sync::Arc};
+use std::{cell::Cell, collections::BTreeMap, ops::RangeInclusive, rc::Rc, sync::Arc};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -16,11 +16,28 @@ use crate::{
     theme,
 };
 
+mod adjustment;
+pub(crate) use adjustment::{AdjustmentMode, adjustment_overlay, apply_adjustment};
 mod artwork;
 mod colors;
 mod layers;
 mod reference;
 mod timeline;
+
+impl EditorView {
+    fn panel_popup(&self, content: impl IntoElement) -> AnyElement {
+        self.measure_menu_surface(
+            div()
+                .occlude()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme::PANEL))
+                .bg(rgb(theme::DIALOG_SURFACE))
+                .text_color(rgb(theme::FOREGROUND))
+                .child(content),
+        )
+    }
+}
 
 fn icon(name: IconName) -> Svg {
     editor_icon(name).unwrap_or_else(svg).size(px(14.))
@@ -38,7 +55,50 @@ struct SliderControl {
     range: RangeInclusive<i32>,
     authority: i32,
     state: Entity<SliderState>,
+    pressed_x: Rc<Cell<Option<Pixels>>>,
     _subscription: Subscription,
+}
+
+impl SliderControl {
+    fn track(&self, slider: AnyElement, enabled: bool) -> Div {
+        let track = div().min_w_0().px(px(8.)).child(slider);
+        if !enabled {
+            self.pressed_x.take();
+            return track;
+        }
+
+        let down = self.pressed_x.clone();
+        let cancel = self.pressed_x.clone();
+        let up = self.pressed_x.clone();
+        let state = self.state.clone();
+        let finish = move |event: &MouseUpEvent, window: &mut Window, cx: &mut App| {
+            if event.button != MouseButton::Left {
+                return;
+            }
+            let Some(start) = up.take() else { return };
+            if (start - event.position.x).abs() < px(1.) {
+                return;
+            }
+            // A fast drag can reach mouse-up before GPUI delivers its first drag-move.
+            state.update(cx, |state, cx| {
+                state.update_value_by_position(Axis::Horizontal, event.position, false, window, cx);
+                state.handle_release(cx);
+            });
+        };
+        track
+            .capture_any_mouse_down(move |e, _, _| {
+                if e.button == MouseButton::Left {
+                    down.set(Some(e.position.x));
+                }
+            })
+            .on_mouse_down_out(move |e, _, _| {
+                if e.button == MouseButton::Left {
+                    cancel.take();
+                }
+            })
+            .capture_any_mouse_up(finish.clone())
+            .on_mouse_up_out(MouseButton::Left, finish)
+    }
 }
 
 struct TextControl {
@@ -262,11 +322,11 @@ pub(crate) struct PanelState {
     pending_center: Option<ViewportCommand>,
     sliders: BTreeMap<&'static str, SliderControl>,
     fields: BTreeMap<&'static str, TextControl>,
-    palette: Option<nyatidraw_editor_ui::palette::Palette>,
     color_mode: colors::ColorMode,
     pub(super) color_popup: Option<bool>,
     color_background: bool,
     pub(super) palette_menu: Option<usize>,
+    pub(super) palette_more_open: bool,
     palette_press: Option<usize>,
     palette_down: Option<usize>,
     palette_hold: Option<Task<()>>,
@@ -277,6 +337,10 @@ pub(crate) struct PanelState {
     layer_drop: Option<(LayerTreeNodeId, layers::DropPosition)>,
     managed_preset: Option<BrushPresetName>,
     selected_brush_preset: Option<BrushPresetName>,
+    pub(crate) adjustment_mode: AdjustmentMode,
+    adjustment_position: Option<Point<Pixels>>,
+    adjustment_drag: Option<Point<Pixels>>,
+    adjustment_folded: bool,
     pending_correction: Option<(LayerId, ColorAdjustment)>,
     pending_preview: Option<PendingPreview>,
     preview_session: Option<PreviewSession>,
@@ -364,7 +428,6 @@ impl PanelState {
         reference.cancel_contact();
         *self = Self {
             reference,
-            palette: self.palette.take(),
             ..Self::default()
         };
     }
@@ -667,6 +730,7 @@ impl PanelUi<'_, '_> {
                     range,
                     authority: value,
                     state,
+                    pressed_x: Rc::default(),
                     _subscription: subscription,
                 },
             );
@@ -685,10 +749,8 @@ impl PanelUi<'_, '_> {
             control.binding,
             EditorCommand::Layer(nyatidraw_api::LayerCommand::SetOpacity { .. })
         );
-        let track = div()
-            .min_w_0()
-            .px(px(8.))
-            .child(self.view.pen_native(slider));
+        let slider = crate::touch_regions::pen_control(slider, self.view.host.pen_scroll());
+        let track = control.track(slider, enabled);
         if inline {
             return row().flex_nowrap().child(track.flex_1()).child(display);
         }
@@ -838,8 +900,7 @@ fn panel_with_layout(
     let narrow_rail = docked.is_some_and(|layout| layout.narrow);
     let viewport = window.viewport_size();
     let p = view.projection.clone();
-    let preview_fields = kind == PanelKind::ToolProperties
-        && (p.edit.transform.is_some() || p.edit.color_adjustment.is_some());
+    let preview_fields = kind == PanelKind::ToolProperties && p.edit.transform.is_some();
     if p.edit.transform.is_none() && p.edit.color_adjustment.is_none() {
         view.panels.fields.retain(|_, field| !field.preview);
     }
@@ -867,7 +928,12 @@ fn panel_with_layout(
         PanelKind::Layers => layers::layers(&mut ui, &p),
         PanelKind::History => history(&ui, &p),
         PanelKind::Navigator => navigator(&mut ui, &p),
-        PanelKind::Canvas | PanelKind::CanvasActions | PanelKind::Viewport => {
+        PanelKind::Canvas
+        | PanelKind::CanvasActions
+        | PanelKind::Viewport
+        | PanelKind::Adjustments
+        | PanelKind::Filters
+        | PanelKind::Timeline => {
             unreachable!("rendered by workspace")
         }
     };
@@ -875,9 +941,6 @@ fn panel_with_layout(
         return content.into_any_element();
     }
     let panel_id = match kind {
-        PanelKind::ToolProperties if p.edit.color_adjustment.is_some() => {
-            "panel-ToolProperties-color-adjustment".to_owned()
-        }
         PanelKind::ToolProperties if p.edit.transform.is_some() => {
             "panel-ToolProperties-transform".to_owned()
         }

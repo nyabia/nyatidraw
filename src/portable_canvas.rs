@@ -384,7 +384,7 @@ impl DesktopCanvasHandle {
                                 backdrop.clear(window, cx);
                                 None
                             } else {
-                                backdrop.prepaint(bounds, &draw, &state.ink, true, window, cx)
+                                backdrop.prepaint(bounds, &draw, &state.ink, window, cx)
                             }
                         },
                         backdrop::paint,

@@ -44,6 +44,8 @@ pub(crate) fn launch() -> Result<(), String> {
     let launch_error = error.clone();
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
+        #[cfg(windows)]
+        nyatidraw_editor_gpui::install_overlay_surfaces(cx);
         let live_ink = LiveInkBridge::with_capacity(512, LayerId(1));
         #[cfg(windows)]
         crate::updates::initialize(live_ink.clone());
@@ -123,6 +125,14 @@ fn pointer_display(cx: &App) -> Option<gpui_kit::DisplayId> {
         .then_some(id)
 }
 
+#[cfg(windows)]
+#[derive(PartialEq)]
+struct OverlayClip {
+    width: i32,
+    height: i32,
+    holes: Vec<[i32; 4]>,
+}
+
 struct DesktopHost {
     ink: LiveInkBridge,
     canvas: DesktopCanvasHandle,
@@ -132,6 +142,8 @@ struct DesktopHost {
     geometry: Rc<Cell<Option<[f64; 5]>>>,
     #[cfg(windows)]
     visible: Rc<Cell<bool>>,
+    #[cfg(windows)]
+    overlay_clip: RefCell<Option<OverlayClip>>,
     #[cfg(windows)]
     backdrop: Rc<RefCell<backdrop::Backdrop>>,
     link: RefCell<Option<Arc<crate::outlink::Link>>>,
@@ -187,6 +199,8 @@ impl DesktopHost {
             geometry: Rc::default(),
             #[cfg(windows)]
             visible: Rc::new(Cell::new(true)),
+            #[cfg(windows)]
+            overlay_clip: RefCell::default(),
             #[cfg(windows)]
             backdrop: Rc::default(),
             close: RefCell::default(),
@@ -719,8 +733,9 @@ impl EditorHost for DesktopHost {
                     if !visible.get() {
                         return backdrop
                             .borrow_mut()
-                            .prepaint(bounds, &control, &ink, true, window, cx);
+                            .prepaint(bounds, &control, &ink, window, cx);
                     }
+                    backdrop.borrow_mut().clear(window, cx);
                     let rect = [
                         f64::from(f32::from(bounds.origin.x)),
                         f64::from(f32::from(bounds.origin.y)),
@@ -731,9 +746,7 @@ impl EditorHost for DesktopHost {
                     if geometry.replace(Some(rect)) != Some(rect) {
                         control.set_geometry(rect[0], rect[1], rect[2], rect[3], rect[4]);
                     }
-                    backdrop
-                        .borrow_mut()
-                        .prepaint(bounds, &control, &ink, false, window, cx)
+                    None
                 },
                 backdrop::paint,
             )
@@ -754,6 +767,54 @@ impl EditorHost for DesktopHost {
     #[cfg(windows)]
     fn document_canvas_dock_drag(&self, active: bool) {
         self.canvas.set_dock_drag(active);
+    }
+
+    #[cfg(windows)]
+    fn clips_live_overlays(&self) -> bool {
+        true
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn overlay_surface_bounds(&self, _: &Window, bounds: &[Bounds<Pixels>]) {
+        let clip = self
+            .geometry
+            .get()
+            .and_then(|[x, y, width, height, scale]| {
+                let x = (x * scale).round();
+                let y = (y * scale).round();
+                let width = ((width * scale).round() as i32).max(1);
+                let height = ((height * scale).round() as i32).max(1);
+                let mut holes: Vec<_> = bounds
+                    .iter()
+                    .filter_map(|bounds| {
+                        let end = bounds.bottom_right();
+                        let physical = |v: Pixels| f64::from(f32::from(v)) * scale;
+                        let left = ((physical(bounds.origin.x) - x).floor() as i32).clamp(0, width);
+                        let top = ((physical(bounds.origin.y) - y).floor() as i32).clamp(0, height);
+                        let right = ((physical(end.x) - x).ceil() as i32).clamp(0, width);
+                        let bottom = ((physical(end.y) - y).ceil() as i32).clamp(0, height);
+                        (left < right && top < bottom).then_some([left, top, right, bottom])
+                    })
+                    .collect();
+                holes.sort_unstable();
+                holes.dedup();
+                (!holes.is_empty()).then_some(OverlayClip {
+                    width,
+                    height,
+                    holes,
+                })
+            });
+        if *self.overlay_clip.borrow() != clip {
+            if self.canvas.set_overlay_clip(
+                clip.as_ref()
+                    .map(|region| (region.width, region.height, region.holes.as_slice())),
+            ) {
+                *self.overlay_clip.borrow_mut() = clip;
+            } else {
+                eprintln!("desktop-shell event=canvas-overlay-clip-failed");
+            }
+        }
     }
 
     #[cfg(windows)]

@@ -1,15 +1,42 @@
 use super::*;
 
 impl EditorView {
-    pub(crate) fn toggle_timeline(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn timeline_visible(&self) -> bool {
+        if self.compact_workspace {
+            self.compact_page == crate::compact_workspace::Page::Timeline
+        } else {
+            self.timeline
+                .unwrap_or(!self.projection.animation.frames.is_empty())
+        }
+    }
+
+    pub(crate) fn show_timeline(&mut self) {
+        if self.compact_workspace {
+            self.compact_page = crate::compact_workspace::Page::Timeline;
+        } else {
+            self.timeline = Some(true);
+        }
+    }
+
+    pub(crate) fn toggle_timeline_view(&mut self, cx: &mut Context<Self>) {
+        if self.panels.timeline_close_receipt.is_some() {
+            return;
+        }
+        if self.timeline_visible() {
+            self.hide_timeline(self.compact_workspace);
+        } else {
+            self.show_timeline();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn stop_and_close_timeline(&mut self, cx: &mut Context<Self>) {
         if self.panels.timeline_close_receipt.is_some() {
             return;
         }
         self.notice = None;
         let compact = self.compact_workspace;
-        if !compact && !self.timeline {
-            self.timeline = true;
-        } else {
+        {
             let snapshot = self.host.snapshot();
             if !snapshot.animation.playing && !self.panels.timeline_play_requested {
                 self.hide_timeline(compact);
@@ -77,7 +104,7 @@ impl EditorView {
                 self.compact_page = Page::Canvas;
             }
         } else {
-            self.timeline = false;
+            self.timeline = Some(false);
         }
     }
 
@@ -100,12 +127,31 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
         .enumerate()
         .find(|(_, f)| Some(f.id) == animation.active_frame)
     else {
-        return row().child(ui.button(
-            "애니메이션 시작",
-            EditorCommand::Animation(AnimationCommand::Enable),
-            false,
-            !busy,
-        ));
+        return row()
+            .justify_between()
+            .w_full()
+            .flex_shrink_0()
+            .bg(rgb(theme::SELECTION_BAR))
+            .p_1()
+            .child(ui.button(
+                "애니메이션 시작",
+                EditorCommand::Animation(AnimationCommand::Enable),
+                false,
+                !busy,
+            ))
+            .child(
+                crate::controls::ribbon_button(
+                    "timeline-empty-close",
+                    "타임라인 닫기",
+                    IconName::X,
+                    "",
+                    true,
+                )
+                .on_click(ui.cx.listener(|view, _, window, cx| {
+                    window.focus(&view.focus, cx);
+                    view.toggle_timeline_view(cx);
+                })),
+            );
     };
     let id = active.id;
     let default_ms = ui.view.panels.timeline_default_ms;
@@ -135,6 +181,8 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
         IconName::X,
         if closing {
             "재생 정지 확인 중"
+        } else if animation.playing {
+            "정지 후 닫기"
         } else {
             "타임라인 닫기"
         },
@@ -142,7 +190,7 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
     .disabled(closing)
     .on_click(ui.cx.listener(|view, _, window, cx| {
         window.focus(&view.focus, cx);
-        view.toggle_timeline(cx);
+        view.stop_and_close_timeline(cx);
     }));
     let starting = !animation.playing;
     let transport = EditorCommand::Animation(if starting {

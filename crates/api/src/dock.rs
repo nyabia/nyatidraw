@@ -25,16 +25,31 @@ pub enum PanelKind {
     QuickColors,
     ToolProperties,
     BrushSizes,
+    Adjustments,
+    Filters,
+    Timeline,
 }
 
 impl PanelKind {
-    pub const TOOLBARS: [Self; 3] = [Self::CanvasActions, Self::Viewport, Self::QuickColors];
+    pub const TOOLBARS: [Self; 6] = [
+        Self::CanvasActions,
+        Self::Viewport,
+        Self::QuickColors,
+        Self::Adjustments,
+        Self::Filters,
+        Self::Timeline,
+    ];
 
     #[must_use]
     pub const fn is_toolbar(self) -> bool {
         matches!(
             self,
-            Self::CanvasActions | Self::Viewport | Self::QuickColors
+            Self::CanvasActions
+                | Self::Viewport
+                | Self::QuickColors
+                | Self::Adjustments
+                | Self::Filters
+                | Self::Timeline
         )
     }
 

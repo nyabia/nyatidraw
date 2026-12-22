@@ -3,6 +3,7 @@
 pub(super) const WORKSPACE: u32 = 0x232323;
 pub(super) const FOREGROUND: u32 = 0xf1f1f1;
 pub(super) const TOOLBAR: u32 = 0x505050;
+pub(super) const MENU_BAR: u32 = 0x353535;
 pub(super) const SELECTION_BAR: u32 = 0x424242;
 pub(super) const PANEL: u32 = 0x555555;
 pub(super) const PANEL_HEADER: u32 = 0x494949;

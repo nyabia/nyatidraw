@@ -883,6 +883,7 @@ fn brush_value_popover(
         .disabled(!enabled)
         .when(!ui.horizontal_rail, |b| b.w_full());
     Popover::new(format!("brush-value-popup-{label}"))
+        .appearance(false)
         .anchor(Anchor::TopLeft)
         .trigger(trigger)
         .open(open)
@@ -898,7 +899,7 @@ fn brush_value_popover(
         .when(open, |popover| {
             let controls = ui.number_slider(label, target, value, scale, enabled, command);
             let surface = div().w(px(230.)).p_2().text_sm().child(controls);
-            popover.child(ui.view.measure_menu_surface(ui.view.pen_native(surface)))
+            popover.child(ui.view.panel_popup(ui.view.pen_native(surface)))
         })
 }
 
@@ -935,9 +936,6 @@ fn property_strip(ui: &mut PanelUi, p: &UiProjection) -> Div {
 }
 
 pub(super) fn properties(ui: &mut PanelUi, p: &UiProjection) -> Div {
-    if let Some(adjustment) = &p.edit.color_adjustment {
-        return correction(ui, p, adjustment);
-    }
     if let Some(transform) = &p.edit.transform {
         return transform_controls(ui, p, transform);
     }
@@ -1677,194 +1675,4 @@ fn transform_controls(ui: &mut PanelUi, p: &UiProjection, t: &TransformProjectio
                 p.edit.can_cancel,
             )),
     )
-}
-
-fn correction(ui: &mut PanelUi, p: &UiProjection, a: &ColorAdjustmentProjection) -> Div {
-    let pending = &mut ui.view.panels.pending_correction;
-    if pending.is_some_and(|(target, values)| {
-        target != a.target || values == a.adjustment || p.edit.error.is_some()
-    }) {
-        *pending = None;
-    }
-    let values = pending.map_or(a.adjustment, |(_, values)| values);
-    let target = a.target;
-    let epoch = ui.view.host.project_epoch();
-    let mut panel = column();
-    if let Some(layer) = p
-        .layers
-        .iter()
-        .find(|layer| layer.id == LayerTreeNodeId::Raster(target))
-    {
-        panel = panel.child(ui.heading(format!("색 조정 대상 · {}", layer.name)));
-    }
-    panel = panel.child(
-        row()
-            .child(
-                compact_ghost_button("reset-color-adjustment")
-                    .label("초기화")
-                    .disabled(!p.edit.can_cancel)
-                    .on_click(ui.cx.listener(move |v, _, window, cx| {
-                        window.focus(&v.focus, cx);
-                        v.panels.fields.retain(|_, field| !field.preview);
-                        v.panels.input_error = None;
-                        cx.notify();
-                        let _ = preview_correction(
-                            v,
-                            target,
-                            epoch,
-                            |values| *values = ColorAdjustment::default(),
-                            cx,
-                        );
-                    })),
-            )
-            .child(
-                compact_button("apply-color-adjustment")
-                    .label("적용")
-                    .accessibility_label("색 조정 적용")
-                    .disabled(!p.edit.can_cancel)
-                    .on_click(ui.cx.listener(move |v, _, _, cx| {
-                        apply_preview(v, epoch, None, Some(target), cx)
-                    })),
-            )
-            .child(
-                ui.button(
-                    "색 조정 취소",
-                    EditorCommand::Edit(EditCommand::ColorAdjustment(
-                        ColorAdjustmentCommand::Cancel,
-                    )),
-                    false,
-                    p.edit.can_cancel,
-                )
-                .label("취소")
-                .accessibility_label("색 조정 취소"),
-            ),
-    );
-    for (label, value, max, channel) in [
-        ("색상", values.hue_degrees, 180, CorrectionChannel::Hue),
-        (
-            "채도",
-            values.saturation_percent,
-            100,
-            CorrectionChannel::Saturation,
-        ),
-        ("명도", values.value_percent, 100, CorrectionChannel::Value),
-        (
-            "밝기",
-            values.brightness_percent,
-            100,
-            CorrectionChannel::Brightness,
-        ),
-        (
-            "대비",
-            values.contrast_percent,
-            100,
-            CorrectionChannel::Contrast,
-        ),
-    ] {
-        let input = ui.field_input(
-            label,
-            format!("{epoch}:{target:?}"),
-            value.to_string(),
-            p.edit.can_cancel,
-            true,
-            move |v, text, cx| {
-                let number = text
-                    .trim()
-                    .parse::<i16>()
-                    .ok()
-                    .filter(|n| (-max..=max).contains(n))
-                    .ok_or("색 조정 값의 범위를 확인하세요.")?;
-                preview_correction(v, target, epoch, |values| channel.set(values, number), cx)
-            },
-        );
-        panel = panel.child(ui.bound_slider(
-            label,
-            i32::from(value),
-            -i32::from(max)..=i32::from(max),
-            input.w(px(52.)).text_right(),
-            p.edit.can_cancel,
-            EditorCommand::Edit(EditCommand::ColorAdjustment(
-                ColorAdjustmentCommand::BeginLayer(target),
-            )),
-            move |v, value, _, _, cx| {
-                let _ = preview_correction(
-                    v,
-                    target,
-                    epoch,
-                    |values| channel.set(values, value as i16),
-                    cx,
-                );
-            },
-        ));
-    }
-    panel
-}
-
-#[derive(Clone, Copy)]
-enum CorrectionChannel {
-    Hue,
-    Saturation,
-    Value,
-    Brightness,
-    Contrast,
-}
-
-impl CorrectionChannel {
-    fn set(self, values: &mut ColorAdjustment, value: i16) {
-        *match self {
-            Self::Hue => &mut values.hue_degrees,
-            Self::Saturation => &mut values.saturation_percent,
-            Self::Value => &mut values.value_percent,
-            Self::Brightness => &mut values.brightness_percent,
-            Self::Contrast => &mut values.contrast_percent,
-        } = value;
-    }
-}
-
-fn preview_correction(
-    view: &mut EditorView,
-    target: LayerId,
-    epoch: u64,
-    update: impl FnOnce(&mut ColorAdjustment),
-    cx: &mut Context<EditorView>,
-) -> Result<(), &'static str> {
-    if view.host.project_epoch() != epoch {
-        return Err("편집 대상이 변경되었습니다.");
-    }
-    let projection = view.host.snapshot();
-    let draft = projection
-        .edit
-        .color_adjustment
-        .filter(|draft| draft.target == target)
-        .ok_or("색 조정이 종료되었습니다.")?;
-    let pending = view
-        .panels
-        .pending_correction
-        .filter(|(layer, _)| *layer == target);
-    let mut values = pending.map_or(draft.adjustment, |(_, values)| values);
-    let previous = values;
-    update(&mut values);
-    if values == previous && (pending.is_some() || draft.can_commit) {
-        return Ok(());
-    }
-    view.send_at(
-        projection.revision,
-        EditorCommand::Edit(EditCommand::ColorAdjustment(
-            ColorAdjustmentCommand::Preview(values),
-        )),
-        cx,
-    );
-    if view.notice.is_none() {
-        view.panels.failed_preview = false;
-        view.panels.pending_correction = Some((target, values));
-        view.panels.pending_preview = Some(PendingPreview::Correction {
-            epoch,
-            target,
-            value: values,
-            commit: false,
-        });
-    } else {
-        cancel_pending_preview(view);
-    }
-    Ok(())
 }

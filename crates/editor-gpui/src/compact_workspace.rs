@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::Disableable;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Page {
@@ -252,6 +253,26 @@ impl EditorView {
                 ),
             )
             .child(self.toolbar(PanelKind::CanvasActions, false, false, window, cx))
+            .child(
+                div().flex().flex_wrap().gap_1().children(
+                    [
+                        crate::commands::Command::Hue,
+                        crate::commands::Command::Brightness,
+                        crate::commands::Command::Blur,
+                    ]
+                    .map(|cmd| {
+                        let action = cmd.resolve(self);
+                        crate::controls::labeled(
+                            crate::controls::compact_button(("compact-effect", cmd as usize)),
+                            action.icon,
+                            action.label,
+                        )
+                        .disabled(!action.enabled)
+                        .min_h(px(44.))
+                        .on_click(cx.listener(move |v, _, w, cx| v.run_command(cmd, w, cx)))
+                    }),
+                ),
+            )
             .child(files)
             .when(self.host.supports_outlink(), |menu| {
                 menu.child(self.start_outlink_button(cx))
@@ -281,12 +302,8 @@ impl EditorView {
                 .child(
                     control("타임라인", true)
                         .min_h(px(44.))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if view.projection.animation.frames.is_empty() {
-                                view.send(EditorCommand::Animation(AnimationCommand::Enable), cx);
-                            }
-                            view.compact_page = Page::Timeline;
-                            cx.notify();
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.run_command(crate::commands::Command::Timeline, window, cx);
                         })),
                 ),
         )

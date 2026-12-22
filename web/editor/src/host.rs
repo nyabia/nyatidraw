@@ -31,7 +31,7 @@ extern "C" {
     fn position_canvas(x: f32, y: f32, width: f32, height: f32);
     fn show_canvas(visible: bool);
     fn canvas_dock_drag(active: bool);
-    fn clip_for_menu(x: f32, y: f32, width: f32, height: f32);
+    fn clip_for_overlays(edges: &[f32]);
     fn publish_protected_touch_bounds(width: f32, height: f32, edges: &[f32]);
     fn clip_for_quick_tools(edges: &[f32]);
     fn install_pen_scroll(handler: &JsValue);
@@ -258,13 +258,11 @@ impl EditorHost for WebHost {
     fn menus_over_live_canvas(&self) -> bool {
         true
     }
-    fn paint_menu_bounds(&self, bounds: Bounds<Pixels>) {
-        clip_for_menu(
-            bounds.origin.x.into(),
-            bounds.origin.y.into(),
-            bounds.size.width.into(),
-            bounds.size.height.into(),
-        );
+    fn clips_live_overlays(&self) -> bool {
+        true
+    }
+    fn overlay_surface_bounds(&self, _: &Window, bounds: &[Bounds<Pixels>]) {
+        clip_for_overlays(&panel_edges(bounds));
     }
     fn protected_touch_bounds(&self, window: &Window, bounds: &[Bounds<Pixels>]) {
         let size = window.viewport_size();
@@ -580,6 +578,7 @@ pub fn run() -> Result<(), JsValue> {
     let app = Application::with_platform(platform);
     let handle = app.run_embedded(|cx| {
         gpui_kit::init(cx);
+        nyatidraw_editor_gpui::install_overlay_surfaces(cx);
         for (index, (preset, more)) in CanvasDialog::presets().enumerate() {
             let [width, height] = preset.size;
             add_canvas_preset(index, preset.name, preset.ratio, width, height, more);

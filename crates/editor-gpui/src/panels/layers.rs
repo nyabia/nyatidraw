@@ -15,7 +15,6 @@ pub(super) struct LayerInteraction {
     rows: BTreeMap<LayerTreeNodeId, LayerRow>,
     menu: Option<menu::LayerMenu>,
     rename: Option<LayerRename>,
-    correction: Option<LayerId>,
     settings: Option<LayerSettings>,
 }
 
@@ -409,6 +408,7 @@ fn layer_settings(ui: &mut PanelUi, p: &UiProjection, layer: &LayerProjection) -
         ui.view.compact_workspace,
     );
     Popover::new("layer-settings")
+        .appearance(false)
         .anchor(Anchor::TopRight)
         .trigger(trigger)
         .open(open)
@@ -438,7 +438,7 @@ fn layer_settings(ui: &mut PanelUi, p: &UiProjection, layer: &LayerProjection) -
                 .child(controls);
             popover.child(
                 ui.view
-                    .measure_menu_surface(ui.view.pen_native(scroll.vertical(surface))),
+                    .panel_popup(ui.view.pen_native(scroll.vertical(surface))),
             )
         })
 }

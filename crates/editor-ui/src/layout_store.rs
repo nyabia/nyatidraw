@@ -1,5 +1,5 @@
 use nyatidraw_api::PanelKind;
-pub const PANELS: [PanelKind; 12] = [
+pub const PANELS: [PanelKind; 15] = [
     PanelKind::Canvas,
     PanelKind::Tools,
     PanelKind::Navigator,
@@ -12,6 +12,9 @@ pub const PANELS: [PanelKind; 12] = [
     PanelKind::QuickColors,
     PanelKind::ToolProperties,
     PanelKind::BrushSizes,
+    PanelKind::Adjustments,
+    PanelKind::Filters,
+    PanelKind::Timeline,
 ];
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PanelHeights {
@@ -23,7 +26,7 @@ impl PanelHeights {
         PANELS
             .iter()
             .position(|p| *p == panel)
-            .map(|i| self.values[i])
+            .and_then(|i| self.values.get(i).copied())
             .filter(|v| *v != 0)
     }
 }

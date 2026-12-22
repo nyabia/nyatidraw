@@ -3,20 +3,16 @@ use std::sync::Arc;
 use gpui_kit::{App, Bounds, Corners, Pixels, RenderImage, Size, Window, px, size};
 
 use crate::{
-    desktop_canvas::DesktopCanvasHandle, live_ink::LiveInkBridge,
+    desktop_canvas::DesktopCanvasHandle,
+    live_ink::{BackdropView, LiveInkBridge},
     texture_presenter::BackdropRequest,
 };
 
-use crate::live_ink::BackdropView as Viewport;
-
 #[derive(Default)]
 pub(crate) struct Backdrop {
-    requested: Option<(Viewport, bool)>,
-    pending: Option<(
-        Viewport,
-        async_channel::Receiver<Result<image::Frame, String>>,
-    )>,
-    displayed: Option<(Viewport, Arc<RenderImage>)>,
+    requested: Option<BackdropView>,
+    pending: Option<async_channel::Receiver<Result<image::Frame, String>>>,
+    displayed: Option<Arc<RenderImage>>,
 }
 
 impl Backdrop {
@@ -27,7 +23,7 @@ impl Backdrop {
 
     pub(crate) fn clear(&mut self, window: &mut Window, cx: &mut App) {
         self.invalidate();
-        if let Some((_, image)) = self.displayed.take() {
+        if let Some(image) = self.displayed.take() {
             cx.drop_image(image, Some(window));
         }
     }
@@ -42,7 +38,6 @@ impl Backdrop {
         bounds: Bounds<Pixels>,
         canvas: &DesktopCanvasHandle,
         ink: &LiveInkBridge,
-        hidden: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<(Size<Pixels>, Arc<RenderImage>)> {
@@ -50,77 +45,44 @@ impl Backdrop {
         let size_px = [bounds.size.width, bounds.size.height]
             .map(|v| (f64::from(f32::from(v)) * f64::from(scale)).round() as u32);
         if size_px.contains(&0) {
+            self.clear(window, cx);
             return None;
         }
         let viewport = ink.backdrop_view(size_px, scale);
-        let stable = viewport.stable;
-        let input_busy = viewport.input_busy;
-        if self
-            .displayed
-            .as_ref()
-            .is_some_and(|(old, _)| old.epoch != viewport.epoch)
-        {
+        if self.requested.as_ref() != Some(&viewport) {
             self.clear(window, cx);
+            let (reply, receiver) = async_channel::bounded(1);
+            canvas.request_backdrop(BackdropRequest {
+                size: size_px,
+                scale: f64::from(scale),
+                epoch: viewport.epoch,
+                reply,
+            });
+            self.requested = Some(viewport);
+            self.pending = Some(receiver);
+            return None;
         }
-        if let Some((captured, receiver)) = &self.pending {
-            let captured = captured.clone();
+        if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
                 Ok(Ok(frame)) => {
                     self.pending = None;
-                    if captured == viewport {
-                        let image = Arc::new(RenderImage::new([frame]));
-                        if let Some((_, previous)) = self.displayed.replace((captured, image)) {
-                            cx.drop_image(previous, Some(window));
-                        }
-                    }
+                    self.displayed = Some(Arc::new(RenderImage::new([frame])));
                 }
                 Ok(Err(error)) => {
                     self.pending = None;
-                    if hidden {
-                        ink.publish_activation_notice(error);
-                    }
+                    ink.publish_activation_notice(error);
                 }
                 Err(async_channel::TryRecvError::Closed) => self.pending = None,
                 Err(async_channel::TryRecvError::Empty) => {}
             }
         }
-        if !hidden && !stable {
-            self.invalidate();
+        if viewport.input_busy {
             return None;
         }
-        let reusable = stable
-            && self
-                .displayed
-                .as_ref()
-                .is_some_and(|(captured, _)| *captured == viewport);
-        if reusable {
-            self.pending = None;
-            self.requested = Some((viewport.clone(), hidden));
-        } else if self.requested.as_ref() != Some(&(viewport.clone(), hidden)) {
-            let (reply, receiver) = async_channel::bounded(1);
-            self.requested = Some((viewport.clone(), hidden));
-            self.pending = Some((viewport.clone(), receiver));
-            canvas.request_backdrop(BackdropRequest {
-                size: size_px,
-                scale: f64::from(scale),
-                epoch: viewport.epoch,
-                #[cfg(windows)]
-                urgent: hidden,
-                #[cfg(windows)]
-                input_serial: viewport.input_serial,
-                reply,
-            });
-        }
-        if !hidden {
-            return None;
-        }
-        self.displayed
-            .as_ref()
-            .filter(|(view, _)| *view == viewport && !input_busy)
-            .map(|(view, image)| {
-                let [w, h] = view.size.map(|v| px(v as f32 / view.scale));
-                (size(w, h), image.clone())
-            })
+        self.displayed.as_ref().map(|image| {
+            let [w, h] = size_px.map(|v| px(v as f32 / scale));
+            (size(w, h), image.clone())
+        })
     }
 }
 
@@ -132,8 +94,7 @@ pub(crate) fn paint(
     _: &mut App,
 ) {
     let Some((size, image)) = frame else { return };
-    // SetWindowPos rounds the physical origin and extent independently. Clip
-    // a previous image during a resize instead of stretching it to new bounds.
+    // SetWindowPos rounds the physical origin and extent independently.
     let scale = f64::from(window.scale_factor());
     let snap = |v: Pixels| px(((f64::from(f32::from(v)) * scale).round() / scale) as f32);
     let clip = Bounds::new(bounds.origin.map(snap), bounds.size.map(snap));

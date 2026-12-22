@@ -26,7 +26,7 @@ let previousBounds = "";
 let previousModal = "";
 let viewportBox = [0, 0, 0, 0];
 let quickTools = [];
-let menuBounds;
+let overlayBounds = [];
 
 export function position_canvas(x, y, width, height) {
   const css = `left:${x}px;top:${y}px;width:${Math.max(0, width)}px;height:${Math.max(0, height)}px`;
@@ -210,14 +210,12 @@ export function canvas_dock_drag(active) {
     slot.querySelector("canvas")?.dispatchEvent(new Event("nyati-hide-canvas"));
   }
   slot.toggleAttribute("data-dock-drag", active);
-  if (!active && menuBounds) {
-    menuBounds = undefined;
-    updateCanvasClip();
-  }
 }
 
-export function clip_for_menu(x, y, width, height) {
-  menuBounds = [x, y, x + width, y + height];
+export function clip_for_overlays(edges) {
+  const next = Array.from(edges);
+  if (next.length === overlayBounds.length && next.every((v, i) => v === overlayBounds[i])) return;
+  overlayBounds = next;
   updateCanvasClip();
 }
 
@@ -230,19 +228,46 @@ export function clip_for_quick_tools(edges) {
 // pointer hits, using window-local CSS pixels instead of the canvas bitmap size.
 function updateCanvasClip() {
   const [sx, sy, w, h] = viewportBox;
-  const edges = menuBounds ?? quickTools;
+  const rectangles = (edges) => {
+    const result = [];
+    for (let i = 0; i < edges.length; i += 4) {
+      const l = Math.max(0, edges[i] - sx), t = Math.max(0, edges[i + 1] - sy);
+      const r = Math.min(w, edges[i + 2] - sx), b = Math.min(h, edges[i + 3] - sy);
+      if (r > l && b > t) result.push([l, t, r, b]);
+    }
+    return result;
+  };
+  const intersects = ([l, t, r, b], [x1, y1, x2, y2]) =>
+    x1 < r && l < x2 && y1 < b && t < y2;
+  const subtract = (rect, other) => {
+    if (!intersects(rect, other)) return [rect];
+    const [l, t, r, b] = rect;
+    const [x1, y1, x2, y2] = other;
+    const il = Math.max(l, x1), it = Math.max(t, y1);
+    const ir = Math.min(r, x2), ib = Math.min(b, y2);
+    return [[l, t, r, it], [l, ib, r, b], [l, it, il, ib], [ir, it, r, ib]]
+      .filter(([x, y, xEnd, yEnd]) => xEnd > x && yEnd > y);
+  };
+  const overlays = rectangles(overlayBounds);
+  const tools = rectangles(quickTools);
+  const rectHoles = [];
   let holes = "";
-  for (let i = 0; i < edges.length; i += 4) {
-    const l = Math.max(0, edges[i] - sx), t = Math.max(0, edges[i + 1] - sy);
-    const r = Math.min(w, edges[i + 2] - sx), b = Math.min(h, edges[i + 3] - sy);
-    if (r <= l || b <= t) continue;
-    if (menuBounds || Math.abs(r - l - (b - t)) > 1) {
-      holes += `M${l} ${t}H${r}V${b}H${l}Z`;
-    } else {
+  for (const rect of [...overlays, ...tools]) {
+    const [l, t, r, b] = rect;
+    const roundTool = tools.includes(rect) && Math.abs(r - l - (b - t)) <= 1 &&
+      !overlays.some(other => intersects(rect, other)) &&
+      !tools.some(other => other !== rect && intersects(rect, other));
+    if (roundTool) {
       const radius = (r - l) / 2, y = (t + b) / 2;
       holes += `M${l} ${y}A${radius} ${radius} 0 1 0 ${r} ${y}A${radius} ${radius} 0 1 0 ${l} ${y}Z`;
+    } else {
+      // Keep holes disjoint so an even-odd clip never restores an overlapping area.
+      let parts = [rect];
+      for (const other of rectHoles) parts = parts.flatMap(part => subtract(part, other));
+      rectHoles.push(...parts);
     }
   }
+  for (const [l, t, r, b] of rectHoles) holes += `M${l} ${t}H${r}V${b}H${l}Z`;
   const clip = holes ? `path(evenodd, "M0 0H${w}V${h}H0Z${holes}")` : "";
   if (slot.style.clipPath !== clip) slot.style.clipPath = clip;
 }

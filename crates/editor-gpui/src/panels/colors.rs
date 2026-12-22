@@ -13,25 +13,19 @@ pub(super) enum ColorMode {
 }
 
 fn set_pin(view: &mut EditorView, index: usize, color: [u8; 4], cx: &mut Context<EditorView>) {
-    let Some(mut next) = view.panels.palette.clone() else {
-        return;
-    };
+    let mut next = view.palette.clone();
     let Some(pins) = next.toggle_pin(index, color) else {
         return;
     };
     match view.host.save_palette_pins(pins) {
-        Ok(()) => view.panels.palette = Some(next),
+        Ok(()) => view.palette = next,
         Err(message) => view.notice = Some(message),
     }
     cx.notify();
 }
 
 fn recent(ui: &mut PanelUi, p: &UiProjection) -> Div {
-    let palette = ui.view.panels.palette.get_or_insert_with(|| {
-        nyatidraw_editor_ui::palette::Palette::new(ui.view.host.palette_pins())
-    });
-    palette.observe(&p.recent_colors);
-    let slots = palette.slots;
+    let slots = ui.view.palette.slots;
     let vertical = ui.narrow_rail && !ui.horizontal_rail;
     let mut bar = row()
         .gap(px(3.))
@@ -74,6 +68,15 @@ fn recent(ui: &mut PanelUi, p: &UiProjection) -> Div {
                         .border_1()
                         .border_color(rgb(0x555555))
                         .bg(rgba(u32::from_be_bytes(p.brush_color))),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .text_xs()
+                        .bg(rgb(0x343434))
+                        .child("X"),
                 ),
         );
     bar = bar.child(swap);
@@ -165,60 +168,127 @@ fn recent(ui: &mut PanelUi, p: &UiProjection) -> Div {
         .absolute()
         .inset_0()
         .size_full();
-        bar = bar.child(
-            div()
-                .id(("palette-slot", index))
-                .relative()
-                .child(capture)
-                .flex_shrink_0()
-                .size(px(RECENT_EDGE))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    ui.cx.listener(move |view, _, _, cx| {
-                        view.panels.palette_press = None;
-                        view.panels.palette_down = Some(index);
-                        view.panels.palette_hold = Some(cx.spawn(async move |view, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(500))
-                                .await;
-                            let _ = view.update(cx, |view, cx| {
-                                if view.panels.palette_down == Some(index) {
-                                    view.panels.palette_press = Some(index);
-                                    set_pin(view, index, color, cx);
-                                }
-                            });
-                        }));
-                    }),
-                )
-                .child(
-                    Popover::new(("palette-menu", index))
-                        .mouse_button(MouseButton::Right)
-                        .anchor(Anchor::TopRight)
-                        .trigger(swatch)
-                        .open(open)
-                        .on_open_change(move |open, _, cx| {
-                            let _ = weak.update(cx, |view, cx| {
-                                if *open || view.panels.palette_menu == Some(index) {
-                                    view.panels.palette_menu = open.then_some(index);
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .when(open, |pop| {
-                            let menu = compact_button(("palette-pin", index))
-                                .child(if pinned {
-                                    "색상 고정 해제"
+        bar =
+            bar.child(
+                div()
+                    .id(("palette-slot", index))
+                    .relative()
+                    .child(capture)
+                    .flex_shrink_0()
+                    .size(px(RECENT_EDGE))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        ui.cx.listener(move |view, _, _, cx| {
+                            view.panels.palette_press = None;
+                            view.panels.palette_down = Some(index);
+                            view.panels.palette_hold = Some(cx.spawn(async move |view, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(500))
+                                    .await;
+                                let _ = view.update(cx, |view, cx| {
+                                    if view.panels.palette_down == Some(index) {
+                                        view.panels.palette_press = Some(index);
+                                        set_pin(view, index, color, cx);
+                                    }
+                                });
+                            }));
+                        }),
+                    )
+                    .child(
+                        Popover::new(("palette-menu", index))
+                            .appearance(false)
+                            .mouse_button(MouseButton::Right)
+                            .anchor(Anchor::TopRight)
+                            .trigger(swatch)
+                            .open(open)
+                            .on_open_change(move |open, _, cx| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    if *open || view.panels.palette_menu == Some(index) {
+                                        view.panels.palette_menu = open.then_some(index);
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .when(open, |pop| {
+                                let (glyph, label) = if pinned {
+                                    (IconName::PinOff, "색상 고정 해제")
                                 } else {
-                                    "색상 고정"
-                                })
+                                    (IconName::Pin, "색상 고정")
+                                };
+                                let menu = crate::controls::labeled(
+                                    compact_button(("palette-pin", index)),
+                                    glyph,
+                                    label,
+                                )
                                 .on_click(ui.cx.listener(move |view, _, _, cx| {
                                     set_pin(view, index, color, cx);
                                     view.panels.palette_menu = None;
                                 }));
-                            pop.child(ui.view.measure_menu_surface(menu))
-                        }),
-                ),
+                                pop.child(ui.view.panel_popup(div().p_1().child(menu)))
+                            }),
+                    ),
+            );
+    }
+    if ui.view.palette.extra_colors().next().is_some() {
+        let open = ui.view.panels.palette_more_open;
+        let weak = ui.cx.weak_entity();
+        let trigger = compact_ghost_button("quick-colors-more")
+            .size(px(RECENT_EDGE))
+            .p_0()
+            .tooltip("더 많은 최근 색상")
+            .accessibility_label("더 많은 최근 색상")
+            .children(editor_icon(IconName::Ellipsis).map(|icon| icon.size(px(16.))));
+        let extra_colors: Vec<_> = if open {
+            ui.view.palette.extra_colors().collect()
+        } else {
+            Vec::new()
+        };
+        let mut grid = column().gap(px(3.));
+        for (row_index, colors) in extra_colors.chunks(5).enumerate() {
+            let mut line = row().gap(px(3.));
+            for (column_index, &color) in colors.iter().enumerate() {
+                let label = format!("#{:08X}", u32::from_be_bytes(color));
+                line = line.child(
+                    compact_ghost_button(("extra-color", row_index * 5 + column_index))
+                        .size(px(RECENT_EDGE))
+                        .p_0()
+                        .tooltip(label.clone())
+                        .accessibility_label(label)
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(0x555555))
+                                .bg(rgba(u32::from_be_bytes(color))),
+                        )
+                        .on_click(ui.cx.listener(move |view, _, window, cx| {
+                            view.panels.palette_more_open = false;
+                            window.focus(&view.focus, cx);
+                            view.send(EditorCommand::Tool(ToolCommand::SetColor(color)), cx);
+                        })),
+                );
+            }
+            grid = grid.child(line);
+        }
+        bar = bar.child(
+            Popover::new("quick-colors-more-menu")
+                .appearance(false)
+                .anchor(Anchor::TopRight)
+                .trigger(trigger)
+                .open(open)
+                .on_open_change(move |open, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.panels.palette_more_open = *open;
+                        cx.notify();
+                    });
+                })
+                .when(open, |pop| {
+                    pop.child(ui.view.panel_popup(div().p_2().child(grid)))
+                }),
         );
+    } else {
+        bar = bar.child(div().size(px(RECENT_EDGE)).flex_shrink_0());
     }
     let scroll = ui.view.pen_scroll_target("quick-colors-scroll");
     let surface = div()
@@ -396,6 +466,7 @@ pub(super) fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
             let open = ui.view.panels.color_popup == Some(background);
             let weak = ui.cx.weak_entity();
             Popover::new(id)
+                .appearance(false)
                 .anchor(Anchor::TopRight)
                 .trigger(button)
                 .open(open)
@@ -412,7 +483,7 @@ pub(super) fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
                         .w(px(270.))
                         .p_2()
                         .child(picker(ui, p, 250., 285., background));
-                    pop.child(ui.view.measure_menu_surface(content))
+                    pop.child(ui.view.panel_popup(content))
                 })
                 .into_any_element()
         } else {

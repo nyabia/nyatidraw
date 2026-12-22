@@ -246,6 +246,42 @@ impl DesktopCanvasHandle {
         }
     }
 
+    pub(crate) fn set_overlay_clip(&self, clip: Option<(i32, i32, &[[i32; 4]])>) -> bool {
+        use windows::Win32::Graphics::Gdi::{
+            CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_ERROR, SetWindowRgn,
+        };
+
+        // SAFETY: the UI thread owns the HWND. SetWindowRgn transfers ownership
+        // of the region only on success; all other GDI handles are ours to delete.
+        unsafe {
+            let Some((width, height, holes)) = clip else {
+                return SetWindowRgn(self.hwnd, None, true) != 0;
+            };
+            let region = CreateRectRgn(0, 0, width, height);
+            if region.is_invalid() {
+                return false;
+            }
+            for &[left, top, right, bottom] in holes {
+                let hole = CreateRectRgn(left, top, right, bottom);
+                if hole.is_invalid() {
+                    let _ = DeleteObject(region.into());
+                    return false;
+                }
+                let result = CombineRgn(Some(region), Some(region), Some(hole), RGN_DIFF);
+                let _ = DeleteObject(hole.into());
+                if result == RGN_ERROR {
+                    let _ = DeleteObject(region.into());
+                    return false;
+                }
+            }
+            if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
+                let _ = DeleteObject(region.into());
+                return false;
+            }
+            true
+        }
+    }
+
     pub(crate) fn request_backdrop(&self, request: crate::texture_presenter::BackdropRequest) {
         self.lifetime.0.request_backdrop(request);
     }
@@ -1746,10 +1782,7 @@ impl CanvasSurfaceRenderer {
             backends: wgpu::Backends::DX12,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        // SAFETY: the parent destroys this HWND only after the render actor retires.
-        let parent = unsafe { GetParent(hwnd) }
-            .map_err(|error| format!("find canvas composition parent: {error}"))?;
-        let composition = composition_surface::CompositionSurface::new(parent)?;
+        let composition = composition_surface::CompositionSurface::new(hwnd)?;
         let surface = composition.create_surface(&instance)?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::None,

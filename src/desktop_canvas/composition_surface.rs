@@ -24,17 +24,17 @@ pub(super) struct CompositionSurface {
 }
 
 impl CompositionSurface {
-    pub(super) fn new(parent: HWND) -> Result<Self, String> {
+    pub(super) fn new(canvas: HWND) -> Result<Self, String> {
         let apartment = ActorMta::new()?;
-        // SAFETY: the parent HWND remains live until the actor retires its
-        // composition objects. GPUI owns the bottom target; use the top one.
+        // SAFETY: the input child outlives the render actor. Sharing its HWND
+        // makes the same window region clip input and the composed artwork.
         unsafe {
             let device: IDCompositionDesktopDevice =
                 DCompositionCreateDevice2(None::<&IUnknown>)
                     .map_err(|error| format!("create canvas composition device: {error}"))?;
             let target = device
-                .CreateTargetForHwnd(parent, true)
-                .map_err(|error| format!("create parent canvas target: {error}"))?;
+                .CreateTargetForHwnd(canvas, true)
+                .map_err(|error| format!("create child canvas target: {error}"))?;
             let visual = device
                 .CreateVisual()
                 .and_then(|visual| visual.cast::<IDCompositionVisual>())
@@ -81,10 +81,8 @@ impl CompositionSurface {
         }
         // SAFETY: every interface belongs to this actor's live device.
         unsafe {
-            self.visual
-                .SetOffsetX2(geometry.origin[0] as f32)
-                .and_then(|()| self.visual.SetOffsetY2(geometry.origin[1] as f32))
-                .and_then(|()| self.clip.SetRight2(geometry.width as f32))
+            self.clip
+                .SetRight2(geometry.width as f32)
                 .and_then(|()| self.clip.SetBottom2(geometry.height as f32))
                 .and_then(|()| {
                     if geometry.visible && geometry.width > 0 && geometry.height > 0 {
@@ -108,7 +106,7 @@ impl CompositionSurface {
 
 impl Drop for CompositionSurface {
     fn drop(&mut self) {
-        // SAFETY: the surface has dropped and the parent HWND is still retained.
+        // SAFETY: the surface has dropped and the canvas HWND is still retained.
         unsafe {
             let _ = self.visual.SetContent(None::<&IUnknown>);
             let _ = self.target.SetRoot(None::<&IDCompositionVisual>);

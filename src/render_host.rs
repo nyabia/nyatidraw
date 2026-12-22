@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crate::{
@@ -256,18 +256,12 @@ impl RenderHost {
     }
 }
 
-fn wait_for_batch(
-    inner: &Inner,
-    renderer: &CanvasSurfaceRenderer,
-    closing: bool,
-    prefetch: bool,
-) -> Pending {
+fn wait_for_batch(inner: &Inner, renderer: &CanvasSurfaceRenderer, closing: bool) -> Pending {
     let mut pending = inner
         .pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     while !pending.wake
-        && !prefetch
         && !closing
         && !inner.live_ink.is_saving_as()
         && !renderer.canvas.has_pending_artwork()
@@ -278,18 +272,9 @@ fn wait_for_batch(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
     if !pending.wake {
-        let delay = if prefetch
-            && !closing
-            && !inner.live_ink.is_saving_as()
-            && !renderer.canvas.has_pending_artwork()
-        {
-            Duration::from_millis(500)
-        } else {
-            Duration::from_millis(20)
-        };
         pending = inner
             .changed
-            .wait_timeout(pending, delay)
+            .wait_timeout(pending, Duration::from_millis(20))
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
     }
@@ -327,10 +312,8 @@ fn run(inner: &Inner) {
 
 fn render_loop(inner: &Inner, renderer: &mut CanvasSurfaceRenderer) {
     let mut closing = false;
-    let mut deferred_backdrop: Option<BackdropRequest> = None;
-    let mut last_prefetch: Option<Instant> = None;
     loop {
-        let work = wait_for_batch(inner, renderer, closing, deferred_backdrop.is_some());
+        let work = wait_for_batch(inner, renderer, closing);
         let _frame_batch = crate::performance::FrameBatch::begin(
             work.retire || work.controls.close || work.controls.reopen || work.controls.save_as,
         );
@@ -370,61 +353,31 @@ fn render_loop(inner: &Inner, renderer: &mut CanvasSurfaceRenderer) {
             closing = true;
         }
         if closing {
-            deferred_backdrop = None;
             renderer.canvas.poll_close();
             if work.wake
                 && let Err(error) = renderer.present_retained_frame()
             {
                 inner.live_ink.publish_workspace_error(error);
             }
-        } else {
-            if work.backdrop.is_some() {
-                deferred_backdrop = work.backdrop;
-            }
-            if deferred_backdrop.as_ref().is_some_and(|request| {
-                request.epoch != inner.live_ink.project_epoch()
-                    || request.reply.is_closed()
-                    || (!request.urgent
-                        && (!work.geometry.visible
-                            || request.input_serial != inner.live_ink.backdrop_input_state().0))
-            }) {
-                deferred_backdrop = None;
-            }
-            let capture_ready = deferred_backdrop.as_ref().is_some_and(|request| {
-                if request.urgent {
-                    !work.geometry.visible
-                } else {
-                    !work.wake
-                        && work.geometry.visible
-                        && !renderer.canvas.has_pending_artwork()
-                        && !inner.live_ink.is_saving_as()
-                        && !inner.live_ink.backdrop_input_state().1
-                        && last_prefetch.is_none_or(|last| last.elapsed() >= Duration::from_secs(3))
-                }
-            });
-            if capture_ready && let Some(request) = deferred_backdrop.take() {
-                renderer
-                    .canvas
-                    .poll_save_as(&renderer.device, &renderer.queue);
+            continue;
+        }
+        if !work.geometry.visible
+            && let Some(request) = work.backdrop
+            && !request.reply.is_closed()
+        {
+            renderer
+                .canvas
+                .poll_save_as(&renderer.device, &renderer.queue);
+            if request.epoch == inner.live_ink.project_epoch() {
                 let result = request.capture(renderer);
-                if !request.urgent {
-                    last_prefetch = Some(Instant::now());
-                }
                 if request.reply.try_send(result).is_ok() {
                     inner.live_ink.notify_ui();
                 }
                 continue;
             }
-            if !work.wake
-                && deferred_backdrop.is_some()
-                && !renderer.canvas.has_pending_artwork()
-                && !inner.live_ink.is_saving_as()
-            {
-                continue;
-            }
-            if let Err(error) = renderer.render() {
-                inner.live_ink.publish_workspace_error(error);
-            }
+        }
+        if let Err(error) = renderer.render() {
+            inner.live_ink.publish_workspace_error(error);
         }
     }
 }

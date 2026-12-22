@@ -19,7 +19,11 @@ impl EditorView {
             IconName::QrCode,
             "Outlink",
         )
-        .disabled(self.projection.edit.busy || self.projection.animation.playing)
+        .disabled(
+            self.projection.edit.busy
+                || self.projection.edit.color_adjustment.is_some()
+                || self.projection.animation.playing,
+        )
         .on_click(cx.listener(|view, _, window, cx| {
             view.menu = None;
             view.settings = None;
@@ -27,6 +31,7 @@ impl EditorView {
             view.panels.brush_property_open = None;
             view.panels.color_popup = None;
             view.panels.palette_menu = None;
+            view.panels.palette_more_open = false;
             view.notice = view.host.start_outlink().err();
             window.focus(&view.focus, cx);
             cx.notify();

@@ -1,11 +1,13 @@
 mod canvas_dialog;
 mod canvas_workspace;
 mod color_wheel;
+mod commands;
 mod compact_workspace;
 mod controls;
 mod dialog;
 mod dock;
 mod outlink;
+mod overlay_surfaces;
 mod panels;
 mod pen_scroll;
 mod preferences;
@@ -15,6 +17,7 @@ mod touch_regions;
 mod work_menu;
 pub use canvas_dialog::{CanvasDialog, CanvasDialogAction};
 use controls::{action_control, control};
+pub use overlay_surfaces::install_overlay_surfaces;
 use pen_scroll::PenScrollAxis;
 pub use pen_scroll::{PenScroll, PenScrollResult, PenScrollTarget};
 
@@ -179,7 +182,10 @@ pub trait EditorHost {
     fn menus_over_live_canvas(&self) -> bool {
         false
     }
-    fn paint_menu_bounds(&self, _bounds: Bounds<Pixels>) {}
+    fn clips_live_overlays(&self) -> bool {
+        false
+    }
+    fn overlay_surface_bounds(&self, _window: &Window, _bounds: &[Bounds<Pixels>]) {}
     /// Replaces the protected touch regions for the just-painted editor workspace.
     /// Bounds are clipped, window-local logical pixels with exclusive right/bottom edges.
     fn protected_touch_bounds(&self, _window: &Window, _bounds: &[Bounds<Pixels>]) {}
@@ -208,9 +214,9 @@ pub struct EditorView {
     pub(crate) host: Rc<dyn EditorHost>,
     projection: Rc<UiProjection>,
     pub(crate) panels: panels::PanelState,
+    palette: nyatidraw_editor_ui::palette::Palette,
     focus: FocusHandle,
     wheel: color_wheel::Wheel,
-    rotation: Option<controls::RotationField>,
     outlink_port: Option<outlink::PortField>,
     epoch: u64,
     resizing: Option<(usize, u16)>,
@@ -227,7 +233,7 @@ pub struct EditorView {
     dismissed: Option<String>,
     menu: Option<work_menu::WorkMenu>,
     settings: Option<preferences::BackgroundPicker>,
-    timeline: bool,
+    timeline: Option<bool>,
     notice: Option<String>,
     page: Option<canvas_dialog::PageDraft>,
 }
@@ -240,7 +246,6 @@ impl EditorView {
         Self {
             projection: Rc::new(UiProjection::empty()),
             wheel: color_wheel::Wheel::new(cx),
-            rotation: None,
             outlink_port: None,
             resizing: None,
             pending_dock_resize: None,
@@ -255,12 +260,13 @@ impl EditorView {
             pen_scroll_targets: Default::default(),
             epoch: host.project_epoch(),
             dismissed: None,
+            palette: nyatidraw_editor_ui::palette::Palette::new(host.palette_pins()),
             host,
             panels: Default::default(),
             focus,
             settings: None,
             menu: None,
-            timeline: true,
+            timeline: None,
             notice: None,
             page: None,
         }
@@ -270,12 +276,8 @@ impl EditorView {
         self.outlink_locked()
             || self.page.is_some()
             || self.settings.is_some()
-            || self.recent_menu_open()
+            || self.command_menu_open()
             || self.layer_menu_open()
-    }
-
-    fn recent_menu_open(&self) -> bool {
-        self.menu.as_ref().is_some_and(|menu| menu.recent_open)
     }
 
     fn send(&mut self, command: EditorCommand, cx: &mut Context<Self>) {
@@ -399,93 +401,39 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let snap = self.projection.clone();
+        use commands::Command::*;
+        use work_menu::Group;
         let mut bar = div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(2.))
             .when(top_row, |d| d.flex_shrink_0().whitespace_nowrap())
             .when(!top_row && !vertical, |d| d.flex_wrap())
-            .when(vertical, |d| {
-                d.flex_col().flex_nowrap().w_full().gap(px(3.))
-            });
-        match kind {
-            PanelKind::CanvasActions => {
-                bar = bar
-                    .child(self.command_button(
-                        "비우기",
-                        EditorCommand::Edit(EditCommand::ClearActiveLayer),
-                        snap.active_layer.is_some() && !snap.edit.busy,
-                        cx,
-                    ))
-                    .child(self.command_button(
-                        "흰 배경",
-                        EditorCommand::Layer(LayerCommand::AddWhiteBackground),
-                        !snap.edit.busy,
-                        cx,
-                    ))
-                    .child(self.command_button(
-                        "변형",
-                        EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Begin)),
-                        nyatidraw_editor_ui::can_begin_transform(&snap),
-                        cx,
-                    ))
-                    .child(
-                        action_control("캔버스", true).on_click(
-                            cx.listener(|view, _, window, cx| view.open_page(window, cx)),
-                        ),
-                    )
-                    .child(self.command_button(
-                        "취소",
-                        EditorCommand::Tool(ToolCommand::CancelGesture),
-                        snap.edit.can_cancel || snap.edit.has_selection,
-                        cx,
-                    ));
-            }
-            PanelKind::Viewport => {
-                for (label, command) in [
-                    ("맞춤", ViewportCommand::FitDocument),
-                    ("1:1", ViewportCommand::ActualPixels),
-                    ("−", ViewportCommand::ZoomSteps(-1)),
-                    ("+", ViewportCommand::ZoomSteps(1)),
-                ] {
-                    bar = bar.child(self.command_button(
-                        label,
-                        EditorCommand::Viewport(command),
-                        true,
-                        cx,
-                    ));
-                }
-                let angle = snap.viewport.rotation_millidegrees;
-                let enabled = self.host.supports_command(&EditorCommand::Viewport(
-                    ViewportCommand::SetRotationMillidegrees(0),
-                ));
-                let rotation = self
-                    .rotation
-                    .get_or_insert_with(|| controls::RotationField::new(angle, window, cx))
-                    .render(angle, enabled, window, cx);
-                bar = bar
-                    .child(format!("{}%", snap.viewport.zoom_ppm / 10_000))
-                    .child(controls::separator(!vertical))
-                    .child(self.pen_native(rotation))
-                    .child(self.command_button(
-                        "0°",
-                        EditorCommand::Viewport(ViewportCommand::ResetRotation),
-                        true,
-                        cx,
-                    ))
-                    .child(
-                        self.command_button(
-                            "좌우 반전",
-                            EditorCommand::Viewport(ViewportCommand::ToggleMirrorHorizontal),
-                            true,
-                            cx,
-                        )
-                        .toggled(snap.viewport.mirrored_horizontal),
-                    );
-            }
+            .when(vertical, |d| d.flex_col().flex_nowrap().w_full());
+        bar = match kind {
+            PanelKind::CanvasActions => bar
+                .children([ClearLayer, Transform, Cancel].map(|cmd| self.ribbon_command(cmd, cx)))
+                .child(self.menu_trigger(Group::MoreEdit, window, cx)),
+            PanelKind::Viewport => bar
+                .child(self.ribbon_command(Fit, cx))
+                .child(self.ribbon_command(ZoomOut, cx))
+                .child(
+                    div()
+                        .text_center()
+                        .min_w(px(36.))
+                        .child(format!("{}%", self.projection.viewport.zoom_ppm / 10_000)),
+                )
+                .child(self.ribbon_command(ZoomIn, cx))
+                .child(controls::separator(!vertical))
+                .child(self.ribbon_command(ResetAngle, cx))
+                .child(self.ribbon_command(Mirror, cx)),
+            PanelKind::Adjustments => bar
+                .child(self.ribbon_command(Hue, cx))
+                .child(self.menu_trigger(Group::MoreAdjustments, window, cx)),
+            PanelKind::Filters => bar.child(self.ribbon_command(Blur, cx)),
+            PanelKind::Timeline => bar.child(self.ribbon_command(Timeline, cx)),
             _ => return panels::panel(kind, self, window, cx),
-        }
+        };
         bar.into_any_element()
     }
 
@@ -495,58 +443,28 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        use commands::Command::*;
         let mut bar = div()
             .flex()
             .items_center()
-            .min_h(px(36.))
             .flex_shrink_0()
             .whitespace_nowrap()
-            .gap_1();
-        for (label, action) in [
-            ("새 그림", FileAction::New(self.host.new_canvas_spec())),
-            ("열기", FileAction::Open),
-            ("저장", FileAction::Save),
-            ("PNG 복사", FileAction::CopyPng),
-        ] {
-            if self.host.outlink_session()
-                && matches!(action, FileAction::Open | FileAction::New(_))
-            {
-                continue;
+            .gap(px(2.));
+        for command in [New, Open, Save] {
+            if command.available_in(self) {
+                bar = bar.child(self.ribbon_command(command, cx));
             }
-            let enabled = self.host.can_file(action);
-            let button = action_control(label, enabled);
-            bar = bar.child(button.when(enabled, |b| {
-                b.on_click(cx.listener(move |v, _, w, cx| v.file_button_action(action, w, cx)))
-            }));
         }
-        let s = self.projection.clone();
         bar = bar
+            .child(self.menu_trigger(work_menu::Group::MoreFiles, window, cx))
             .child(controls::separator(true))
-            .child(self.command_button(
-                "실행 취소",
-                EditorCommand::History(HistoryCommand::Undo),
-                s.history.entries.len() > 1 || s.history.has_older_entries,
-                cx,
-            ))
-            .child(self.command_button(
-                "다시 실행",
-                EditorCommand::History(HistoryCommand::Redo),
-                true,
-                cx,
-            ));
+            .child(self.ribbon_command(Undo, cx))
+            .child(self.ribbon_command(Redo, cx));
         for &kind in top {
-            if !self.visible(kind) {
-                continue;
+            if self.visible(kind) {
+                let content = self.toolbar(kind, true, false, window, cx);
+                bar = bar.child(self.top_toolbar_target(kind, content, cx));
             }
-            let content = self.toolbar(kind, true, false, window, cx);
-            bar = bar.child(self.top_toolbar_target(kind, content, cx));
-        }
-        if !s.animation.frames.is_empty() {
-            bar = bar.child(
-                control("타임라인", true).on_click(cx.listener(|v, _, _, cx| {
-                    v.toggle_timeline(cx);
-                })),
-            );
         }
         if let Some((status, retry)) = self.host.file_status() {
             let mut caption = self.projection.document_title.to_string();
@@ -569,12 +487,13 @@ impl EditorView {
     }
 
     fn actions(&mut self, top: &[PanelKind], window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let bar = if let Some(menu) = &self.menu {
-            self.work_menu(menu, window, cx)
+        let classic = self.classic_menu();
+        let bar = if classic {
+            self.work_menu(window, cx)
         } else {
             self.drawing_actions(top, window, cx)
         };
-        let scroll_id = if self.menu.is_some() {
+        let scroll_id = if classic {
             "work-menu-scroll"
         } else {
             "actions-scroll"
@@ -586,7 +505,12 @@ impl EditorView {
             .items_center()
             .min_w_0()
             .flex_shrink_0()
-            .bg(rgb(theme::TOOLBAR))
+            .h(px(38.))
+            .bg(rgb(if classic {
+                theme::MENU_BAR
+            } else {
+                theme::TOOLBAR
+            }))
             .on_drop(cx.listener(|view, drag: &dock::PanelDrag, _, cx| {
                 if drag.0.is_toolbar() {
                     view.send(
@@ -599,9 +523,20 @@ impl EditorView {
                 }
             }))
             .child(
-                action_control("메뉴", true)
-                    .flex_shrink_0()
-                    .on_click(cx.listener(|v, _, w, cx| v.toggle_work_menu(w, cx))),
+                controls::ribbon_button(
+                    "menu-toggle",
+                    if classic { "메뉴 닫기" } else { "메뉴" },
+                    if classic {
+                        gpui_kit::assets::IconName::X
+                    } else {
+                        gpui_kit::assets::IconName::Menu
+                    },
+                    "",
+                    true,
+                )
+                .toggled(classic)
+                .flex_shrink_0()
+                .on_click(cx.listener(|v, _, w, cx| v.toggle_work_menu(w, cx))),
             )
             .child(controls::separator(true))
             .child(touch_regions::pen_scroll(
@@ -619,29 +554,31 @@ impl EditorView {
                 &scroll,
                 PenScrollAxis::Horizontal,
             ))
-            .when(self.compact_dock, |d| {
+            .when(self.compact_dock && !classic, |d| {
                 d.child(self.compact_dock_controls(cx))
             })
-            .when_some(self.host.picker_label(), |bar, label| {
-                bar.child(
-                    div()
-                        .min_w_0()
-                        .max_w(px(180.))
-                        .truncate()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(theme::DIALOG_SURFACE))
-                        .text_color(rgb(theme::FOREGROUND))
-                        .text_sm()
-                        .child(label),
-                )
+            .when(!classic, |bar| {
+                bar.when_some(self.host.picker_label(), |bar, label| {
+                    bar.child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(180.))
+                            .truncate()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(theme::DIALOG_SURFACE))
+                            .text_color(rgb(theme::FOREGROUND))
+                            .text_sm()
+                            .child(label),
+                    )
+                })
+                .children(self.browser_save_control(cx))
+                .when(self.host.supports_outlink(), |bar| {
+                    bar.child(self.start_outlink_button(cx))
+                })
+                .children(self.host.update_control())
             })
-            .children(self.browser_save_control(cx))
-            .when(self.host.supports_outlink(), |bar| {
-                bar.child(self.start_outlink_button(cx))
-            })
-            .children(self.host.update_control())
     }
 
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -653,12 +590,12 @@ impl EditorView {
         if self.handle_layer_key(e, window, cx) {
             return;
         }
-        if self.recent_menu_open() {
-            return;
-        }
         if key == "escape" && self.menu.is_some() {
             self.close_work_menu(window, cx);
             cx.stop_propagation();
+            return;
+        }
+        if self.command_menu_open() {
             return;
         }
         if key == "escape" && self.panels.cancel_reference_contact() {
@@ -683,6 +620,17 @@ impl EditorView {
                 "enter" if !e.is_held => self.commit_page(false, window, cx),
                 "escape" => self.close_page(window, cx),
                 "tab" => self.focus_page_field(e.keystroke.modifiers.shift, window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(adjustment) = self.projection.edit.color_adjustment.as_ref() {
+            match key {
+                "escape" if !e.is_held => self.run_command(commands::Command::Cancel, window, cx),
+                "enter" if !e.is_held && self.focus.is_focused(window) => {
+                    panels::apply_adjustment(self, adjustment.target, cx);
+                }
                 _ => return,
             }
             cx.stop_propagation();
@@ -831,9 +779,9 @@ impl Render for EditorView {
             self.epoch = epoch;
             self.panels.reset_document(window, cx);
             self.wheel.cancel();
-            self.rotation = None;
             self.page = None;
             self.menu = None;
+            self.timeline = None;
             self.settings = None;
             self.notice = None;
             self.dismissed = None;
@@ -847,6 +795,7 @@ impl Render for EditorView {
         if self.projection.drawing_tool != projection.drawing_tool {
             self.panels.brush_property_open = None;
         }
+        self.palette.observe(&projection.recent_colors);
         self.projection = Rc::new(projection);
         if let Some(reason) = rejected {
             panels::cancel_pending_preview(self);
@@ -912,19 +861,20 @@ impl Render for EditorView {
                         .child(self.dock_node(state.dock.root(), 1, width, window, cx)),
                 );
         }
-        if !self.compact_workspace && self.timeline && !state.animation.frames.is_empty() {
+        if !self.compact_workspace && self.timeline_visible() {
             root = root.child(panels::animation(self, window, cx));
         }
-        let recent_open = self.recent_menu_open();
-        let menu_open = recent_open || self.layer_menu_open();
+        let menu_open = self.command_menu_open()
+            || self.layer_menu_open()
+            || self.panels.color_popup.is_some()
+            || self.panels.palette_menu.is_some()
+            || self.panels.palette_more_open
+            || self.panels.brush_property_open.is_some();
         let show_canvas = self.canvas_drawn
             && self.page.is_none()
             && self.settings.is_none()
-            && !recent_open
-            && ((!self.layer_menu_open()
-                && self.panels.color_popup.is_none()
-                && self.panels.palette_menu.is_none()
-                && self.panels.brush_property_open.is_none())
+            && (!menu_open
+                || self.host.clips_live_overlays()
                 || self.host.menus_over_live_canvas());
         self.host.document_canvas_visible(show_canvas);
         self.host
@@ -932,6 +882,13 @@ impl Render for EditorView {
         if self.host.uses_browser_canvas_dialog() {
             self.host
                 .present_canvas_dialog(self.browser_canvas_dialog());
+        }
+        if let Some(adjustment) = state.edit.color_adjustment.as_ref()
+            && self.canvas_drawn
+            && self.settings.is_none()
+            && self.page.is_none()
+        {
+            root = root.child(panels::adjustment_overlay(self, adjustment, window, cx));
         }
         if let Some(dialog) = self.page_dialog(window, cx) {
             root = root.child(self.pen_overlay(dialog));

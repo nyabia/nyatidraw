@@ -77,7 +77,8 @@ enum Role {
     Protected(Rc<RefCell<TouchRegions>>),
     QuickTool(Rc<RefCell<TouchRegions>>),
     Notice(Rc<RefCell<TouchRegions>>),
-    Menu(Rc<dyn EditorHost>),
+    Menu,
+    Tooltip,
     PenFrame(PenScroll),
     PenPort(PenScrollTarget, PenScrollAxis),
     PenBlock(PenScroll, bool),
@@ -95,6 +96,10 @@ fn geometry(child: impl IntoElement, role: Role) -> TouchGeometry {
         child: child.into_any_element(),
         role,
     }
+}
+
+pub(super) fn tooltip_surface(child: impl IntoElement) -> AnyElement {
+    geometry(child, Role::Tooltip).into_any_element()
 }
 
 pub(super) fn pen_scroll(
@@ -131,11 +136,7 @@ impl EditorView {
     }
 
     pub(super) fn measure_menu_surface(&self, child: impl IntoElement) -> AnyElement {
-        let child = child.into_any_element();
-        if !self.host.menus_over_live_canvas() {
-            return child;
-        }
-        geometry(child, Role::Menu(self.host.clone())).into_any_element()
+        geometry(child, Role::Menu).into_any_element()
     }
 
     pub(super) fn protect_canvas_control(&self, child: impl IntoElement) -> AnyElement {
@@ -239,8 +240,14 @@ impl Element for TouchGeometry {
                 self.child.paint(window, cx);
                 regions.borrow_mut().publish(host.as_ref(), window);
             }
-            Role::Menu(host) => {
-                host.paint_menu_bounds(bounds.intersect(&window.content_mask().bounds));
+            Role::Menu | Role::Tooltip => {
+                let bounds = if matches!(self.role, Role::Tooltip) {
+                    // GPUI Kit's tooltip surface has a three-quarter-rem margin.
+                    bounds.inset(window.rem_size() * 0.75)
+                } else {
+                    bounds
+                };
+                overlay_surfaces::record(bounds, window, cx);
                 self.child.paint(window, cx);
             }
             role

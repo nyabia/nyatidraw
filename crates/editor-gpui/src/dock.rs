@@ -31,7 +31,8 @@ impl PanelLayout {
         let breakpoint = match kind {
             PanelKind::Layers => 230.,
             PanelKind::Viewport | PanelKind::ToolProperties => 168.,
-            PanelKind::QuickColors => 130.,
+            PanelKind::QuickColors | PanelKind::CanvasActions => 130.,
+            PanelKind::Adjustments | PanelKind::Filters | PanelKind::Timeline => 90.,
             PanelKind::Navigator => 160.,
             PanelKind::History => 125.,
             PanelKind::Brush | PanelKind::Color => 102.,
@@ -243,7 +244,10 @@ pub(super) fn title(panel: PanelKind) -> &'static str {
         PanelKind::Layers => "레이어",
         PanelKind::History => "히스토리",
         PanelKind::Navigator => "내비게이터",
-        PanelKind::CanvasActions => "캔버스 작업",
+        PanelKind::CanvasActions => "레이어·편집",
+        PanelKind::Adjustments => "색상 보정",
+        PanelKind::Filters => "필터",
+        PanelKind::Timeline => "타임라인",
         PanelKind::Viewport => "보기",
         PanelKind::QuickColors => "최근 색상",
     }
@@ -297,9 +301,6 @@ impl EditorView {
     }
 
     pub(super) fn enabled_panel(&self, panel: PanelKind) -> bool {
-        if panel == PanelKind::ToolProperties && self.projection.edit.color_adjustment.is_some() {
-            return true;
-        }
         self.host.panel_visible(match panel {
             PanelKind::Tools => "tools",
             PanelKind::Brush | PanelKind::BrushSizes | PanelKind::ToolProperties => "brush",
@@ -308,7 +309,11 @@ impl EditorView {
             PanelKind::History => "history",
             PanelKind::Navigator => "navigator",
             PanelKind::Canvas => return true,
-            PanelKind::CanvasActions | PanelKind::Viewport => "toolbar",
+            PanelKind::CanvasActions
+            | PanelKind::Viewport
+            | PanelKind::Adjustments
+            | PanelKind::Filters
+            | PanelKind::Timeline => "toolbar",
         })
     }
     pub(super) fn dock_min_width(&self, node: &DockNode, compact: bool) -> f32 {
@@ -324,9 +329,8 @@ impl EditorView {
             }) {
                 return 0.;
             }
-            let editing = kind == PanelKind::ToolProperties
-                && (self.projection.edit.transform.is_some()
-                    || self.projection.edit.color_adjustment.is_some());
+            let editing =
+                kind == PanelKind::ToolProperties && self.projection.edit.transform.is_some();
             if compact && (editing || self.panels.expanded_dock == Some(kind)) {
                 return match measure_axis {
                     DockAxis::Horizontal => 300.,
@@ -556,13 +560,10 @@ impl EditorView {
             }
             DockNode::Panel(p) => self.dock_panel(*p, extent, None, window, cx),
             DockNode::Tabs { active, panels } => {
-                let properties = PanelKind::ToolProperties;
-                let correction_tab = self.projection.edit.color_adjustment.is_some()
-                    && panels.contains(&properties)
-                    && self.visible(properties);
-                let Some(selected) = correction_tab
-                    .then_some(properties)
-                    .or_else(|| panels.get(*active).copied().filter(|p| self.visible(*p)))
+                let Some(selected) = panels
+                    .get(*active)
+                    .copied()
+                    .filter(|p| self.visible(*p))
                     .or_else(|| panels.iter().copied().find(|p| self.visible(*p)))
                 else {
                     return div().into_any_element();
@@ -753,7 +754,7 @@ impl EditorView {
         let panel = if kind == PanelKind::Canvas {
             self.canvas_drawn = true;
             self.canvas_workspace(window, cx)
-        } else if matches!(kind, PanelKind::CanvasActions | PanelKind::Viewport) {
+        } else if kind.is_toolbar() && kind != PanelKind::QuickColors {
             div()
                 .flex_shrink_0()
                 .child(self.toolbar(kind, horizontal_rail, layout.narrow, window, cx))
