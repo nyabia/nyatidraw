@@ -4581,7 +4581,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "async-channel",
  "embed-resource",
@@ -4624,29 +4624,29 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-api"
-version = "0.1.39"
+version = "0.1.40"
 
 [[package]]
 name = "nyatidraw-brush"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "nyatidraw-input",
 ]
 
 [[package]]
 name = "nyatidraw-diagnostics"
-version = "0.1.39"
+version = "0.1.40"
 
 [[package]]
 name = "nyatidraw-document"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "nyatidraw-api",
 ]
 
 [[package]]
 name = "nyatidraw-editor"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4661,7 +4661,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-editor-gpui"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "gpui-kit",
  "image",
@@ -4677,7 +4677,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-editor-ui"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4688,7 +4688,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-gpui-web"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "gpui-kit",
  "nyatidraw-api",
@@ -4702,7 +4702,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-history"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4711,11 +4711,11 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-input"
-version = "0.1.39"
+version = "0.1.40"
 
 [[package]]
 name = "nyatidraw-input-platform"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "nyatidraw-input",
  "windows 0.101.0",
@@ -4723,14 +4723,14 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-input-queue"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "nyatidraw-input",
 ]
 
 [[package]]
 name = "nyatidraw-outlink"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "httparse",
  "png",
@@ -4744,7 +4744,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-paint-cpu"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4755,7 +4755,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-paint-gpu"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "async-channel",
  "nyatidraw-api",
@@ -4771,7 +4771,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-png-io"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-tiles",
@@ -4780,7 +4780,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-project"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4795,7 +4795,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-project-redb"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "blake3",
  "nyatidraw-api",
@@ -4817,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-project-web"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "blake3",
  "nyatidraw-api",
@@ -4832,7 +4832,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-stroke"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "nyatidraw-api",
  "nyatidraw-brush",
@@ -4843,7 +4843,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-tiles"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "blake3",
  "nyatidraw-api",
@@ -4851,7 +4851,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-web"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "base64 0.23.1",
  "js-sys",
@@ -4874,7 +4874,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-web-bundle"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "serde_json",
  "sha2",
@@ -4884,7 +4884,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-web-core"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "blake3",
  "nyatidraw-api",
@@ -4900,7 +4900,7 @@ dependencies = [
 
 [[package]]
 name = "nyatidraw-web-worker"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "image-webp",
  "nyatidraw-api",
