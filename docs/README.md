@@ -2,7 +2,7 @@
 
 처음 그릴 때는 [사용자 안내](https://nyabia.github.io/nyatidraw/docs/)를 읽는다. 개발 중 판단이 필요할 때는 질문에 맞는 문서를 고른다.
 
-[입력 원칙](research/high-resolution-mouse-input.md) · [GPU 그리기와 저장](decisions/ADR-0072-gpu-ink.md) · [편집기 버튼과 전환](decisions/ADR-0070-editor-controls.md) · [컴팩트 리본과 클래식 메뉴](decisions/ADR-0074-compact-ribbon.md) · [Outlink 저장과 연결](decisions/ADR-0069-outlink.md)
+[제품의 목적](../PRODUCT.md#product-purpose) · [입력 원칙](research/high-resolution-mouse-input.md) · [GPU 그리기와 저장](decisions/ADR-0072-gpu-ink.md) · [편집기 버튼과 전환](decisions/ADR-0070-editor-controls.md) · [컴팩트 리본과 클래식 메뉴](decisions/ADR-0074-compact-ribbon.md) · [Outlink 저장과 연결](decisions/ADR-0069-outlink.md)
 
 ## 문서 지도
 
@@ -13,6 +13,7 @@
 | 그림을 열어서 저장하기까지 어느 소스를 따라가나? | [소스 읽기 지도](briefing.md), [아키텍처](architecture.md) |
 | 새 편집기의 대화상자, 테두리, 포커스는 어떤 색을 쓰나? | [편집기 컬러 테마](editor-color-theme.md) |
 | 왜 그렇게 만들었고 어떤 결정이 대체됐나? | [결정 색인](decisions/README.md) |
+| 왜 GPU를 우선하고 원본과 이력은 어떻게 지키나? | [GPU 미리보기와 작품 확정](decisions/ADR-0075-gpu-previews.md), [보정과 블러](color-adjustments.md), [성능 계약](performance.md) |
 | 무엇을 실제 어디서 검증했나? | [측정 기록](measurements/), [배포판별 변경](releases/) |
 
 아래는 작업별 참고 자료다. 날짜가 붙은 기록은 당시 실행 결과이며 현재 지원표가 아니다.

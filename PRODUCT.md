@@ -12,7 +12,9 @@ Rust. GPUI provides the editing controls; separate hosts connect input and wgpu 
 
 ## Product Purpose
 
-NyatiDraw is for making **draft-quality game art without breaking the flow of development**. Open a PNG next to a Godot project, sketch or adjust it, save, and get back to the game. Returning tomorrow should reopen the editable artwork, not just its flattened export. “Draft” describes how soon a drawing is useful, not permission to lose pixels, layers or history.
+NyatiDraw keeps artists and game developers **in the flow of making art**. Open a PNG next to a Godot project or start a sketch with no setup. See the stroke follow the hand, judge a change against the same picture in the same position, then save, close and return to the game. A quick draft can grow into an illustration or an animation. Reopening it tomorrow must preserve its editable pixels, layers and history.
+
+Speed matters wherever a person waits. Protect time to the first usable canvas, input-to-display latency, interactive preview speed and safe close time together. A faster effect that stalls the next stroke or moves the picture under the artist's hand fails this goal.
 
 ## Users
 
@@ -33,7 +35,9 @@ Raster editing comes first. Keep input queues bounded, load visible content befo
 ## Product Principles
 
 1. **Open fast.** Get to a drawable canvas before initializing tools the artist has not used. Measure time to a usable canvas, not just time to create a window.
-2. **Let the GPU draw.** Paint image and mask strokes, wet tools and brush samples with wgpu. Capture changed tiles from the actual stroke. A second software rasterizer in the save path doubles the work and can silently change the artwork. Keep verified, exact tile bytes for undo, device recovery, reopening and export. A failed GPU operation must leave the previous durable state intact.
+2. **Keep interactive pixel work on the GPU.** Use wgpu for painting, masks, wet tools, compositing, color adjustments, filters and their previews. Minimize CPU work and transfers in both desktop and web builds. Reuse resident data, update only affected regions and keep preview pixels on the GPU while controls move. Read the affected tiles once on confirmation. Never repaint the result on the CPU for saving.
+   - The CPU handles input, command ordering, bounded work planning, integrity checks, history and file I/O. Keep verified tile bytes for undo, device recovery, reopening and export. GPU failures must preserve the last confirmed artwork.
+   - Create effect resources on demand. Measure the whole interaction, including transfers, queue waits and first use. Document any exception with the affected backend, cost, reason and a way to revisit it. See [GPU previews and confirmation](docs/decisions/ADR-0075-gpu-previews.md).
    - Preserve the most precise coordinates the platform gives us, in order and without waiting for future samples. Keep user-selected stabilization separate and off by default. Only a demonstrated integer mouse grid justifies bounded reconstruction. Keep the system cursor's speed and acceleration. Revisit exceptions with slow, zoomed-out traces from the affected platform.
 3. **Autosave confirmed artwork.** A preview can be discarded. A confirmed edit must survive a successful save and reopen. A queued write is not a completed save; a recovery copy is not a backup.
 4. **Close fast, without pretending to save.** Keep compression and file I/O off the input path. Wait for necessary durable work and expose failures rather than silently losing the last edit. Do not promise that a forced process or tab termination flushes pending work.

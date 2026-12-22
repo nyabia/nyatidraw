@@ -86,3 +86,4 @@ Windows와 웹 편집 UI의 구현과 검증은 [ADR-0066](ADR-0066-gpui-editor.
 - [0072 · GPU 잉크를 그대로 저장](ADR-0072-gpu-ink.md)
 - [0073 · 데스크톱과 웹의 의존성 및 NTDR 호환성](ADR-0073-stable-dependencies.md)
 - [0074 · 컴팩트 리본과 클래식 메뉴](ADR-0074-compact-ribbon.md) · 설계 채택. 리본의 버튼 표기는 0070을 보완한다.
+- [0075 · GPU 미리보기와 작품 확정](ADR-0075-gpu-previews.md) · 0072의 원칙을 보정과 필터까지 확장한다.
