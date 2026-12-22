@@ -38,6 +38,7 @@ Raster editing comes first. Keep input queues bounded, load visible content befo
 3. **Autosave confirmed artwork.** A preview can be discarded. A confirmed edit must survive a successful save and reopen. A queued write is not a completed save; a recovery copy is not a backup.
 4. **Close fast, without pretending to save.** Keep compression and file I/O off the input path. Wait for necessary durable work and expose failures rather than silently losing the last edit. Do not promise that a forced process or tab termination flushes pending work.
 5. **Keep game assets usable.** The editable `.ntdr` and the engine-ready PNG have different jobs. An export failure must not destroy a saved project. Add features only if opening, drawing, saving and returning to the game still works.
+6. **Keep drawing actions within reach.** Give frequent commands and pinned or recent colors stable, one-tap positions. Show their shortcuts where people use them. Keep the canvas in place when opening the [full menu](docs/decisions/ADR-0074-compact-ribbon.md). New commands need a place in the menu before they earn space on the ribbon.
 
 ## Evidence on Hand
 

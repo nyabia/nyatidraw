@@ -2,7 +2,7 @@
 
 처음 그릴 때는 [사용자 안내](https://nyabia.github.io/nyatidraw/docs/)를 읽는다. 개발 중 판단이 필요할 때는 질문에 맞는 문서를 고른다.
 
-[입력 원칙](research/high-resolution-mouse-input.md) · [GPU 그리기와 저장](decisions/ADR-0072-gpu-ink.md) · [편집기 버튼과 전환](decisions/ADR-0070-editor-controls.md) · [Outlink 저장과 연결](decisions/ADR-0069-outlink.md)
+[입력 원칙](research/high-resolution-mouse-input.md) · [GPU 그리기와 저장](decisions/ADR-0072-gpu-ink.md) · [편집기 버튼과 전환](decisions/ADR-0070-editor-controls.md) · [컴팩트 리본과 클래식 메뉴](decisions/ADR-0074-compact-ribbon.md) · [Outlink 저장과 연결](decisions/ADR-0069-outlink.md)
 
 ## 문서 지도
 

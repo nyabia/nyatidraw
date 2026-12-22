@@ -55,7 +55,7 @@
 | Web UI 합성 | [Windows composition host와 후속 플랫폼 어댑터 계약](ADR-0046-web-ui-over-native-canvas.md) |
 | 히스토리/도구 창 | [128단계 우회, 세 패널 분리와 목업 단축키 복원](ADR-0047-bounded-history-and-brush-panels.md) |
 | 저장 크기 | [타일 무손실 압축, 참조 회수와 최신 redb/SQLite 비교](ADR-0048-compressed-tile-storage.md) |
-| 현재 저장소 | [redb 4.2와 제거 가능한 알파 자동 변환](ADR-0049-redb4-alpha-upgrade.md) |
+| 알파 변환 | [redb 4.2와 제거 가능한 알파 자동 변환](ADR-0049-redb4-alpha-upgrade.md) |
 | 그림 클립보드 | [원본 픽셀 보존 형식, Windows PNG 교환과 실패 원자성](ADR-0050-artwork-clipboard.md) |
 | 기본 브러시 표현 | [독립 필압·경도·도구 기억과 engine1/2 저장 호환](ADR-0051-basic-brush-controls.md) |
 | 보기/임시 색 채취 | [반전 좌표·원래 도구 유지·표시 합성의 Solo 의미](ADR-0052-view-and-temporary-picker.md) |
@@ -84,3 +84,5 @@ Windows와 웹 편집 UI의 구현과 검증은 [ADR-0066](ADR-0066-gpui-editor.
 - [0070 · 편집기 버튼과 전환의 시각 규칙](ADR-0070-editor-controls.md)
 - [0071 · 단일 실행 파일과 내장 웹 편집기](ADR-0071-one-executable.md)
 - [0072 · GPU 잉크를 그대로 저장](ADR-0072-gpu-ink.md)
+- [0073 · 데스크톱과 웹의 의존성 및 NTDR 호환성](ADR-0073-stable-dependencies.md)
+- [0074 · 컴팩트 리본과 클래식 메뉴](ADR-0074-compact-ribbon.md) · 설계 채택. 리본의 버튼 표기는 0070을 보완한다.
