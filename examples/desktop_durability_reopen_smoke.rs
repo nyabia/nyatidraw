@@ -53,21 +53,25 @@ mod windows {
         let input_safety_project = scratch.join("input-safety.ntdr");
 
         let result = run_smoke(&desktop, &project, &invalid_project, &input_safety_project);
-        if project.exists() {
-            fs::remove_file(&project)?;
+        let cleanup = clean_scratch(&scratch, &[project, invalid_project, input_safety_project]);
+        result?;
+        Ok(cleanup?)
+    }
+
+    fn clean_scratch(scratch: &Path, projects: &[PathBuf]) -> std::io::Result<()> {
+        let generated = projects
+            .iter()
+            .flat_map(|project| [project.clone(), project.with_extension("png")])
+            .chain(
+                ["layout", "tools", "recent", "recent.lock"]
+                    .map(|ext| scratch.join("durability-smoke").with_extension(ext)),
+            );
+        for path in generated {
+            if path.try_exists()? {
+                fs::remove_file(path)?;
+            }
         }
-        if invalid_project.exists() {
-            fs::remove_file(&invalid_project)?;
-        }
-        if input_safety_project.exists() {
-            fs::remove_file(&input_safety_project)?;
-        }
-        let layout = scratch.join("durability-smoke.layout");
-        if layout.exists() {
-            fs::remove_file(layout)?;
-        }
-        fs::remove_dir(&scratch)?;
-        result
+        fs::remove_dir(scratch)
     }
 
     fn run_smoke(
@@ -85,7 +89,14 @@ mod windows {
             "event=raw-input-staged-before-drain",
         )?;
         require_log(&first, "durability=redb-immediate")?;
-        require_log(&first, "event=stroke-materialization-close-drain queued=")?;
+        require_log(
+            &first,
+            "event=input-close-drain samples=96 invented_end=false",
+        )?;
+        require_log(
+            &first,
+            "event=materialization-worker-exit mode=durable processed=32",
+        )?;
         require_log(&first, "mode=drained-and-joined")?;
 
         let database = ProjectDb::open(project)?;
@@ -137,7 +148,13 @@ mod windows {
             "event=first-native-wgpu-present",
         )?;
         require_log(&second, "event=project-open mode=durable-reopened")?;
-        require_log(&second, "source=cpu-authoritative-before-first-render")?;
+        require_log(
+            &second,
+            &format!(
+                "event=reopened-tiles-uploaded root={:032x} tiles={first_tiles} source=committed-tiles",
+                first_root.id.0
+            ),
+        )?;
         require_log(&second, "mode=drained-and-joined")?;
 
         let database = ProjectDb::open(project)?;
@@ -148,7 +165,7 @@ mod windows {
             || second_reopen.current_tiles().root() != first_root
             || second_reopen.current_tiles().len() != first_tiles
         {
-            return Err("desktop reopen changed the durable snapshot or CPU tiles".into());
+            return Err("desktop reopen changed the durable snapshot or saved tiles".into());
         }
         drop(database);
 
@@ -157,7 +174,7 @@ mod windows {
         run_invalid_project_smoke(desktop, invalid_project)?;
 
         println!(
-            "desktop-durability-smoke status=passed snapshot={} root={:032x} tiles={} close=exact-pid-wm-close reopen=process-restart invalid_nonempty=preserved-no-fallback invalid_close=retained invalid_cleanup=exact-child-abort-not-graceful",
+            "desktop-durability-smoke status=passed snapshot={} root={:032x} tiles={} close=exact-pid-wm-close reopen=process-restart invalid_nonempty=preserved-no-fallback invalid_close=graceful-no-open-project",
             first_snapshot.0, first_root.id.0, first_tiles,
         );
         Ok(())
@@ -169,23 +186,20 @@ mod windows {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let invalid_bytes = b"not a Nayati project\0preserve exactly";
         fs::write(invalid_project, invalid_bytes)?;
-        let invalid = run_desktop_inner(
+        let invalid = run_desktop(
             desktop,
             invalid_project,
             StrokeProbe::None,
             false,
             false,
             "event=canvas-startup-failed",
-            Some(invalid_bytes),
         )?;
         require_log(&invalid, "invalid-non-empty-preserved=true")?;
-        require_log(&invalid, "event=close-failed project_saved=false")?;
-        require_log(
-            &invalid,
-            "invalid-close=retained cleanup=exact-child-abort graceful=false",
-        )?;
-        if invalid.contains("mode=ephemeral") {
-            return Err("invalid explicit project path fell back to ephemeral mode".into());
+        if invalid.contains("event=project-open")
+            || invalid.contains("mode=ephemeral")
+            || invalid_project.with_extension("png").exists()
+        {
+            return Err("invalid explicit project was opened or exported".into());
         }
         if fs::read(invalid_project)? != invalid_bytes {
             return Err("desktop modified a non-empty invalid project file".into());
@@ -368,26 +382,6 @@ mod windows {
         input_safety_probe: bool,
         close_after: &str,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        run_desktop_inner(
-            desktop,
-            project,
-            stroke_probe,
-            protocol_probe,
-            input_safety_probe,
-            close_after,
-            None,
-        )
-    }
-
-    fn run_desktop_inner(
-        desktop: &Path,
-        project: &Path,
-        stroke_probe: StrokeProbe,
-        protocol_probe: bool,
-        input_safety_probe: bool,
-        close_after: &str,
-        retained_invalid: Option<&[u8]>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
         let mut command = Command::new(desktop);
         command
             .env(PROJECT_PATH_ENV, project)
@@ -454,13 +448,7 @@ mod windows {
             line_sender,
         );
 
-        let result = monitor_and_close(
-            &mut child,
-            pid,
-            close_after,
-            &lines,
-            retained_invalid.map(|bytes| (project, bytes)),
-        );
+        let result = monitor_and_close(&mut child, pid, close_after, &lines);
         if result.is_err() {
             let _ = child.kill();
             let _ = child.wait();
@@ -488,7 +476,6 @@ mod windows {
         pid: u32,
         close_after: &str,
         lines: &Receiver<String>,
-        retained_invalid: Option<(&Path, &[u8])>,
     ) -> Result<String, Box<dyn std::error::Error>> {
         let deadline = Instant::now() + RUN_TIMEOUT;
         let mut output = String::new();
@@ -505,32 +492,6 @@ mod windows {
                     post_close_to_pid(pid)?;
                     close_posted = true;
                 }
-            }
-
-            if let Some((project, expected)) = retained_invalid
-                && close_posted
-                && output.contains("event=close-failed project_saved=false")
-                && output.contains("window=retained")
-            {
-                require_log(&output, "invalid-non-empty-preserved=true")?;
-                if output.contains("mode=ephemeral") || fs::read(project)? != expected {
-                    return Err(
-                        "retained invalid project changed or used ephemeral fallback".into(),
-                    );
-                }
-                if child.try_wait()?.is_some() {
-                    return Err("invalid-project close unexpectedly terminated the process".into());
-                }
-                // This is a deliberate abort of the exact scratch child after
-                // proving the failure was retained. It is not graceful close
-                // acceptance and does not exercise the user's close-anyway UI.
-                child.kill()?;
-                child.wait()?;
-                let marker = "invalid-close=retained cleanup=exact-child-abort graceful=false";
-                println!("{marker}");
-                output.push_str(marker);
-                output.push('\n');
-                return Ok(output);
             }
 
             if let Some(status) = child.try_wait()? {

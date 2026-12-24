@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+clipboard-images = ["dep:image", "dep:nyatidraw-png-io"]
+
 [dependencies]
+image = { workspace = true, optional = true, features = ["bmp", "jpeg", "tiff", "webp"] }
+nyatidraw-png-io = { workspace = true, optional = true }
 nyatidraw-api.workspace = true
 nyatidraw-brush.workspace = true
 nyatidraw-document.workspace = true

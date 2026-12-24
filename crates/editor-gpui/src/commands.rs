@@ -164,15 +164,8 @@ impl Command {
             Export => (File(FileAction::ExportPng), !busy),
             ExportSized => (Target::Sized, idle),
             Sheet => (File(FileAction::ExportSpriteSheet), !busy),
-            Undo => (
-                Dispatch(History(HistoryCommand::Undo)),
-                idle && (p.history.entries.len() > 1 || p.history.has_older_entries),
-            ),
-            Redo => (
-                Dispatch(History(HistoryCommand::Redo)),
-                idle && (!p.history.redo_branches.is_empty()
-                    || p.history.redo_page_after.is_some()),
-            ),
+            Undo => (Dispatch(History(HistoryCommand::Undo)), idle),
+            Redo => (Dispatch(History(HistoryCommand::Redo)), idle),
             Copy => (Dispatch(Edit(EditCommand::CopySelection)), selected),
             Cut => (Dispatch(Edit(EditCommand::CutSelection)), selected),
             Paste => (Dispatch(Edit(EditCommand::PasteSelection)), idle && image),

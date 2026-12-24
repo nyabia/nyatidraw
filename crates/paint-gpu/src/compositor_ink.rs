@@ -289,7 +289,9 @@ impl GpuCompositeScene {
             let outside = has_off_page_ink(coordinate, self.document_size, &pixels);
             self.sparse_closed_tiles.insert(key, pixels);
             if outside {
-                self.sparse_coordinates.insert(coordinate);
+                if self.sparse_coordinates.insert(coordinate) {
+                    self.invalidate_workspace_tile(coordinate);
+                }
                 return;
             }
         } else {
@@ -309,7 +311,7 @@ impl GpuCompositeScene {
         token: LiveStrokeToken,
     ) -> Result<GpuInkReadback, GpuInkReadbackError> {
         let active = self
-            .validate_live_token(token)
+            .require_settled_ink(token)
             .map_err(GpuInkReadbackError::Stroke)?;
         if active.dirty_tiles.is_empty() {
             return Ok(GpuInkReadback::empty());
@@ -429,6 +431,7 @@ impl GpuCompositeScene {
         token: LiveStrokeToken,
         snapshot: &TileSnapshot,
     ) -> Result<(), LiveStrokeError> {
+        self.require_settled_ink(token)?;
         let active = self.take_live_stroke(token)?;
         if active.mask.is_some() {
             self.acknowledge_mask_ink(snapshot);
@@ -678,8 +681,6 @@ impl TileRenderer {
     ) -> Result<Vec<(TileKey, Vec<u8>)>, String> {
         let mut scene = GpuCompositeScene::new(&self.device, &self.queue, [1, 1], tree.clone())
             .map_err(|e| format!("effect scene: {e:?}"))?;
-        // This temporary scene has no viewport and allocates its atlas in small banks.
-        scene.sparse_atlas = super::SparseAtlas::new(&self.device, super::MAX_SPARSE_ATLAS_SLOTS);
         scene.sparse_closed_tiles.extend(
             before
                 .iter()

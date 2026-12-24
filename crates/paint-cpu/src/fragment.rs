@@ -50,6 +50,22 @@ impl RasterFragment {
         usize::try_from(count * 4).map_err(|_| EditError::LimitExceeded)
     }
 
+    /// # Errors
+    /// Rejects placement outside the signed document coordinate range.
+    pub fn centered_in(mut self, canvas: nyatidraw_api::CanvasSpec) -> Result<Self, EditError> {
+        let offset = |extent, size| {
+            i32::try_from((i64::from(extent) - i64::from(size)) / 2)
+                .map_err(|_| EditError::CoordinateOutOfRange)
+        };
+        let origin = [
+            offset(canvas.width_px, self.size[0])?,
+            offset(canvas.height_px, self.size[1])?,
+        ];
+        Self::byte_len(origin, self.size)?;
+        self.origin = origin;
+        Ok(self)
+    }
+
     #[must_use]
     pub const fn origin(&self) -> [i32; 2] {
         self.origin

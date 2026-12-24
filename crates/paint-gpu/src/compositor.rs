@@ -5,8 +5,8 @@ use std::{
 };
 
 use nyatidraw_api::{
-    CompositeTileKey, GroupId, LayerBlendMode, LayerColorEffect, LayerId, LayerTreeNodeId,
-    TileCoordinate,
+    CompositeInvalidation, CompositeTileKey, GroupId, LayerBlendMode, LayerColorEffect, LayerId,
+    LayerTreeNodeId, TileCoordinate,
 };
 use nyatidraw_brush::BrushDab;
 use nyatidraw_document::{
@@ -34,6 +34,11 @@ pub use effects::BrushEffect;
 
 #[path = "compositor_masks.rs"]
 mod masks;
+#[path = "compositor_tail.rs"]
+mod tail;
+#[path = "workspace_projection.rs"]
+mod workspace;
+use workspace::Scissor;
 
 pub use ink::{GpuInkReadback, GpuInkReadbackError};
 #[cfg(not(target_arch = "wasm32"))]
@@ -51,7 +56,7 @@ const STACK_COPY: u32 = 256;
 const UNIFORM_VALUE_BYTES: usize = 32;
 const WORKSPACE_TILE_UNIFORM_BYTES: usize = 64;
 const VIEWPORT_UNIFORM_BYTES: u64 = 80;
-const MAX_SPARSE_ATLAS_SLOTS: u32 = 2_048;
+const MAX_SPARSE_ATLAS_BANKS: u32 = 16;
 const SPARSE_ATLAS_BANK_LAYERS: u32 = 128;
 const COMPOSITE_SCRATCH_BYTES: u64 = TILE_BYTE_LEN as u64 * 4;
 const COMPOSITE_FIXED_BYTES: u64 = COMPOSITE_SCRATCH_BYTES
@@ -123,6 +128,7 @@ pub enum LiveStrokeError {
     UnknownLayer(LayerId),
     AlreadyActive(LiveStrokeToken),
     NoActiveStroke,
+    UnsettledTail,
     StaleToken {
         expected: LiveStrokeToken,
         actual: LiveStrokeToken,
@@ -134,6 +140,7 @@ pub enum LiveStrokeError {
 }
 
 struct ActiveLiveStroke {
+    tail: tail::StrokeTail,
     effect: Option<effects::Stroke>,
     mask: Option<masks::LiveMask>,
     token: LiveStrokeToken,
@@ -197,10 +204,7 @@ struct SparseAtlas {
 
 impl SparseAtlas {
     fn new(device: &wgpu::Device, slot_count: u32) -> Self {
-        let layers_per_bank = device
-            .limits()
-            .max_texture_array_layers
-            .min(SPARSE_ATLAS_BANK_LAYERS);
+        let layers_per_bank = sparse_bank_layers(device);
         Self {
             banks: vec![None; slot_count.div_ceil(layers_per_bank) as usize],
             layers_per_bank,
@@ -607,6 +611,8 @@ pub struct GpuCompositeScene {
     workspace_pipeline: wgpu::RenderPipeline,
     workspace_resolve_pipeline: wgpu::RenderPipeline,
     workspace_accumulation: Option<CompositeSurface>,
+    workspace_clear_pipeline: wgpu::RenderPipeline,
+    workspace_projection: Option<workspace::Projection>,
     area_reducer: AreaReducer,
     thumbnail: Option<panel_images::Thumbnail>,
     page_mips_dirty: bool,
@@ -674,12 +680,7 @@ impl GpuCompositeScene {
                 surfaces,
             });
         }
-        let slots = usize::try_from(
-            ((MAX_PERSISTENT_SCENE_BYTES - page_bytes - COMPOSITE_FIXED_BYTES)
-                / TILE_BYTE_LEN as u64)
-                .min(u64::from(sparse_slot_limit(&self.device))),
-        )
-        .expect("bounded sparse slot count");
+        let slots = sparse_slots(&self.device, page_bytes + COMPOSITE_FIXED_BYTES) as usize;
         validate_presentation_mips(size, slots)?;
         Ok(slots)
     }
@@ -792,6 +793,7 @@ impl GpuCompositeScene {
         self.page_cache.clear();
         self.page_mips_dirty = true;
         self.sparse_cache.clear();
+        self.workspace_projection = None;
         self.sparse_atlas.key_to_slot.clear();
         self.sparse_atlas
             .slots
@@ -849,10 +851,7 @@ impl GpuCompositeScene {
             });
         }
         let tile_byte_len = TILE_BYTE_LEN as u64;
-        let sparse_slot_budget = (MAX_PERSISTENT_SCENE_BYTES - required_bytes) / tile_byte_len;
-        let atlas_slots = u32::try_from(sparse_slot_budget)
-            .unwrap_or(u32::MAX)
-            .min(sparse_slot_limit(device));
+        let atlas_slots = sparse_slots(device, required_bytes);
         if atlas_slots == 0 {
             return Err(CompositeRenderError::AllocationBudgetExceeded {
                 required_bytes: required_bytes.saturating_add(tile_byte_len),
@@ -923,6 +922,17 @@ impl GpuCompositeScene {
                 },
             },
         );
+        let workspace_clear_pipeline = create_tile_pipeline(
+            device,
+            "nyatidraw-workspace-clear",
+            [],
+            include_str!("workspace_clear.wgsl"),
+            &[Some(wgpu::ColorTargetState {
+                format: presentation::ACCUMULATION_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        );
         let workspace_resolve_pipeline = create_workspace_pipeline(
             device,
             &source_layout,
@@ -989,6 +999,8 @@ impl GpuCompositeScene {
             workspace_pipeline,
             workspace_resolve_pipeline,
             workspace_accumulation: None,
+            workspace_clear_pipeline,
+            workspace_projection: None,
             area_reducer,
             thumbnail: None,
             page_mips_dirty: true,
@@ -1015,6 +1027,12 @@ impl GpuCompositeScene {
         self.document_size
     }
 
+    /// Logical tile slots across all lazily allocated workspace texture banks.
+    #[must_use]
+    pub const fn workspace_tile_capacity(&self) -> u32 {
+        self.sparse_atlas.slot_count
+    }
+
     #[must_use]
     pub const fn tree(&self) -> &LayerTree {
         &self.tree
@@ -1037,6 +1055,7 @@ impl GpuCompositeScene {
             self.solo_node = node;
             self.page_cache.clear();
             self.sparse_cache.clear();
+            self.workspace_projection = None;
         }
         Ok(())
     }
@@ -1156,12 +1175,14 @@ impl GpuCompositeScene {
         self.end_artwork_move();
         self.end_adjustment_preview();
         self.end_affine_preview();
+        self.fit_workspace_cache(0);
         let ordinal = self.next_live_ordinal;
         self.next_live_ordinal = ordinal
             .checked_add(1)
             .ok_or(LiveStrokeError::OrdinalExhausted)?;
         let token = LiveStrokeToken { ordinal, layer };
         self.live_stroke = Some(ActiveLiveStroke {
+            tail: tail::StrokeTail::default(),
             effect: None,
             mask: None,
             token,
@@ -1210,15 +1231,42 @@ impl GpuCompositeScene {
     ///
     /// Panics only if a WGPU-supported document tile coordinate cannot fit the
     /// signed tile-key representation.
-    #[allow(clippy::too_many_lines)]
     pub fn apply_live_dabs(
         &mut self,
         painter: &mut GpuRoundDabPainter,
         token: LiveStrokeToken,
         dabs: &[BrushDab],
     ) -> Result<PaintSubmission, LiveStrokeError> {
+        self.paint_live_dabs(painter, token, dabs, false)
+    }
+
+    /// Replace the provisional end of the stroke. These pixels cannot be sealed.
+    ///
+    /// # Errors
+    /// Returns the same token, budget and residency errors as applying settled dabs.
+    pub fn preview_live_dabs(
+        &mut self,
+        painter: &mut GpuRoundDabPainter,
+        token: LiveStrokeToken,
+        dabs: &[BrushDab],
+    ) -> Result<PaintSubmission, LiveStrokeError> {
+        self.paint_live_dabs(painter, token, dabs, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn paint_live_dabs(
+        &mut self,
+        painter: &mut GpuRoundDabPainter,
+        token: LiveStrokeToken,
+        dabs: &[BrushDab],
+        preview: bool,
+    ) -> Result<PaintSubmission, LiveStrokeError> {
+        self.discard_live_preview(token)?;
+        if dabs.is_empty() {
+            return Ok(PaintSubmission::default());
+        }
         if self.validate_live_token(token)?.mask.is_some() {
-            return self.apply_mask_dabs(token, dabs);
+            return self.apply_mask_dabs(token, dabs, preview);
         }
         let batch = bin_live_dabs(
             token.layer,
@@ -1227,7 +1275,13 @@ impl GpuCompositeScene {
             &painter.selection,
             self.sparse_atlas.slots.len() / 2,
         )?;
+        if preview && !batch.is_empty() {
+            self.checkpoint_tail(batch.keys().copied())?;
+        }
         if batch.is_empty() {
+            if preview {
+                return Ok(PaintSubmission::default());
+            }
             if let Some(effect) = self
                 .live_stroke
                 .as_mut()
@@ -1403,6 +1457,9 @@ impl GpuCompositeScene {
         token: LiveStrokeToken,
         disposition: LiveStrokeDisposition,
     ) -> Result<LiveStrokeOutcome, LiveStrokeError> {
+        if disposition == LiveStrokeDisposition::Commit {
+            self.require_settled_ink(token)?;
+        }
         let active = self.take_live_stroke(token)?;
         if let Some(mask) = active.mask {
             if disposition == LiveStrokeDisposition::Cancel {
@@ -1821,6 +1878,7 @@ impl GpuCompositeScene {
             .collect();
         self.page_cache.clear();
         self.sparse_cache.clear();
+        self.workspace_projection = None;
         self.page_mips_dirty = true;
         Ok(())
     }
@@ -1911,8 +1969,7 @@ impl GpuCompositeScene {
         visible: bool,
     ) -> Result<(), LayerTreeError> {
         let invalidation = self.tree.set_visibility(node, visible)?;
-        self.page_cache.apply_invalidation(&invalidation);
-        self.sparse_cache.apply_invalidation(&invalidation);
+        self.invalidate_composites(&invalidation);
         Ok(())
     }
 
@@ -1925,8 +1982,7 @@ impl GpuCompositeScene {
         opacity_u16: u16,
     ) -> Result<(), LayerTreeError> {
         let invalidation = self.tree.set_opacity(node, opacity_u16)?;
-        self.page_cache.apply_invalidation(&invalidation);
-        self.sparse_cache.apply_invalidation(&invalidation);
+        self.invalidate_composites(&invalidation);
         Ok(())
     }
 
@@ -1939,8 +1995,7 @@ impl GpuCompositeScene {
         effect: Option<LayerColorEffect>,
     ) -> Result<(), LayerTreeError> {
         let invalidation = self.tree.set_color_effect(layer, effect)?;
-        self.page_cache.apply_invalidation(&invalidation);
-        self.sparse_cache.apply_invalidation(&invalidation);
+        self.invalidate_composites(&invalidation);
         Ok(())
     }
 
@@ -1965,8 +2020,7 @@ impl GpuCompositeScene {
         self.end_artwork_move();
         self.end_adjustment_preview();
         self.end_affine_preview();
-        self.page_cache.apply_invalidation(&invalidation);
-        self.sparse_cache.apply_invalidation(&invalidation);
+        self.invalidate_composites(&invalidation);
         Ok(())
     }
 
@@ -1984,10 +2038,13 @@ impl GpuCompositeScene {
         index: usize,
         node: LayerTreeNode,
     ) -> Result<(), CompositeRenderError> {
-        self.validate_empty_node_insert(parent, index, &node)?;
+        let slots = self.slots_after_insert(parent, index, &node)?;
         self.end_artwork_move();
         self.end_adjustment_preview();
         self.end_affine_preview();
+        if slots < self.sparse_atlas.slot_count {
+            self.reset_workspace_cache(slots);
+        }
         let node_id = node.id();
         let invalidation = self
             .tree
@@ -2011,8 +2068,7 @@ impl GpuCompositeScene {
                 self.groups.insert(id, surface);
             }
         }
-        self.page_cache.apply_invalidation(&invalidation);
-        self.sparse_cache.apply_invalidation(&invalidation);
+        self.invalidate_composites(&invalidation);
         Ok(())
     }
 
@@ -2029,51 +2085,83 @@ impl GpuCompositeScene {
         index: usize,
         node: &LayerTreeNode,
     ) -> Result<(), CompositeRenderError> {
-        let surface_count = self
-            .rasters
-            .len()
-            .saturating_add(self.groups.len())
-            .saturating_add(2);
-        let required_bytes = u64::from(self.document_size[0])
-            .checked_mul(u64::from(self.document_size[1]))
-            .and_then(|pixels| pixels.checked_mul(u64::from(RGBA8_BYTES_PER_PIXEL)))
-            .and_then(|surface_bytes| surface_bytes.checked_mul(u64::try_from(surface_count).ok()?))
-            .unwrap_or(u64::MAX)
-            .saturating_add(COMPOSITE_FIXED_BYTES);
-        if required_bytes > MAX_PERSISTENT_SCENE_BYTES {
-            return Err(CompositeRenderError::AllocationBudgetExceeded {
-                required_bytes,
-                max_bytes: MAX_PERSISTENT_SCENE_BYTES,
-                surfaces: surface_count,
-            });
-        }
+        self.slots_after_insert(parent, index, node).map(|_| ())
+    }
+
+    fn slots_after_insert(
+        &self,
+        parent: GroupId,
+        index: usize,
+        node: &LayerTreeNode,
+    ) -> Result<u32, CompositeRenderError> {
         let mut candidate = self.tree.clone();
         candidate
             .insert(parent, index, node.clone())
             .map_err(CompositeRenderError::LayerTree)?;
-        Ok(())
+        let slots = u32::try_from(self.replacement_atlas_slots(&candidate)?)
+            .map_err(|_| CompositeRenderError::SparseAtlasExhausted)?;
+        if slots < self.sparse_atlas.slot_count && !self.sparse_preview_tiles.is_empty() {
+            return Err(CompositeRenderError::SparseAtlasExhausted);
+        }
+        Ok(slots)
     }
 
     fn prune_sparse_coordinate(&mut self, coordinate: TileCoordinate) {
-        if !self.sparse_coordinates.contains(&coordinate)
-            || self
-                .sparse_preview_tiles
-                .iter()
-                .any(|key| key.coordinate() == coordinate)
-            || self.live_stroke.as_ref().is_some_and(|stroke| {
-                stroke
-                    .dirty_tiles
-                    .iter()
-                    .any(|key| key.coordinate() == coordinate)
-            })
-            || self.sparse_closed_tiles.iter().any(|(key, tile)| {
-                key.coordinate() == coordinate
-                    && has_off_page_ink(coordinate, self.document_size, tile.as_ref())
-            })
-        {
+        if !self.sparse_coordinates.contains(&coordinate) {
             return;
         }
+        for &layer in self.rasters.keys() {
+            let key = TileKey {
+                layer,
+                mip: 0,
+                x: coordinate.x,
+                y: coordinate.y,
+            };
+            if self.sparse_preview_tiles.contains(&key)
+                || self
+                    .live_stroke
+                    .as_ref()
+                    .is_some_and(|stroke| stroke.dirty_tiles.contains(&key))
+                || self
+                    .sparse_closed_tiles
+                    .get(&key)
+                    .is_some_and(|tile| has_off_page_ink(coordinate, self.document_size, tile))
+            {
+                return;
+            }
+        }
         self.sparse_coordinates.remove(&coordinate);
+        // Writes and rollbacks already mark damage. Retiring a transparent tile
+        // changes the projected sum only if its filter also sampled page ink.
+        if tile_region(coordinate, self.document_size).is_some() {
+            self.invalidate_workspace_tile(coordinate);
+        }
+    }
+
+    fn fit_workspace_cache(&mut self, transient_bytes: u64) -> bool {
+        let [width, height] = self.document_size.map(u64::from);
+        let pages = (self.rasters.len() + self.groups.len() + 1) as u64;
+        let used =
+            width * height * u64::from(RGBA8_BYTES_PER_PIXEL) * pages + COMPOSITE_FIXED_BYTES;
+        let slots = sparse_slots(&self.device, used.saturating_add(transient_bytes));
+        let current = self.sparse_atlas.slot_count;
+        if slots == current || (transient_bytes > 0 && slots > current) {
+            return true;
+        }
+        // Never evict a live backup or ink awaiting its durable copy.
+        if self.live_stroke.is_some()
+            || !self.sparse_preview_tiles.is_empty()
+            || (slots as usize) < self.rasters.len() + self.groups.len()
+        {
+            return slots >= current;
+        }
+        self.reset_workspace_cache(slots);
+        true
+    }
+
+    fn reset_workspace_cache(&mut self, slots: u32) {
+        self.sparse_atlas = SparseAtlas::new(&self.device, slots);
+        self.sparse_cache.clear();
     }
 
     fn protected_sparse_surfaces(&self) -> BTreeSet<SparseSurfaceKey> {
@@ -2431,9 +2519,68 @@ impl GpuCompositeScene {
         }
     }
 
+    fn visible_workspace_tiles(
+        &self,
+        viewport: ViewportTransform,
+        region: Scissor,
+    ) -> Vec<TileCoordinate> {
+        let affine = self
+            .affine_preview
+            .iter()
+            .flat_map(|preview| preview.sparse_tiles(self.document_size));
+        let adjustment = self
+            .adjustment_preview
+            .iter()
+            .flat_map(|preview| preview.keys.iter())
+            .map(|key| key.coordinate())
+            .filter(|&tile| tile_requires_sparse(tile, self.document_size));
+        let movement = self
+            .move_preview
+            .iter()
+            .flat_map(|preview| preview.sparse_tiles(self.document_size));
+        region.visible_tiles(
+            viewport,
+            &self.sparse_coordinates,
+            affine.chain(adjustment).chain(movement),
+        )
+    }
+
+    fn project_workspace(
+        &mut self,
+        viewport: ViewportTransform,
+        stats: &mut CompositeRenderStats,
+    ) -> Result<(), CompositeRenderError> {
+        if self.sparse_coordinates.is_empty()
+            && self.affine_preview.is_none()
+            && self.adjustment_preview.is_none()
+            && self.move_preview.is_none()
+        {
+            self.workspace_projection = None;
+            return Ok(());
+        }
+        let full = Scissor::full(viewport);
+        // A failed batch must not leave a partially updated sum marked as reusable.
+        let region = self
+            .workspace_projection
+            .take()
+            .map_or(Some(full), |projection| projection.repaint(viewport));
+        if let Some(region) = region {
+            let tiles = self.visible_workspace_tiles(viewport, region);
+            if tiles.is_empty() && region == full {
+                return Ok(());
+            }
+            self.clear_workspace_accumulation((region != full).then_some(region));
+            self.render_sparse_workspace(viewport, region, &tiles, stats)?;
+        }
+        self.workspace_projection = Some(workspace::Projection::clean(viewport));
+        self.resolve_workspace();
+        Ok(())
+    }
+
     fn render_sparse_workspace(
         &mut self,
         viewport: ViewportTransform,
+        region: Scissor,
         coordinates: &[TileCoordinate],
         stats: &mut CompositeRenderStats,
     ) -> Result<(), CompositeRenderError> {
@@ -2492,6 +2639,7 @@ impl GpuCompositeScene {
                     depth_stencil_attachment: None,
                     ..Default::default()
                 });
+                region.apply(&mut pass);
                 pass.set_pipeline(&self.workspace_pipeline);
                 for (index, &coordinate) in batch.iter().enumerate() {
                     let root = self
@@ -2554,34 +2702,6 @@ impl GpuCompositeScene {
                 .group_tiles_rebuilt
                 .saturating_add(self.ensure_group_tile(self.tree.root_id(), coordinate)?);
         }
-        let affine_sparse = self
-            .affine_preview
-            .iter()
-            .flat_map(|preview| preview.sparse_tiles(self.document_size))
-            .filter(|tile| !self.sparse_coordinates.contains(tile));
-        let sparse_coordinates = visible_sparse_coordinates(
-            viewport,
-            self.sparse_coordinates
-                .iter()
-                .copied()
-                .chain(affine_sparse)
-                .chain(
-                    self.adjustment_preview
-                        .iter()
-                        .flat_map(|preview| preview.keys.iter())
-                        .map(|key| key.coordinate())
-                        .filter(|&tile| {
-                            tile_requires_sparse(tile, self.document_size)
-                                && !self.sparse_coordinates.contains(&tile)
-                        }),
-                )
-                .chain(
-                    self.move_preview
-                        .iter()
-                        .flat_map(|p| p.sparse_tiles(self.document_size))
-                        .filter(|c| !self.sparse_coordinates.contains(c)),
-                ),
-        );
         self.write_viewport_uniform(viewport)?;
 
         if minifying {
@@ -2618,11 +2738,7 @@ impl GpuCompositeScene {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);
-        if !sparse_coordinates.is_empty() {
-            self.clear_workspace_accumulation();
-            self.render_sparse_workspace(viewport, &sparse_coordinates, &mut stats)?;
-            self.resolve_workspace();
-        }
+        self.project_workspace(viewport, &mut stats)?;
         let display = self.display.as_ref().expect("display ensured above");
         let mut encoder = self
             .device
@@ -2665,6 +2781,35 @@ impl GpuCompositeScene {
         Ok(stats)
     }
 
+    fn invalidate_composites(&mut self, invalidation: &CompositeInvalidation) {
+        self.page_cache.apply_invalidation(invalidation);
+        self.sparse_cache.apply_invalidation(invalidation);
+        if invalidation.all_tiles().next().is_some() {
+            self.workspace_projection = None;
+        } else {
+            for key in invalidation.exact_tiles() {
+                self.invalidate_workspace_tile(key.tile);
+            }
+        }
+    }
+
+    fn invalidate_preview_tile(&mut self, groups: &[GroupId], tile: TileCoordinate) {
+        for &group in groups {
+            let key = CompositeTileKey { group, tile };
+            self.page_cache.remove(key);
+            self.sparse_cache.remove(key);
+        }
+        self.invalidate_workspace_tile(tile);
+    }
+
+    fn invalidate_workspace_tile(&mut self, tile: TileCoordinate) {
+        if let Some(projection) = &mut self.workspace_projection
+            && tile_requires_sparse(tile, self.document_size)
+        {
+            projection.invalidate(tile);
+        }
+    }
+
     fn invalidate_raster_tile(
         &mut self,
         layer: LayerId,
@@ -2674,8 +2819,7 @@ impl GpuCompositeScene {
             .tree
             .invalidate_raster_tile(layer, coordinate)
             .map_err(LayerUploadError::LayerTree)?;
-        self.page_cache.apply_invalidation(&invalidation);
-        self.sparse_cache.apply_invalidation(&invalidation);
+        self.invalidate_composites(&invalidation);
         Ok(())
     }
 
@@ -2692,10 +2836,11 @@ impl GpuCompositeScene {
                 "nayati-viewport-display",
             ));
             self.workspace_accumulation = None;
+            self.workspace_projection = None;
         }
     }
 
-    fn clear_workspace_accumulation(&mut self) {
+    fn clear_workspace_accumulation(&mut self, region: Option<Scissor>) {
         if self.workspace_accumulation.is_none() {
             let Some(display) = &self.display else {
                 return;
@@ -2722,13 +2867,17 @@ impl GpuCompositeScene {
                 label: Some("nyatidraw-workspace-accumulation-clear"),
             });
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nyatidraw-workspace-accumulation-clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &surface.tile.view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: if region.is_some() {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -2736,6 +2885,11 @@ impl GpuCompositeScene {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
+            if let Some(region) = region {
+                region.apply(&mut pass);
+                pass.set_pipeline(&self.workspace_clear_pipeline);
+                pass.draw(0..3, 0..1);
+            }
         }
         self.queue.submit([encoder.finish()]);
     }
@@ -3781,68 +3935,6 @@ fn protect_sparse_batch(
     true
 }
 
-fn visible_sparse_coordinates(
-    viewport: ViewportTransform,
-    coordinates: impl IntoIterator<Item = TileCoordinate>,
-) -> Vec<TileCoordinate> {
-    let origin = viewport.window_origin_physical;
-    let width = f64::from(viewport.physical_size[0]);
-    let height = f64::from(viewport.physical_size[1]);
-    let corners = [
-        origin,
-        Point {
-            x: origin.x + width,
-            y: origin.y,
-        },
-        Point {
-            x: origin.x,
-            y: origin.y + height,
-        },
-        Point {
-            x: origin.x + width,
-            y: origin.y + height,
-        },
-    ];
-    let mapped: Vec<_> = corners
-        .into_iter()
-        .filter_map(|point| viewport.window_to_document(point))
-        .collect();
-    let min_x = mapped
-        .iter()
-        .map(|point| point.x)
-        .fold(f64::INFINITY, f64::min);
-    let min_y = mapped
-        .iter()
-        .map(|point| point.y)
-        .fold(f64::INFINITY, f64::min);
-    let max_x = mapped
-        .iter()
-        .map(|point| point.x)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let max_y = mapped
-        .iter()
-        .map(|point| point.y)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let footprint = 1.0 / (viewport.zoom * viewport.dpi_scale);
-    let halo = if footprint > 1.0 {
-        2.0_f64.powf(footprint.log2().ceil()) * 1.5
-    } else {
-        0.0
-    };
-    let min_tile_x = tile_coordinate_from_document(min_x - halo);
-    let min_tile_y = tile_coordinate_from_document(min_y - halo);
-    let max_tile_x = tile_coordinate_from_document(max_x + halo - f64::EPSILON);
-    let max_tile_y = tile_coordinate_from_document(max_y + halo - f64::EPSILON);
-    coordinates
-        .into_iter()
-        .filter(|coordinate| {
-            coordinate.mip == 0
-                && (min_tile_x..=max_tile_x).contains(&coordinate.x)
-                && (min_tile_y..=max_tile_y).contains(&coordinate.y)
-        })
-        .collect()
-}
-
 fn bin_live_dabs(
     layer: LayerId,
     dabs: &[BrushDab],
@@ -3950,12 +4042,17 @@ fn has_off_page_ink(coordinate: TileCoordinate, document_size: [u32; 2], pixels:
             }))
 }
 
-fn sparse_slot_limit(device: &wgpu::Device) -> u32 {
-    if cfg!(target_arch = "wasm32") {
-        MAX_SPARSE_ATLAS_SLOTS
-    } else {
-        MAX_SPARSE_ATLAS_SLOTS.min(device.limits().max_texture_array_layers)
-    }
+fn sparse_bank_layers(device: &wgpu::Device) -> u32 {
+    device
+        .limits()
+        .max_texture_array_layers
+        .min(SPARSE_ATLAS_BANK_LAYERS)
+}
+
+fn sparse_slots(device: &wgpu::Device, used: u64) -> u32 {
+    let available = MAX_PERSISTENT_SCENE_BYTES.saturating_sub(used) / TILE_BYTE_LEN as u64;
+    let capacity = MAX_SPARSE_ATLAS_BANKS * sparse_bank_layers(device);
+    u32::try_from(available).unwrap_or(u32::MAX).min(capacity)
 }
 
 fn tile_requires_sparse(coordinate: TileCoordinate, document_size: [u32; 2]) -> bool {

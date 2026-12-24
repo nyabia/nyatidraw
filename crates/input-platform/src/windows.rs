@@ -1,4 +1,4 @@
-//! Win32-only `WM_POINTER` extraction. No Win32 type escapes this module.
+//! Win32 pen and mouse input. No Win32 type escapes this module.
 
 use core::ffi::c_void;
 
@@ -37,13 +37,12 @@ const MAX_COALESCED_MOUSE_SAMPLES: usize = 64;
 const MI_WP_SIGNATURE_MASK: usize = 0xFFFF_FF00;
 const MI_WP_SIGNATURE: usize = 0xFF51_5700;
 
-/// Failure while extracting a `WM_POINTER` pen event.
+/// Failure while extracting a native pointer or mouse event.
 #[derive(Debug)]
 pub enum WindowsMessageError {
     NullMessagePointer,
     InvalidPointerDeviceRect,
     HistoryTooLarge { available: usize, limit: usize },
-    MouseHistoryCurrentMissing,
     Win32(windows::core::Error),
 }
 
@@ -76,8 +75,7 @@ impl WindowsPenMessageBuffer {
     }
 }
 
-/// Mouse input phase decoded before winit dispatch. The desktop host turns
-/// this into a pressure-1 `StylusSample` only after canvas admission.
+/// The desktop host turns each admitted mouse event into a pressure-1 sample.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowsMouseMessage {
     Down,
@@ -85,7 +83,7 @@ pub enum WindowsMouseMessage {
     Up,
 }
 
-/// A Win32 mouse point converted to fractional client coordinates.
+/// A Win32 mouse point in client coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowsMouseEvent {
     pub message: WindowsMouseMessage,
@@ -98,9 +96,7 @@ pub struct WindowsMouseEvent {
 pub enum WindowsMouseHistoryStatus {
     NotUsed,
     Complete,
-    /// The returned history did not contain the last accepted point. Because
-    /// Windows retains points from other threads, only the current point was
-    /// accepted and the desktop can log an explicit discontinuity.
+    /// Global history could not establish the interval between two messages.
     CurrentOnly,
 }
 
@@ -112,7 +108,6 @@ pub struct WindowsMouseMessageBuffer {
     history: Vec<MOUSEMOVEPOINT>,
     events: Vec<WindowsMouseEvent>,
     anchor: Option<MOUSEMOVEPOINT>,
-    left_button_down: bool,
     history_status: WindowsMouseHistoryStatus,
 }
 
@@ -122,7 +117,6 @@ impl Default for WindowsMouseMessageBuffer {
             history: vec![MOUSEMOVEPOINT::default(); MAX_COALESCED_MOUSE_SAMPLES],
             events: Vec::with_capacity(MAX_COALESCED_MOUSE_SAMPLES),
             anchor: None,
-            left_button_down: false,
             history_status: WindowsMouseHistoryStatus::NotUsed,
         }
     }
@@ -139,13 +133,44 @@ impl WindowsMouseMessageBuffer {
         self.history_status
     }
 
+    /// A capture loss must not let a stale move resume a cancelled stroke.
+    pub fn reset_stroke(&mut self) {
+        self.clear_events();
+        self.anchor = None;
+    }
+
     fn clear_events(&mut self) {
         self.events.clear();
         self.history_status = WindowsMouseHistoryStatus::NotUsed;
     }
+
+    fn record_moves(
+        &mut self,
+        previous: MOUSEMOVEPOINT,
+        current: MOUSEMOVEPOINT,
+        history_len: usize,
+        origin: POINT,
+    ) {
+        let history = &self.history[..history_len];
+        let moves = if let Some(points) = mouse_interval(history, previous, current) {
+            self.history_status = WindowsMouseHistoryStatus::Complete;
+            points
+        } else {
+            self.history_status = WindowsMouseHistoryStatus::CurrentOnly;
+            std::slice::from_ref(&current)
+        };
+        for point in moves.iter().rev() {
+            push_mouse_event_if_distinct(
+                &mut self.events,
+                WindowsMouseMessage::Move,
+                *point,
+                origin,
+            );
+        }
+    }
 }
 
-/// Decodes a raw Win32 mouse message without consuming it from winit.
+/// Decodes a Win32 mouse message on the window's event-loop thread.
 ///
 /// Promoted pen/touch compatibility mouse messages are ignored so a physical
 /// pen is never recorded a second time through the mouse path. `WM_MOUSEMOVE`
@@ -182,95 +207,54 @@ fn record_wm_mouse_into<'a>(
         return Ok(buffer.events());
     }
 
-    match kind {
-        WindowsMouseMessage::Down => {
-            // The mouse history is global and is documented for WM_MOUSEMOVE.
-            // Do not use a possibly stale global record as a stroke begin.
-            let point = client_point_from_screen(message.pt, message.hwnd)?;
-            buffer.anchor = None;
-            buffer.left_button_down = true;
-            buffer.events.push(WindowsMouseEvent {
-                message: kind,
-                timestamp_ms: message.time,
-                position_client_px: point,
-            });
-        }
-        WindowsMouseMessage::Move => {
-            if !buffer.left_button_down {
-                return Ok(buffer.events());
-            }
-            let count = match read_mouse_history(message, &mut buffer.history) {
-                Ok(count) => count,
-                // A dispatched move can already have fallen out of the global
-                // history (also common with SendInput). Retain the current MSG
-                // point via the CurrentOnly path; missing history is not a
-                // reason to discard a valid native move or its gesture.
-                Err(WindowsMessageError::Win32(_)) => 0,
-                Err(error) => return Err(error),
-            };
-            let history = &buffer.history[..count];
-            let client_origin = client_origin(message.hwnd)?;
-            let current = history
-                .iter()
-                .copied()
-                .find(|point| point.time == message.time);
-            let anchor_index = current.and_then(|_| {
-                buffer
-                    .anchor
-                    .and_then(|anchor| history.iter().position(|point| *point == anchor))
-            });
-            if let (Some(_current), Some(anchor_index)) = (current, anchor_index) {
-                for point in history[..anchor_index].iter().rev() {
-                    push_mouse_event_if_distinct(
-                        &mut buffer.events,
-                        WindowsMouseMessage::Move,
-                        *point,
-                        client_origin,
-                    );
-                }
-                buffer.history_status = WindowsMouseHistoryStatus::Complete;
-            } else {
-                if let Some(current) = current {
-                    push_mouse_event_if_distinct(
-                        &mut buffer.events,
-                        WindowsMouseMessage::Move,
-                        current,
-                        client_origin,
-                    );
-                    buffer.anchor = Some(current);
-                } else {
-                    // A global-history lookup can fail to find the exact
-                    // dispatched timestamp. Never substitute a possibly
-                    // foreign record: retain only this WM_MOUSEMOVE point and
-                    // require the next successful history result to re-anchor.
-                    buffer.events.push(WindowsMouseEvent {
-                        message: WindowsMouseMessage::Move,
-                        timestamp_ms: message.time,
-                        position_client_px: client_point_from_screen(message.pt, message.hwnd)?,
-                    });
-                    buffer.anchor = None;
-                }
-                buffer.history_status = WindowsMouseHistoryStatus::CurrentOnly;
-            }
-            if let Some(current) = current {
-                buffer.anchor = Some(current);
-            }
-        }
-        WindowsMouseMessage::Up => {
-            if !buffer.left_button_down {
-                return Ok(buffer.events());
-            }
-            let point = client_point_from_screen(message.pt, message.hwnd)?;
-            buffer.events.push(WindowsMouseEvent {
-                message: kind,
-                timestamp_ms: message.time,
-                position_client_px: point,
-            });
-            buffer.anchor = None;
-            buffer.left_button_down = false;
-        }
+    if kind != WindowsMouseMessage::Down && buffer.anchor.is_none() {
+        return Ok(buffer.events());
     }
+    let origin = client_origin(message.hwnd)?;
+    let current = mouse_display_point(message, origin);
+    if let (WindowsMouseMessage::Move, Some(previous)) = (kind, buffer.anchor) {
+        let count = match read_mouse_history(&current, &mut buffer.history) {
+            Ok(count) => count,
+            // An old move may have fallen out of the global history.
+            Err(WindowsMessageError::Win32(_)) => 0,
+            Err(error) => return Err(error),
+        };
+        buffer.record_moves(previous, current, count, origin);
+    } else {
+        push_mouse_event_if_distinct(&mut buffer.events, kind, current, origin);
+    }
+    buffer.anchor = (kind != WindowsMouseMessage::Up).then_some(current);
     Ok(buffer.events())
+}
+
+fn mouse_display_point(message: &MSG, origin: POINT) -> MOUSEMOVEPOINT {
+    // The dispatched mouse message owns the client position, including releases
+    // outside the captured canvas. Only the global history needs screen space.
+    let bytes = message.lParam.0.to_le_bytes();
+    let x = i32::from(i16::from_le_bytes([bytes[0], bytes[1]]));
+    let y = i32::from(i16::from_le_bytes([bytes[2], bytes[3]]));
+    MOUSEMOVEPOINT {
+        x: x.wrapping_add(origin.x) & 0xffff,
+        y: y.wrapping_add(origin.y) & 0xffff,
+        time: message.time,
+        dwExtraInfo: 0,
+    }
+}
+
+// The history is global and two moves can share a tick. Require both dispatched
+// positions, then ignore any records newer than the message being handled.
+fn mouse_interval(
+    history: &[MOUSEMOVEPOINT],
+    previous: MOUSEMOVEPOINT,
+    current: MOUSEMOVEPOINT,
+) -> Option<&[MOUSEMOVEPOINT]> {
+    let index = |points: &[MOUSEMOVEPOINT], target: MOUSEMOVEPOINT| {
+        points.iter().position(|p| {
+            p.time == target.time && (p.x & 0xffff) == target.x && (p.y & 0xffff) == target.y
+        })
+    };
+    let dispatched = &history[index(history, current)?..];
+    Some(&dispatched[..index(dispatched, previous)?])
 }
 
 fn mouse_message(message: u32) -> Option<WindowsMouseMessage> {
@@ -294,23 +278,14 @@ fn has_promoted_pointer_signature(extra: usize) -> bool {
 }
 
 fn read_mouse_history(
-    message: &MSG,
+    input: &MOUSEMOVEPOINT,
     output: &mut [MOUSEMOVEPOINT],
 ) -> Result<usize, WindowsMessageError> {
-    let input = MOUSEMOVEPOINT {
-        // The API's negative-monitor workaround requires the coordinate to
-        // pass through as an unsigned 16-bit display value before it searches
-        // the global history.
-        x: message.pt.x & 0xffff,
-        y: message.pt.y & 0xffff,
-        time: message.time,
-        dwExtraInfo: 0,
-    };
     // SAFETY: `input` and `output` are valid for the duration of the call.
     let count = unsafe {
         GetMouseMovePointsEx(
             u32::try_from(core::mem::size_of::<MOUSEMOVEPOINT>()).expect("size fits u32"),
-            &raw const input,
+            std::ptr::from_ref(input),
             output,
             GMMP_USE_DISPLAY_POINTS,
         )
@@ -337,23 +312,12 @@ fn client_origin(hwnd: HWND) -> Result<POINT, WindowsMessageError> {
     Ok(origin)
 }
 
-fn client_point_from_screen(screen: POINT, hwnd: HWND) -> Result<Point, WindowsMessageError> {
-    let origin = client_origin(hwnd)?;
-    Ok(Point {
-        x: f64::from(screen.x - origin.x),
-        y: f64::from(screen.y - origin.y),
-    })
-}
-
 fn display_point_to_client_point(point: MOUSEMOVEPOINT, client_origin: POINT) -> Point {
-    // GetMouseMovePointsEx display points encode negative virtual-desktop
-    // coordinates in the low 16 bits. Recover that signed value before
-    // subtracting the client origin, so a negative monitor remains correct.
-    let screen_x = sign_extend_low_16(point.x);
-    let screen_y = sign_extend_low_16(point.y);
+    // Subtract before sign extension so an origin across a virtual monitor's
+    // 16-bit wrap boundary cannot displace the stroke.
     Point {
-        x: f64::from(screen_x - client_origin.x),
-        y: f64::from(screen_y - client_origin.y),
+        x: f64::from(sign_extend_low_16(point.x.wrapping_sub(client_origin.x))),
+        y: f64::from(sign_extend_low_16(point.y.wrapping_sub(client_origin.y))),
     }
 }
 
@@ -853,59 +817,66 @@ mod tests {
 
     #[test]
     fn display_mouse_conversion_sign_extends_negative_virtual_coordinates() {
-        let point = display_point_to_client_point(
-            MOUSEMOVEPOINT {
-                x: 0xF9C0,
-                y: 0xFC7C,
-                time: 1,
-                dwExtraInfo: 0,
-            },
-            // A window whose client origin is on the negative monitor.
+        let (x, y) = (-200_isize, -100_isize);
+        let release = MSG {
+            message: WM_LBUTTONUP,
+            lParam: windows::Win32::Foundation::LPARAM((y << 16) | (x & 0xffff)),
+            ..MSG::default()
+        };
+        for origin in [
             POINT { x: -1_400, y: -800 },
-        );
-        assert_eq!(
-            point,
-            Point {
-                x: -200.0,
-                y: -100.0
-            }
-        );
+            POINT {
+                x: -32_760,
+                y: 40_000,
+            },
+        ] {
+            let screen = mouse_display_point(&release, origin);
+            let point = display_point_to_client_point(screen, origin);
+            assert_eq!(
+                point,
+                Point {
+                    x: -200.0,
+                    y: -100.0
+                }
+            );
+        }
     }
 
     #[test]
-    fn mouse_history_emits_only_points_after_anchor_in_oldest_first_order() {
-        let anchor = MOUSEMOVEPOINT {
-            x: 40,
-            y: 40,
-            time: 40,
+    fn mouse_history_cannot_invent_moves_or_skip_same_tick_points() {
+        let point = |x, time| MOUSEMOVEPOINT {
+            x,
+            y: 17,
+            time,
             dwExtraInfo: 0,
         };
-        // GetMouseMovePointsEx returns the supplied/latest point first.
+        let mut buffer = WindowsMouseMessageBuffer::default();
+        let previous = point(1, 40);
+        let current = point(4, 42);
         let history = [
-            MOUSEMOVEPOINT {
-                x: 60,
-                y: 60,
-                time: 60,
-                dwExtraInfo: 0,
-            },
-            MOUSEMOVEPOINT {
-                x: 50,
-                y: 50,
-                time: 50,
-                dwExtraInfo: 0,
-            },
-            anchor,
+            point(5, 42),
+            current,
+            point(3, 42),
+            point(2, 41),
+            previous,
+            point(0, 39),
         ];
-        let index = history
-            .iter()
-            .position(|point| *point == anchor)
-            .expect("anchor exists");
-        let times: Vec<_> = history[..index]
-            .iter()
-            .rev()
-            .map(|point| point.time)
-            .collect();
-        assert_eq!(times, [50, 60]);
+        for (old, new, expected) in [
+            (previous, current, &[2., 3., 4.][..]),
+            (point(0, 40), current, &[4.]),
+            (previous, point(9, 42), &[9.]),
+            (current, current, &[]),
+        ] {
+            buffer.clear_events();
+            buffer.history[..history.len()].copy_from_slice(&history);
+            buffer.record_moves(old, new, history.len(), POINT::default());
+            let xs = buffer
+                .events()
+                .iter()
+                .map(|e| e.position_client_px.x)
+                .collect::<Vec<_>>();
+            assert_eq!(xs, expected);
+        }
     }
 
     #[test]

@@ -140,7 +140,7 @@ pub(super) fn copy_mask(
 
 pub(super) struct LiveMask {
     mask: LayerMask,
-    original: BTreeMap<CoverageTileKey, Option<GpuWorkingTile>>,
+    pub(super) original: BTreeMap<CoverageTileKey, Option<GpuWorkingTile>>,
 }
 
 impl LiveMask {
@@ -211,13 +211,21 @@ impl GpuCompositeScene {
         &mut self,
         token: LiveStrokeToken,
         dabs: &[nyatidraw_brush::BrushDab],
+        preview: bool,
     ) -> Result<PaintSubmission, LiveStrokeError> {
+        let painter = self
+            .mask_painter
+            .as_ref()
+            .ok_or(LiveStrokeError::NoActiveStroke)?;
+        let limit = MAX_MASK_BYTES / COVERAGE_TILE_BYTE_LEN;
+        let batch = super::bin_live_dabs(token.layer, dabs, [0, 0], &painter.selection, limit)?;
+        if preview && !batch.is_empty() {
+            self.checkpoint_tail(batch.keys().copied())?;
+        }
         let painter = self
             .mask_painter
             .as_mut()
             .ok_or(LiveStrokeError::NoActiveStroke)?;
-        let limit = MAX_MASK_BYTES / COVERAGE_TILE_BYTE_LEN;
-        let batch = super::bin_live_dabs(token.layer, dabs, [0, 0], &painter.selection, limit)?;
         let active = self
             .live_stroke
             .as_mut()

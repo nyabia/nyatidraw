@@ -11,7 +11,6 @@ use std::{
 };
 
 mod ink;
-mod mouse_grid;
 
 #[cfg(test)]
 mod sparse_preview_tests;
@@ -85,10 +84,7 @@ static TRANSPARENT_HISTORY_TILE: [u8; TILE_BYTE_LEN] = [0; TILE_BYTE_LEN];
 use crate::{
     edit_worker::{EditFailure, EditOutcome},
     elapsed_since_launch,
-    live_ink::{
-        AdmittedSample, CanvasViewportSnapshot, CloseStatus, ExportStatus, InputDiscontinuity,
-        LiveInkBridge,
-    },
+    live_ink::{AdmittedSample, CloseStatus, ExportStatus, InputDiscontinuity, LiveInkBridge},
     performance::{HistoryTiming, HistoryWorkerStep, HistoryWorkerTiming, Span, Stage},
     preview::{MAX_LAYER_THUMBNAILS, NavigatorViewport, layer_thumbnail_frame},
 };
@@ -1048,6 +1044,7 @@ impl SharedGpuCanvas {
             .then_some([canvas.canvas_spec.width_px, canvas.canvas_spec.height_px])
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn overlay_viewport(
         &mut self,
         size: [u32; 2],
@@ -1787,17 +1784,9 @@ impl ActiveCanvas {
             elapsed_us < 1_000_000,
             "bounded probe admission took over one second"
         );
-        let revision = self.projection.current().revision;
-        self.stroke
-            .live_ink
-            .push_editor_command(
-                revision,
-                EditorCommand::Layer(LayerCommand::SetActive(BACKGROUND_LAYER)),
-            )
-            .expect("input safety probe command lane has capacity");
         self.input_safety_probe_step = Some(1);
         println!(
-            "native-canvas event=input-safety-probe-staged capacity={capacity} preserved={preserved} first_lost_sequence={lost_sequence} elapsed_us={elapsed_us} render_deferred_for_set-active=true"
+            "native-canvas event=input-safety-probe-staged capacity={capacity} preserved={preserved} first_lost_sequence={lost_sequence} elapsed_us={elapsed_us} render_deferred_for_input_drain=true"
         );
         true
     }
@@ -1808,7 +1797,18 @@ impl ActiveCanvas {
                 assert_eq!(self.stroke.last_discontinued_layer, Some(LIVE_LAYER));
                 assert!(self.stroke.active.is_none());
                 assert!(self.stroke.awaiting_clean_begin);
+                self.stroke
+                    .live_ink
+                    .push_editor_command(
+                        self.projection.current().revision,
+                        EditorCommand::Layer(LayerCommand::SetActive(BACKGROUND_LAYER)),
+                    )
+                    .expect("input safety probe command lane has capacity");
+                self.input_safety_probe_step = Some(2);
+            }
+            Some(2) => {
                 assert_eq!(self.active_layer, BACKGROUND_LAYER);
+                assert!(self.stroke.awaiting_clean_begin);
                 let base = u64::try_from(self.stroke.live_ink.maximum_drain_len())
                     .expect("probe capacity fits u64")
                     .saturating_add(16);
@@ -1824,9 +1824,9 @@ impl ActiveCanvas {
                         .push(input_probe_sample(base + offset, phase))
                         .expect("consumer acknowledgement reopens the bounded admission lane");
                 }
-                self.input_safety_probe_step = Some(2);
+                self.input_safety_probe_step = Some(3);
             }
-            Some(2)
+            Some(3)
                 if self.stroke.closed_strokes == 1
                     && self.stroke.last_closed_layer == Some(BACKGROUND_LAYER) =>
             {
@@ -3905,6 +3905,7 @@ impl ActiveCanvas {
         let _timing = (!self.stroke.gpu_ops.is_empty()).then(|| Span::new(Stage::GpuOps));
         self.stroke.sealed_in_drain = 0;
         for op in std::mem::take(&mut self.stroke.gpu_ops) {
+            let provisional = matches!(&op, GpuStrokeOp::Preview { .. });
             match op {
                 GpuStrokeOp::Seal(request) => {
                     let generation = request.stroke_generation;
@@ -3977,7 +3978,8 @@ impl ActiveCanvas {
                         }
                     }
                 }
-                GpuStrokeOp::Dabs { generation, dabs } => {
+                GpuStrokeOp::Dabs { generation, dabs }
+                | GpuStrokeOp::Preview { generation, dabs } => {
                     let Some((active_generation, token, eraser, alpha_locked)) =
                         self.gpu_live_generation
                     else {
@@ -3993,7 +3995,16 @@ impl ActiveCanvas {
                     } else {
                         &mut self.painter
                     };
-                    match self.scene.apply_live_dabs(painter, token, &dabs) {
+                    let result = if provisional {
+                        self.scene.preview_live_dabs(painter, token, &dabs)
+                    } else {
+                        self.scene.apply_live_dabs(painter, token, &dabs)
+                    };
+                    if dabs.capacity() > self.stroke.scratch_dabs.capacity() {
+                        self.stroke.scratch_dabs = dabs;
+                        self.stroke.scratch_dabs.clear();
+                    }
+                    match result {
                         Ok(submission) => {
                             if submission.dab_count > 0 {
                                 self.gpu_batches = self.gpu_batches.saturating_add(1);
@@ -4635,6 +4646,7 @@ impl StrokePipeline {
 
         let mut artwork_closed = false;
         let mut report = StrokeDrain::default();
+        let had_tip = self.active.as_ref().is_some_and(|s| s.path.has_preview());
         'input: for admitted in queued_samples.drain(..) {
             let sample = admitted.queued.sample;
             if sample.phase == PointerPhase::Begin {
@@ -4923,16 +4935,6 @@ impl StrokePipeline {
                         });
                         append_gpu_dabs(&mut self.gpu_ops, generation, &mut self.scratch_dabs);
                         self.active = Some(LiveStroke {
-                            mouse_grid_view: begin_view
-                                .filter(|view| {
-                                    sample.device_id == u64::MAX
-                                        && sample.viewport_revision == view.revision
-                                        && view.zoom * view.scale < 1.0
-                                        && drawing.smoothing_for_stroke(sample.eraser) == 0
-                                        && self.selected_mask.is_none()
-                                        && wet_mode.is_none()
-                                })
-                                .and_then(CanvasViewportSnapshot::window_viewport_transform),
                             mask_work,
                             mask: self.selected_mask,
                             wet_work,
@@ -5084,9 +5086,6 @@ impl StrokePipeline {
                             } else {
                                 let request = ClosedStrokeRequest {
                                     result: None,
-                                    mouse_grid_view: active
-                                        .mouse_grid_view
-                                        .filter(|_| admitted.integer_mouse_end),
                                     mask: active.mask,
                                     wet: active.wet_work.map(|(mode, _)| mode),
                                     ordinal: self.closed_strokes,
@@ -5133,6 +5132,8 @@ impl StrokePipeline {
 
         if let Some(discontinuity) = discontinuity {
             self.consume_discontinuity(discontinuity);
+        } else if drained != 0 {
+            self.queue_stroke_tip(had_tip);
         }
 
         self.queued = queued_samples;
@@ -5397,7 +5398,6 @@ impl StrokePipeline {
         let request = ClosedStrokeRequest {
             result: None,
             // Without a physical Up the input source is not yet sealed.
-            mouse_grid_view: None,
             mask: active.mask,
             wet: active.wet_work.map(|(mode, _)| mode),
             ordinal: self.closed_strokes,
@@ -5587,7 +5587,6 @@ impl Drop for ActiveCanvas {
 }
 
 struct LiveStroke {
-    mouse_grid_view: Option<ViewportTransform>,
     wet_work: Option<(wet::Mode, nyatidraw_paint_cpu::wet::WetBudget)>,
     mask_work: nyatidraw_paint_cpu::MaskStrokeBudget,
     mask: Option<nyatidraw_document::LayerMask>,
@@ -5618,6 +5617,10 @@ enum GpuStrokeOp {
         alpha_locked: bool,
     },
     Dabs {
+        generation: u64,
+        dabs: Vec<BrushDab>,
+    },
+    Preview {
         generation: u64,
         dabs: Vec<BrushDab>,
     },
@@ -5665,7 +5668,6 @@ impl LiveStroke {
 
 struct ClosedStrokeRequest {
     result: Option<Box<ink::RenderedInk>>,
-    mouse_grid_view: Option<ViewportTransform>,
     wet: Option<wet::Mode>,
     mask: Option<nyatidraw_document::LayerMask>,
     alpha_locked: bool,
@@ -5920,6 +5922,7 @@ fn materialization_session(
         // Explicit synthetic probes exercise group and cross-layer invariants;
         // their fixture must not dictate the user-facing new-document defaults.
         let tree = if [
+            DURABILITY_PROBE_ENV,
             PROTOCOL_PROBE_ENV,
             HISTORY_PROBE_ENV,
             INPUT_SAFETY_PROBE_ENV,
@@ -9008,7 +9011,7 @@ mod tests {
         assert_eq!(session.current_snapshot(), head);
         assert_eq!(next_id, id_before);
         assert_eq!(session.tiles(), &before);
-        assert_eq!(clipboard.read().unwrap().origin(), [0, 0]);
+        assert_eq!(clipboard.read(canvas).unwrap().origin(), [0, 0]);
         let bytes_before = clipboard.bytes.clone();
         clipboard.reject_write = true;
         assert!(
@@ -9648,7 +9651,8 @@ mod tests {
         assert!(crate::artwork_clipboard::copy_page(tiles, tree, canvas, &mut clipboard).is_err());
         clipboard.reject_write = false;
         crate::artwork_clipboard::copy_page(&copied_tiles, tree, canvas, &mut clipboard).unwrap();
-        let copied = crate::artwork_clipboard::ArtworkClipboard::read(&mut clipboard).unwrap();
+        let copied =
+            crate::artwork_clipboard::ArtworkClipboard::read(&mut clipboard, canvas).unwrap();
         let page = nyatidraw_paint_cpu::flatten_layer_tree_rgba8(tiles, tree, canvas).unwrap();
         assert_eq!(copied.size(), [canvas.width_px, canvas.height_px]);
         assert_eq!(copied.pixels(), page.pixels);
@@ -9957,7 +9961,6 @@ mod tests {
             evaluator.push(&mut token, &[end], &mut dabs);
             ClosedStrokeRequest {
                 result: None,
-                mouse_grid_view: None,
                 mask: None,
                 wet: None,
                 selection: None,

@@ -197,18 +197,8 @@ impl TransformSession {
                 let mask = if pasted {
                     let (fragment, name) = if let TransformCommand::ImportRaster(import) = &command
                     {
-                        let origin = [
-                            i32::try_from(
-                                (i64::from(canvas.width_px) - i64::from(import.size[0])) / 2,
-                            )
-                            .map_err(rejected)?,
-                            i32::try_from(
-                                (i64::from(canvas.height_px) - i64::from(import.size[1])) / 2,
-                            )
-                            .map_err(rejected)?,
-                        ];
                         let length =
-                            RasterFragment::byte_len(origin, import.size).map_err(rejected)?;
+                            RasterFragment::byte_len([0, 0], import.size).map_err(rejected)?;
                         if import.pixels.len() != length {
                             return Err(rejected("잘못된 이미지 크기입니다."));
                         }
@@ -219,7 +209,8 @@ impl TransformSession {
                             .take(128)
                             .collect();
                         (
-                            RasterFragment::new(origin, import.size, import.pixels.to_vec())
+                            RasterFragment::new([0, 0], import.size, import.pixels.to_vec())
+                                .and_then(|fragment| fragment.centered_in(canvas))
                                 .map_err(rejected)?,
                             if name.trim().is_empty() {
                                 "가져온 이미지".into()
@@ -229,7 +220,7 @@ impl TransformSession {
                         )
                     } else {
                         (
-                            clipboard.read().map_err(TransformError::Rejected)?,
+                            clipboard.read(canvas).map_err(TransformError::Rejected)?,
                             "붙여넣기".into(),
                         )
                     };

@@ -6,9 +6,7 @@
 
 // Unsafe operations are confined to the Windows adapters.
 
-mod mouse_precision;
 mod x11;
-pub use mouse_precision::{CursorAlignedMouseMotion, MouseMotionPolicy};
 pub use x11::x11_physical_pixel;
 
 use std::collections::HashMap;
@@ -303,15 +301,6 @@ fn degrees_to_radians(degrees: u16) -> f32 {
 
 #[cfg(windows)]
 mod windows;
-
-#[cfg(windows)]
-mod windows_raw_mouse;
-
-#[cfg(windows)]
-pub use windows_raw_mouse::{
-    WindowsRawMouseHook, WindowsRawMousePacket, WindowsRawMouseRegistration, WindowsRawMouseStart,
-    windows_mouse_motion_policy,
-};
 
 #[cfg(windows)]
 pub use windows::{

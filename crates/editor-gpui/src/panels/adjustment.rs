@@ -304,13 +304,12 @@ pub(crate) fn adjustment_overlay(
     cx: &mut Context<EditorView>,
 ) -> AnyElement {
     let p = view.projection.clone();
-    let pending = &mut view.panels.pending_correction;
-    if pending.is_some_and(|(target, values)| {
-        target != adjustment.target || values == adjustment.adjustment || p.edit.error.is_some()
-    }) {
-        *pending = None;
-    }
-    let values = pending.map_or(adjustment.adjustment, |(_, values)| values);
+    let values = match view.panels.pending_preview {
+        Some(PendingPreview::Correction {
+            target, requested, ..
+        }) if target == adjustment.target => requested,
+        _ => adjustment.adjustment,
+    };
     let viewport = window.viewport_size();
     let safe = window.insets().safe_area;
     let channels = view.panels.adjustment_mode.channels();
@@ -396,18 +395,53 @@ fn preview_correction(
         .color_adjustment
         .filter(|draft| draft.target == target)
         .ok_or("색 조정이 종료되었습니다.")?;
-    let pending = view
-        .panels
-        .pending_correction
-        .filter(|(layer, _)| *layer == target);
-    let mut values = pending.map_or(draft.adjustment, |(_, values)| values);
-    let previous = values;
-    update(&mut values);
-    if values == previous && (pending.is_some() || draft.can_commit) {
+    if let Some(PendingPreview::Correction {
+        epoch: expected,
+        target: layer,
+        requested,
+        intent,
+        ..
+    }) = &mut view.panels.pending_preview
+    {
+        if *expected != epoch || *layer != target {
+            return Err("편집 대상이 변경되었습니다.");
+        }
+        if *intent == CorrectionIntent::Cancel {
+            return Ok(());
+        }
+        let previous = *requested;
+        update(requested);
+        if *requested != previous {
+            *intent = CorrectionIntent::Preview;
+            cx.notify();
+        }
         return Ok(());
     }
+    let mut values = draft.adjustment;
+    update(&mut values);
+    if values != draft.adjustment || !draft.can_commit {
+        submit_correction(
+            view,
+            projection.revision,
+            &draft,
+            values,
+            CorrectionIntent::Preview,
+            cx,
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn submit_correction(
+    view: &mut EditorView,
+    revision: Revision,
+    draft: &ColorAdjustmentProjection,
+    values: ColorAdjustment,
+    intent: CorrectionIntent,
+    cx: &mut Context<EditorView>,
+) {
     view.send_at(
-        projection.revision,
+        revision,
         EditorCommand::Edit(EditCommand::ColorAdjustment(
             ColorAdjustmentCommand::Preview(values),
         )),
@@ -415,15 +449,15 @@ fn preview_correction(
     );
     if view.notice.is_none() {
         view.panels.failed_preview = false;
-        view.panels.pending_correction = Some((target, values));
         view.panels.pending_preview = Some(PendingPreview::Correction {
-            epoch,
-            target,
-            value: values,
-            commit: false,
+            epoch: view.epoch,
+            target: draft.target,
+            generation: draft.generation,
+            sent: values,
+            requested: values,
+            intent,
         });
     } else {
         cancel_pending_preview(view);
     }
-    Ok(())
 }

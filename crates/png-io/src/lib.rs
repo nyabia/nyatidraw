@@ -108,6 +108,41 @@ fn decode_png_reader(
     layer: LayerId,
     max_pixels: u64,
 ) -> Result<ImportedPng, PngIoError> {
+    let (canvas, rgba) = decode_rgba(reader, max_pixels, u32::MAX)?;
+    let tiles = rgba_to_tiles(&rgba, canvas, layer)?;
+    Ok(ImportedPng { canvas, tiles })
+}
+
+/// Decodes flat artwork for a paste or transform without first expanding it into tiles.
+/// # Errors
+/// Rejects unsupported profiles and dimensions before allocating the pixel buffer.
+pub fn decode_png_surface(
+    bytes: &[u8],
+    max_pixels: u64,
+    max_edge: u32,
+) -> Result<FlattenedRgba8, PngIoError> {
+    if bytes.len() > 128 * 1024 * 1024 {
+        return Err(PngIoError::DimensionsTooLarge);
+    }
+    let (canvas, pixels) = decode_rgba(
+        std::io::Cursor::new(bytes),
+        max_pixels.min(nyatidraw_tiles::MAX_FLATTENED_PIXELS),
+        max_edge,
+    )?;
+    Ok(FlattenedRgba8 {
+        origin_x: 0,
+        origin_y: 0,
+        width: canvas.width_px,
+        height: canvas.height_px,
+        pixels,
+    })
+}
+
+fn decode_rgba(
+    reader: impl std::io::BufRead + std::io::Seek,
+    max_pixels: u64,
+    max_edge: u32,
+) -> Result<(CanvasSpec, Vec<u8>), PngIoError> {
     let mut decoder = png::Decoder::new(reader);
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info().map_err(PngIoError::Decode)?;
@@ -124,7 +159,7 @@ fn decode_png_reader(
     let pixels = u64::from(info.width)
         .checked_mul(u64::from(info.height))
         .ok_or(PngIoError::DimensionsTooLarge)?;
-    if pixels > max_pixels {
+    if pixels > max_pixels || info.width.max(info.height) > max_edge {
         return Err(PngIoError::DimensionsTooLarge);
     }
     let size = reader
@@ -134,10 +169,12 @@ fn decode_png_reader(
     let output = reader
         .next_frame(&mut frame_buffer)
         .map_err(PngIoError::Decode)?;
+    if output.width != canvas.width_px || output.height != canvas.height_px {
+        return Err(PngIoError::InvalidSurface);
+    }
     let source = &frame_buffer[..output.buffer_size()];
     let rgba = to_premultiplied_rgba(source, output.color_type, output.bit_depth, transfer)?;
-    let tiles = rgba_to_tiles(&rgba, canvas, layer)?;
-    Ok(ImportedPng { canvas, tiles })
+    Ok((canvas, rgba))
 }
 
 /// Encodes a tightly-packed premultiplied surface as a standard straight-alpha PNG.

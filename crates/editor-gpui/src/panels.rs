@@ -130,6 +130,13 @@ fn commit_field(view: &mut EditorView, label: &'static str, cx: &mut Context<Edi
     cx.notify();
     ok
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CorrectionIntent {
+    Preview,
+    Commit,
+    Cancel,
+}
+
 #[derive(Clone, Copy)]
 enum PendingPreview {
     Transform {
@@ -141,8 +148,10 @@ enum PendingPreview {
     Correction {
         epoch: u64,
         target: LayerId,
-        value: ColorAdjustment,
-        commit: bool,
+        generation: u64,
+        sent: ColorAdjustment,
+        requested: ColorAdjustment,
+        intent: CorrectionIntent,
     },
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,7 +162,6 @@ enum PreviewSession {
 
 pub(crate) fn cancel_pending_preview(view: &mut EditorView) {
     view.panels.pending_preview = None;
-    view.panels.pending_correction = None;
     view.panels.failed_preview = view.panels.preview_session.is_some();
 }
 
@@ -170,7 +178,6 @@ pub(crate) fn reconcile_preview(view: &mut EditorView, cx: &mut Context<EditorVi
     if view.panels.preview_session != session {
         view.panels.preview_session = session;
         view.panels.pending_preview = None;
-        view.panels.pending_correction = None;
         view.panels.failed_preview = false;
         view.panels.fields.retain(|_, field| !field.preview);
     }
@@ -181,18 +188,6 @@ pub(crate) fn reconcile_preview(view: &mut EditorView, cx: &mut Context<EditorVi
         cancel_pending_preview(view);
         return;
     }
-    let acknowledged = match pending {
-        PendingPreview::Transform { value, .. } => p
-            .edit
-            .transform
-            .as_ref()
-            .is_some_and(|t| t.transform == value && t.can_commit),
-        PendingPreview::Correction { value, .. } => p
-            .edit
-            .color_adjustment
-            .as_ref()
-            .is_some_and(|a| a.adjustment == value && a.can_commit),
-    };
     let command = match pending {
         PendingPreview::Transform {
             epoch: expected,
@@ -209,17 +204,22 @@ pub(crate) fn reconcile_preview(view: &mut EditorView, cx: &mut Context<EditorVi
                 view.panels.pending_preview = None;
                 return;
             };
-            (commit && t.can_commit && t.transform == value).then_some(EditorCommand::Edit(
-                EditCommand::FreeTransform(TransformCommand::Commit {
+            if !t.can_commit || t.transform != value {
+                return;
+            }
+            commit.then_some(EditorCommand::Edit(EditCommand::FreeTransform(
+                TransformCommand::Commit {
                     generation: t.generation,
-                }),
-            ))
+                },
+            )))
         }
         PendingPreview::Correction {
             epoch: expected,
             target,
-            value,
-            commit,
+            generation,
+            sent,
+            requested,
+            intent,
         } => {
             let Some(a) = p
                 .edit
@@ -230,14 +230,32 @@ pub(crate) fn reconcile_preview(view: &mut EditorView, cx: &mut Context<EditorVi
                 view.panels.pending_preview = None;
                 return;
             };
-            (commit && a.can_commit && a.adjustment == value).then_some(EditorCommand::Edit(
+            if !a.can_commit || a.generation <= generation || a.adjustment != sent {
+                return;
+            }
+            if intent == CorrectionIntent::Cancel {
+                view.panels.pending_preview = None;
+                view.send_at(
+                    p.revision,
+                    EditorCommand::Edit(EditCommand::ColorAdjustment(
+                        ColorAdjustmentCommand::Cancel,
+                    )),
+                    cx,
+                );
+                return;
+            }
+            if requested != sent {
+                adjustment::submit_correction(view, p.revision, a, requested, intent, cx);
+                return;
+            }
+            (intent == CorrectionIntent::Commit).then_some(EditorCommand::Edit(
                 EditCommand::ColorAdjustment(ColorAdjustmentCommand::Commit {
                     generation: a.generation,
                 }),
             ))
         }
     };
-    if acknowledged && !view.panels.has_unapplied_preview() {
+    if !view.panels.has_unapplied_preview() {
         view.panels.pending_preview = None;
         if let Some(command) = command {
             view.send_at(p.revision, command, cx);
@@ -280,8 +298,13 @@ fn apply_preview(
     }
     if let Some(pending) = &mut view.panels.pending_preview {
         match pending {
-            PendingPreview::Transform { commit, .. }
-            | PendingPreview::Correction { commit, .. } => *commit = true,
+            PendingPreview::Transform { commit, .. } => *commit = true,
+            PendingPreview::Correction { intent, .. } => {
+                if *intent == CorrectionIntent::Cancel {
+                    return;
+                }
+                *intent = CorrectionIntent::Commit;
+            }
         }
         reconcile_preview(view, cx);
         return;
@@ -341,7 +364,6 @@ pub(crate) struct PanelState {
     adjustment_position: Option<Point<Pixels>>,
     adjustment_drag: Option<Point<Pixels>>,
     adjustment_folded: bool,
-    pending_correction: Option<(LayerId, ColorAdjustment)>,
     pending_preview: Option<PendingPreview>,
     preview_session: Option<PreviewSession>,
     failed_preview: bool,
@@ -407,6 +429,14 @@ impl PanelState {
     }
     pub(crate) fn preview_not_ready(&self) -> bool {
         self.has_unapplied_preview() || self.pending_preview.is_some() || self.failed_preview
+    }
+
+    pub(crate) fn defer_correction_cancel(&mut self) -> bool {
+        let Some(PendingPreview::Correction { intent, .. }) = &mut self.pending_preview else {
+            return false;
+        };
+        *intent = CorrectionIntent::Cancel;
+        true
     }
 
     pub(crate) fn reset_document(&mut self, window: &mut Window, cx: &mut App) {
@@ -751,6 +781,17 @@ impl PanelUi<'_, '_> {
         );
         let slider = crate::touch_regions::pen_control(slider, self.view.host.pen_scroll());
         let track = control.track(slider, enabled);
+        let track = match control.binding {
+            EditorCommand::Edit(EditCommand::ColorAdjustment(
+                ColorAdjustmentCommand::BeginLayer(target),
+            )) => track.on_key_down(self.cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "enter" && !event.is_held {
+                    apply_adjustment(view, target, cx);
+                    cx.stop_propagation();
+                }
+            })),
+            _ => track,
+        };
         if inline {
             return row().flex_nowrap().child(track.flex_1()).child(display);
         }
@@ -818,8 +859,13 @@ impl PanelUi<'_, '_> {
                                 && let Some(pending) = &mut view.panels.pending_preview
                             {
                                 match pending {
-                                    PendingPreview::Transform { commit, .. }
-                                    | PendingPreview::Correction { commit, .. } => *commit = false,
+                                    PendingPreview::Transform { commit, .. } => *commit = false,
+                                    PendingPreview::Correction { intent, .. }
+                                        if *intent == CorrectionIntent::Commit =>
+                                    {
+                                        *intent = CorrectionIntent::Preview
+                                    }
+                                    PendingPreview::Correction { .. } => {}
                                 }
                             }
                             cx.notify();
@@ -903,9 +949,6 @@ fn panel_with_layout(
     let preview_fields = kind == PanelKind::ToolProperties && p.edit.transform.is_some();
     if p.edit.transform.is_none() && p.edit.color_adjustment.is_none() {
         view.panels.fields.retain(|_, field| !field.preview);
-    }
-    if p.edit.color_adjustment.is_none() {
-        view.panels.pending_correction = None;
     }
     let mut ui = PanelUi {
         view,

@@ -1,20 +1,24 @@
 use std::collections::BTreeMap;
 
 use nyatidraw_api::BrushEffect;
+use nyatidraw_brush::LiveDabLimits;
 use nyatidraw_input::{PointerPhase, ViewportTransform};
 
-use super::{ActiveStroke, MAX_UPDATE_RASTER_WORK, MAX_UPDATE_TILES, grid_view_for};
+use super::{
+    ActiveStroke, MAX_DABS_PER_STROKE, MAX_DABS_PER_UPDATE, MAX_UPDATE_RASTER_WORK,
+    MAX_UPDATE_TILES, path_error,
+};
 use crate::{
     BrushDab, CanvasUpdate, LayerId, MAX_RESIDENT_TILE_KEYS, StrokePoint, TILE_BYTE_LEN, TILE_EDGE,
     TileKey, TileSnapshot, WebDocument, WebError, within_resident_tile_budget,
 };
 
-/// Ordered renderer input. When `replace` is true, start again from the artwork
-/// at Begin, not from the current live preview.
+/// Only settled dabs are appended to the stroke and charged to its readback.
 #[derive(Debug)]
 pub struct InkBatch {
     pub dabs: Vec<BrushDab>,
-    pub replace: bool,
+    /// While painting, replace the visible tail at the next frame even when no dab settled.
+    pub preview_changed: bool,
 }
 
 /// Last sample per tile bounds both the update and the complete readback
@@ -112,31 +116,52 @@ impl WebDocument {
         Some((stroke.mask?, stroke.color))
     }
 
-    /// Captures a stroke without modifying the document's pixels. The host must
-    /// retain the same mouse grid view or invalidate it before Move and End.
+    /// Captures a stroke without modifying the document’s pixels.
     /// # Errors
     /// Rejects non-editable targets, invalid tool combinations and invalid samples.
     pub fn begin_ink(
         &mut self,
         point: StrokePoint,
         view: ViewportTransform,
-        mouse_grid: bool,
     ) -> Result<InkBatch, WebError> {
-        let grid = if mouse_grid {
-            grid_view_for(view)
-        } else {
-            None
-        };
-        let dabs = self.capture_stroke(point, view.zoom, grid)?;
+        let dabs = self.capture_stroke(point, view.zoom)?;
         let stroke = self.stroke.as_mut().ok_or(WebError::NoStroke)?;
         stroke.ink = Some(InkFootprint::new(stroke));
-        self.admit_ink(dabs)
+        self.admit_ink(dabs, false)
     }
 
     /// # Errors
     /// Requires a live image stroke. Invalid or over-budget samples cancel it.
     pub fn move_ink(&mut self, point: StrokePoint) -> Result<InkBatch, WebError> {
         self.advance_ink(point, PointerPhase::Move)
+    }
+
+    /// Rebuilds the provisional dabs from the settled brush state once per frame.
+    /// An empty result removes the previous preview.
+    /// # Errors
+    /// The host must roll the gesture back if the preview exceeds its work budget.
+    pub fn preview_ink(&self, out: &mut Vec<BrushDab>) -> Result<(), WebError> {
+        out.clear();
+        let stroke = self
+            .stroke
+            .as_ref()
+            .filter(|stroke| stroke.ink.is_some())
+            .ok_or(WebError::NoStroke)?;
+        let evaluation = &stroke.evaluation;
+        let token = evaluation.token.as_ref().ok_or(WebError::NoStroke)?;
+        let preview = evaluation.path.preview().map_err(path_error)?;
+        let samples = preview.as_slice();
+        let limits = LiveDabLimits {
+            per_segment: u64::from(MAX_DABS_PER_UPDATE),
+            per_stroke: MAX_DABS_PER_STROKE as u64,
+        };
+        if !samples.is_empty() && !self.evaluator.preview_dabs(token, samples, out, limits) {
+            return Err(WebError::LimitExceeded);
+        }
+        if evaluation.last.phase == PointerPhase::Move {
+            self.finish_smudge(samples.last().copied().unwrap_or(evaluation.last), out)?;
+        }
+        InkFootprint::new(stroke).admit(stroke.before.active, 1, out)
     }
 
     /// Closes input but holds the edit lock until `accept_ink` or `cancel_stroke`.
@@ -155,30 +180,19 @@ impl WebDocument {
         if stroke.ink.is_none() || stroke.evaluation.token.is_none() {
             return Err(WebError::NoStroke);
         }
-        if phase == PointerPhase::End
-            && let Some(dabs) = self.grid_dabs(point)
-        {
-            // A refinement that exceeds the batch budget is optional. Keep the
-            // unmodified live evaluator and footprint for the ordinary endpoint.
-            let stroke = self.stroke.as_mut().ok_or(WebError::NoStroke)?;
-            let mut replay = InkFootprint::new(stroke);
-            if replay.admit(stroke.before.active, 1, &dabs).is_ok() {
-                stroke.evaluation.token = None;
-                stroke.ink = Some(replay);
-                return Ok(InkBatch {
-                    dabs,
-                    replace: true,
-                });
-            }
-        }
+        let had_preview = stroke.evaluation.path.has_preview();
         let dabs = self.evaluate_next(point, phase).inspect_err(|_| {
             self.cancel_stroke();
         })?;
-        self.admit_ink(dabs)
+        self.admit_ink(dabs, had_preview)
     }
 
-    fn admit_ink(&mut self, dabs: Vec<BrushDab>) -> Result<InkBatch, WebError> {
+    fn admit_ink(&mut self, dabs: Vec<BrushDab>, had_preview: bool) -> Result<InkBatch, WebError> {
         let stroke = self.stroke.as_mut().ok_or(WebError::NoStroke)?;
+        let preview_changed = stroke.evaluation.last.phase == PointerPhase::Move
+            && (had_preview
+                || stroke.evaluation.path.has_preview()
+                || stroke.effect == Some(BrushEffect::Smudge));
         stroke
             .admit_work(&dabs)
             .and_then(|()| {
@@ -190,7 +204,7 @@ impl WebDocument {
             })?;
         Ok(InkBatch {
             dabs,
-            replace: false,
+            preview_changed,
         })
     }
 
@@ -214,7 +228,7 @@ impl WebDocument {
             return Ok(self.cancel_stroke());
         };
         self.artwork.tiles = next;
-        self.end_active_stroke(None)
+        self.end_active_stroke()
     }
 }
 

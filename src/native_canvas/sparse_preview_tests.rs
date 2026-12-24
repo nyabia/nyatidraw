@@ -53,7 +53,8 @@ fn oversized_preview_preserves_end_cancel_and_next_stroke_after_reopen() {
             .unwrap();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_limits: wgpu::Limits {
-            max_texture_array_layers: 16,
+            // Sixteen single-layer banks force the preview budget to 16 slots.
+            max_texture_array_layers: 1,
             ..Default::default()
         },
         ..Default::default()

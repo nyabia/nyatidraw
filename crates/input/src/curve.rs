@@ -1,9 +1,10 @@
-use crate::{Point, PointerPhase, StrokeSmoother, StylusSample};
+use crate::smoothing::{MAX_PENDING, StrokeWindow};
+use crate::{Point, PointerPhase, StylusSample};
 
 const MAX_SEGMENT_SAMPLES: u32 = 64;
-const MAX_BATCH_SAMPLES: usize = 2 * MAX_SEGMENT_SAMPLES as usize;
+const MAX_BATCH_SAMPLES: usize = MAX_PENDING * MAX_SEGMENT_SAMPLES as usize;
 const FLATNESS_PX: f64 = 0.05;
-const MAX_LOOKAHEAD_DISTANCE: f64 = 2.0;
+const INLINE: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StrokePathError {
@@ -13,39 +14,53 @@ pub enum StrokePathError {
     InvalidScale,
 }
 
-/// Evaluated samples are recorded exactly as emitted; replay never runs this path.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct StrokeSampleBatch {
-    samples: [StylusSample; MAX_BATCH_SAMPLES],
+    inline: Option<[StylusSample; INLINE]>,
+    expanded: Vec<StylusSample>,
     len: usize,
 }
 
 impl StrokeSampleBatch {
-    fn empty(seed: StylusSample) -> Self {
-        Self {
-            samples: [seed; MAX_BATCH_SAMPLES],
-            len: 0,
+    fn push(&mut self, sample: StylusSample) {
+        if self.len < INLINE {
+            self.inline.get_or_insert([sample; INLINE])[self.len] = sample;
+        } else {
+            if self.len == INLINE {
+                self.expanded.reserve(INLINE * 2);
+                self.expanded
+                    .extend_from_slice(self.inline.as_ref().expect("full inline batch"));
+            }
+            self.expanded.push(sample);
         }
+        self.len += 1;
     }
 
     #[must_use]
     pub fn as_slice(&self) -> &[StylusSample] {
-        &self.samples[..self.len]
+        if self.len > INLINE {
+            &self.expanded
+        } else {
+            self.inline
+                .as_ref()
+                .map_or(&[], |samples| &samples[..self.len])
+        }
     }
 }
 
-/// Position stabilization followed by a bounded, interpolating cubic path.
-/// Zero is an exact bypass. Short segments may wait for one following input;
-/// longer segments and stationary axis updates reach their endpoint immediately.
-/// A failed path must cancel the owner's whole gesture and await a fresh Begin.
+/// A fixed prefix and a bounded, revisable tip. Replay uses the emitted prefix only.
 #[derive(Clone, Debug)]
 pub struct StrokePath {
-    enabled: bool,
-    smoother: StrokeSmoother,
-    previous: Option<StylusSample>,
-    anchor: Option<StylusSample>,
-    pending: Option<StylusSample>,
+    strength: u8,
+    window: StrokeWindow,
+    curve: Curve,
     last_input: Option<StylusSample>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Curve {
+    previous: Option<Point>,
+    anchor: Option<StylusSample>,
     sequence: u64,
     scale: f64,
 }
@@ -60,26 +75,43 @@ impl StrokePath {
     #[must_use]
     pub fn with_scale(strength: u8, scale: f64) -> Self {
         Self {
-            enabled: strength != 0,
-            smoother: StrokeSmoother::new(strength),
-            previous: None,
-            anchor: None,
-            pending: None,
+            strength: strength.min(100),
+            window: StrokeWindow::default(),
+            curve: Curve {
+                previous: None,
+                anchor: None,
+                sequence: 0,
+                scale,
+            },
             last_input: None,
-            sequence: 0,
-            scale,
         }
     }
 
-    /// The last received input, including a segment not yet emitted.
     #[must_use]
     pub const fn last_input(&self) -> Option<StylusSample> {
         self.last_input
     }
 
+    #[must_use]
+    pub fn has_preview(&self) -> bool {
+        self.window.pending() != 0
+    }
+
+    /// Returns the tip relative to the last settled sample without consuming it.
+    ///
     /// # Errors
-    /// Non-finite geometry, broken ordering/device identity, or exhausted bounded
-    /// subdivision/sequence space reject the entire gesture, never a partial tail.
+    /// Rejects a curve that could not safely be recorded on release.
+    pub fn preview(&self) -> Result<StrokeSampleBatch, StrokePathError> {
+        let mut batch = StrokeSampleBatch::default();
+        let mut cursor = self.curve;
+        cursor.emit(&self.window, self.window.pending(), &mut batch)?;
+        Ok(batch)
+    }
+
+    /// Returns newly settled samples. End flushes the complete tip exactly once.
+    ///
+    /// # Errors
+    /// Broken continuity, invalid geometry or a sample budget failure cancels the path.
     pub fn process(&mut self, sample: StylusSample) -> Result<StrokeSampleBatch, StrokePathError> {
         let result = self.process_inner(sample);
         if result.is_err() {
@@ -92,37 +124,32 @@ impl StrokePath {
         &mut self,
         sample: StylusSample,
     ) -> Result<StrokeSampleBatch, StrokePathError> {
-        let mut output = StrokeSampleBatch::empty(sample);
-        if !self.enabled || sample.phase == PointerPhase::Cancel {
+        let mut output = StrokeSampleBatch::default();
+        if self.strength == 0 || sample.phase == PointerPhase::Cancel {
             self.clear();
             self.last_input = (!matches!(sample.phase, PointerPhase::End | PointerPhase::Cancel))
                 .then_some(sample);
-            output.samples[0] = sample;
-            output.len = 1;
+            output.push(sample);
             return Ok(output);
         }
         if !finite(sample.position_document) {
             return Err(StrokePathError::NonFinitePosition);
         }
-        if !self.scale.is_finite() || !(0.01..=100.0).contains(&self.scale) {
+        if !self.curve.scale.is_finite() || !(0.01..=100.0).contains(&self.curve.scale) {
             return Err(StrokePathError::InvalidScale);
         }
         if sample.phase == PointerPhase::Begin {
             self.clear();
-            self.sequence = sample.sequence;
-            let corrected = self
-                .smoother
-                .process(sample)
-                .map_err(|_| StrokePathError::NonFinitePosition)?;
-            self.anchor = Some(corrected);
+            self.curve.sequence = sample.sequence;
+            self.curve.anchor = Some(sample);
+            if self.strength > 1 {
+                self.window.anchor(sample, self.strength);
+            }
             self.last_input = Some(sample);
-            output.samples[0] = corrected;
-            output.len = 1;
+            output.push(sample);
             return Ok(output);
         }
-        let Some(last) = self.last_input else {
-            return Err(StrokePathError::InvalidContinuity);
-        };
+        let last = self.last_input.ok_or(StrokePathError::InvalidContinuity)?;
         if sample.sequence <= last.sequence
             || sample.timestamp_ns < last.timestamp_ns
             || sample.device_id != last.device_id
@@ -130,32 +157,43 @@ impl StrokePath {
             return Err(StrokePathError::InvalidContinuity);
         }
         let separate = sample.viewport_revision != last.viewport_revision
-            || sample.timestamp_ns == last.timestamp_ns
             || sample.timestamp_ns - last.timestamp_ns > 250_000_000
             || sample.buttons != last.buttons
             || sample.eraser != last.eraser;
-        let corrected = self
-            .smoother
-            .process(sample)
-            .map_err(|_| StrokePathError::NonFinitePosition)?;
+        let stopped = sample.position_document == last.position_document;
         self.last_input = Some(sample);
-        if let Some(pending) = self.pending.take() {
-            self.emit_segment(pending, (!separate).then_some(corrected), &mut output)?;
-        }
-        if separate {
-            self.previous = None;
-        }
-        let anchor = self.anchor.ok_or(StrokePathError::InvalidContinuity)?;
-        let distance = vector(anchor.position_document, corrected.position_document)?.length();
-        let stationary = sample.position_document == last.position_document;
-        let can_wait = sample.phase == PointerPhase::Move
+        if self.strength > 1
+            && sample.phase == PointerPhase::Move
             && !separate
-            && !stationary
-            && distance * self.scale <= MAX_LOOKAHEAD_DISTANCE;
-        if can_wait {
-            self.pending = Some(corrected);
+            && sample
+                == (StylusSample {
+                    sequence: sample.sequence,
+                    timestamp_ns: sample.timestamp_ns,
+                    phase: sample.phase,
+                    ..last
+                })
+        {
+            return Ok(output);
+        }
+        if self.strength == 1 || separate || stopped {
+            self.curve
+                .emit(&self.window, self.window.pending(), &mut output)?;
+            if separate {
+                self.curve.previous = None;
+            }
+            self.curve.emit_segment(sample, None, &mut output)?;
+            if self.strength > 1 {
+                self.window.anchor(sample, self.strength);
+            }
         } else {
-            self.emit_segment(corrected, None, &mut output)?;
+            self.window.push(sample, self.curve.scale)?;
+            let settled = if sample.phase == PointerPhase::End {
+                self.window.pending()
+            } else {
+                self.window.ready()
+            };
+            self.curve.emit(&self.window, settled, &mut output)?;
+            self.window.advance(settled);
         }
         if sample.phase == PointerPhase::End {
             self.clear();
@@ -164,11 +202,34 @@ impl StrokePath {
     }
 
     fn clear(&mut self) {
-        self.smoother.reset();
-        self.previous = None;
-        self.anchor = None;
-        self.pending = None;
+        self.window.reset();
+        self.curve.previous = None;
+        self.curve.anchor = None;
         self.last_input = None;
+    }
+}
+
+impl Curve {
+    fn emit(
+        &mut self,
+        window: &StrokeWindow,
+        count: usize,
+        output: &mut StrokeSampleBatch,
+    ) -> Result<(), StrokePathError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut endpoint = window.corrected(0);
+        for offset in 1..=count {
+            let next = window.corrected(offset);
+            self.emit_segment(
+                endpoint.ok_or(StrokePathError::InvalidContinuity)?,
+                next,
+                output,
+            )?;
+            endpoint = next;
+        }
+        Ok(())
     }
 
     fn emit_segment(
@@ -179,7 +240,7 @@ impl StrokePath {
     ) -> Result<(), StrokePathError> {
         let start = self.anchor.ok_or(StrokePathError::InvalidContinuity)?;
         let points = controls(
-            self.previous.map(|s| s.position_document),
+            self.previous,
             start.position_document,
             endpoint.position_document,
             following.map(|s| s.position_document),
@@ -203,10 +264,9 @@ impl StrokePath {
             }
             evaluated.sequence = sequence;
             self.sequence = sequence;
-            output.samples[output.len] = evaluated;
-            output.len += 1;
+            output.push(evaluated);
         }
-        self.previous = self.anchor;
+        self.previous = Some(start.position_document);
         self.anchor = Some(endpoint);
         Ok(())
     }
@@ -329,6 +389,16 @@ fn subdivisions(points: [Point; 4], scale: f64) -> Result<usize, StrokePathError
     let curvature = differences.windows(2).fold(0.0_f64, |largest, pair| {
         largest.max((pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y))
     });
+    if curvature * scale * 0.75 > FLATNESS_PX {
+        // The handles project inside the chord. Uneven sample spacing can
+        // change speed along a straight line without bending the path.
+        let chord = vector(points[0], points[3])?;
+        let tolerance = FLATNESS_PX * chord.length();
+        let inside = |v: Vector| (v.x * chord.y - v.y * chord.x).abs() * scale <= tolerance;
+        if tolerance > 0.0 && inside(differences[0]) && inside(differences[2]) {
+            return Ok(1);
+        }
+    }
     let mut divisions = 1_u32;
     // |B''| <= 6 * curvature; linear subdivision error <= |B''| / (8 * divisions^2).
     while curvature * scale * 0.75 / f64::from(divisions * divisions) > FLATNESS_PX {
@@ -414,6 +484,72 @@ mod tests {
                         ..input
                     }
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn light_curves_reach_every_fractional_input_immediately_without_rounding_a_corner() {
+        for zoom in [0.16, 1.0, 2.12] {
+            let mut path = StrokePath::with_scale(1, zoom);
+            let mut curved = false;
+            for (i, (phase, x, y)) in [
+                (PointerPhase::Begin, -0.25, 0.125),
+                (PointerPhase::Move, 0.25, 0.125),
+                (PointerPhase::Move, 12.5, 0.125),
+                (PointerPhase::Move, 24.75, 4.625),
+                (PointerPhase::Move, 24.75, 20.25),
+                (PointerPhase::End, 24.75, 20.25),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let input = sample(i as u64 + 1, phase, x / zoom, y / zoom);
+                let batch = path.process(input).unwrap();
+                let points = batch.as_slice();
+                let tip = *points
+                    .last()
+                    .expect("the displayed endpoint must never wait");
+                assert_eq!(
+                    StylusSample {
+                        sequence: input.sequence,
+                        ..tip
+                    },
+                    input
+                );
+                if i == 3 {
+                    curved = points.len() > 1;
+                }
+                if i != 3 {
+                    assert_eq!(
+                        points.len(),
+                        1,
+                        "straight segments, corners and taps stay exact"
+                    );
+                }
+            }
+            assert!(
+                curved,
+                "sparse samples on a gentle turn must produce a curve"
+            );
+        }
+    }
+
+    #[test]
+    fn an_input_gap_on_a_straight_line_cannot_exhaust_the_curve_budget_and_drop_the_stroke() {
+        for zoom in [0.16, 1.0, 2.12] {
+            let mut path = StrokePath::with_scale(1, zoom);
+            for (i, (phase, x)) in [
+                (PointerPhase::Begin, 0.0),
+                (PointerPhase::Move, 0.25),
+                (PointerPhase::Move, 1024.75),
+                (PointerPhase::End, 1025.25),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let input = sample(i as u64 + 1, phase, x / zoom, 0.125 * x / zoom);
+                assert_eq!(path.process(input).unwrap().as_slice(), &[input]);
             }
         }
     }
@@ -565,6 +701,98 @@ mod tests {
     }
 
     #[test]
+    fn integer_mouse_stairs_are_reduced_without_bending_the_end_or_changing_pressure() {
+        for zoom in [0.16, 1.0] {
+            let mut path = StrokePath::with_scale(100, zoom);
+            let mut evaluated = Vec::new();
+            let mut tip = None;
+            for i in 0_u32..=64 {
+                let x = f64::from(i) * 2.;
+                let y = (x / 8.).round();
+                let input = StylusSample {
+                    timestamp_ns: u64::from(i) * 8_000_000,
+                    pressure: f32::from(u16::try_from(i).unwrap()) / 64.,
+                    ..sample(
+                        2 * u64::from(i) + 1,
+                        if i == 0 {
+                            PointerPhase::Begin
+                        } else {
+                            PointerPhase::Move
+                        },
+                        x / zoom,
+                        y / zoom,
+                    )
+                };
+                let settled = path.process(input).unwrap();
+                evaluated.extend_from_slice(settled.as_slice());
+                let preview = path.preview().unwrap();
+                let latest = preview
+                    .as_slice()
+                    .last()
+                    .or_else(|| evaluated.last())
+                    .unwrap();
+                assert_eq!(latest.position_document, input.position_document);
+                assert_eq!(latest.pressure.to_bits(), input.pressure.to_bits());
+                let mut duplicate = input;
+                duplicate.sequence += 1;
+                duplicate.phase = PointerPhase::Move;
+                assert_eq!(path.process(duplicate).unwrap().as_slice(), []);
+                assert_eq!(path.preview().unwrap().as_slice(), preview.as_slice());
+                tip = Some(preview);
+            }
+            let end = StylusSample {
+                phase: PointerPhase::End,
+                sequence: 131,
+                ..path.last_input().unwrap()
+            };
+            let flushed = path.process(end).unwrap();
+            let (release, final_tip) = flushed.as_slice().split_last().unwrap();
+            assert_eq!(final_tip, tip.unwrap().as_slice());
+            assert_eq!(release.position_document, end.position_document);
+            evaluated.extend_from_slice(final_tip);
+            let mut peak_error = 0.0_f64;
+            for s in evaluated {
+                let p = s.position_document;
+                if (20.0..=108.0).contains(&(p.x * zoom)) {
+                    peak_error = peak_error.max((p.y - p.x / 8.).abs() * zoom);
+                }
+            }
+            assert!(
+                peak_error > 0. && peak_error < 0.3,
+                "screen error {peak_error}"
+            );
+        }
+    }
+
+    #[test]
+    fn coalesced_input_cannot_overflow_the_tip_or_make_the_saved_path_depend_on_redraws() {
+        let mut reference = StrokePath::new(100);
+        let mut displayed = reference.clone();
+        for i in 0_u32..=256 {
+            let input = StylusSample {
+                timestamp_ns: u64::from(i / 80) * 96_000_000,
+                ..sample(
+                    u64::from(i) + 1,
+                    match i {
+                        0 => PointerPhase::Begin,
+                        256 => PointerPhase::End,
+                        _ => PointerPhase::Move,
+                    },
+                    f64::from(i) * 0.02,
+                    f64::from(i % 2) * 0.03,
+                )
+            };
+            let expected = reference.process(input).unwrap();
+            let actual = displayed.process(input).unwrap();
+            assert_eq!(expected.as_slice(), actual.as_slice());
+            assert!(displayed.window.pending() < MAX_PENDING);
+            let preview = displayed.preview().unwrap();
+            assert_eq!(displayed.preview().unwrap().as_slice(), preview.as_slice());
+        }
+        assert!(!displayed.has_preview());
+    }
+
+    #[test]
     fn pending_tail_cancellation_and_invalid_input_cannot_leak_into_another_stroke() {
         let begin = sample(1, PointerPhase::Begin, 0.0, 0.0);
         let pending = sample(2, PointerPhase::Move, 1.0, 0.0);
@@ -605,7 +833,7 @@ mod tests {
         let mut path = StrokePath::new(100);
         path.process(sample(u64::MAX / 4_000_000, PointerPhase::Begin, 0.0, 0.0))
             .unwrap();
-        path.sequence = u64::MAX;
+        path.curve.sequence = u64::MAX;
         let end = StylusSample {
             sequence: u64::MAX,
             timestamp_ns: u64::MAX,

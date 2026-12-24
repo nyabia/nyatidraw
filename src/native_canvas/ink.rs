@@ -1,10 +1,64 @@
 use super::{
     ActiveCanvas, ClosedStrokeRequest, HeadlessStrokeError, HeadlessStrokeSession, HistoryNodeId,
-    LiveStrokeDisposition, LiveStrokeError, SnapshotId, mouse_grid,
+    LiveStrokeDisposition, SnapshotId,
 };
 use nyatidraw_paint_gpu::{GpuInkReadbackError, PendingInkReadback, TileRenderer};
 use nyatidraw_project::ProjectCommitBatch;
 use nyatidraw_stroke::StrokeCommit;
+
+impl super::StrokePipeline {
+    pub(super) fn queue_stroke_tip(&mut self, had_tip: bool) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        let Some(latest) = active.path.last_input() else {
+            return;
+        };
+        let smudge_tip = matches!(active.wet_work, Some((super::wet::Mode::Smudge, _)))
+            && latest.phase == super::PointerPhase::Move;
+        if !had_tip && !active.path.has_preview() && !smudge_tip {
+            return;
+        }
+        let Ok(preview) = active.path.preview() else {
+            self.cancel_invalid_smoothed_stroke(latest.sequence);
+            return;
+        };
+        let samples = preview.as_slice();
+        self.scratch_dabs.clear();
+        if !self.evaluator.preview_dabs(
+            &active.token,
+            samples,
+            &mut self.scratch_dabs,
+            super::LIVE_DAB_LIMITS,
+        ) {
+            self.cancel_invalid_smoothed_stroke(latest.sequence);
+            return;
+        }
+        if smudge_tip
+            && self
+                .scratch_dabs
+                .last()
+                .is_none_or(|dab| dab.center != latest.position_document)
+        {
+            self.scratch_dabs
+                .push(nyatidraw_brush::dab_for(&active.brush.preset, latest));
+        }
+        let mut mask_budget = active.mask_work;
+        if (active.mask.is_some() && mask_budget.admit(&self.scratch_dabs).is_err())
+            || (active.wet_work.is_some()
+                && nyatidraw_paint_cpu::wet::WetBudget::default()
+                    .admit(active.layer, &self.scratch_dabs)
+                    .is_err())
+        {
+            self.cancel_raster_work_limit(latest.sequence, None);
+            return;
+        }
+        self.gpu_ops.push(super::GpuStrokeOp::Preview {
+            generation: active.generation,
+            dabs: std::mem::take(&mut self.scratch_dabs),
+        });
+    }
+}
 
 pub(super) enum RenderedInk {
     Captured(PendingInkReadback),
@@ -13,61 +67,26 @@ pub(super) enum RenderedInk {
 
 impl ActiveCanvas {
     pub(super) fn finish_ink(&mut self, mut request: ClosedStrokeRequest) -> Result<(), String> {
-        let refined = request.mask.is_none()
-            && request.wet.is_none()
-            && request.mouse_grid_view.take().is_some_and(|view| {
-                mouse_grid::refine(view, &request.brush.preset, &mut request.samples)
-            });
-        request.result = Some(Box::new(self.capture_ink(&request, refined)?));
+        request.result = Some(Box::new(self.capture_ink(&request)?));
         self.stroke.submit_to_writer(request);
         Ok(())
     }
 
-    fn capture_ink(
-        &mut self,
-        request: &ClosedStrokeRequest,
-        refined: bool,
-    ) -> Result<RenderedInk, String> {
+    fn capture_ink(&mut self, request: &ClosedStrokeRequest) -> Result<RenderedInk, String> {
         let generation = request.stroke_generation;
         if self.tiled_generation.take() == Some(generation) {
             self.tiled_pending = Some(generation);
             return Ok(RenderedInk::Tiled(self.scene.tile_renderer()));
         }
-        let Some((active, mut token, eraser, locked)) = self.gpu_live_generation.take() else {
+        let Some((active, token, _, _)) = self.gpu_live_generation.take() else {
             return Err("missing live ink".into());
         };
         if active != generation || token.layer() != request.layer {
             return Err("stale live ink".into());
         }
-        if refined {
-            let mut dabs = Vec::new();
-            nyatidraw_brush::replay_round_stroke(
-                &request.brush,
-                &request.recorded,
-                &request.samples,
-                &mut dabs,
-            )
-            .map_err(|e| format!("integer mouse sample validation: {e:?}"))?;
-            token = self
-                .scene
-                .replace_live_stroke(request.layer)
-                .map_err(|e| format!("integer mouse rollback: {e:?}"))?
-                .active;
-            let painter = if eraser {
-                &mut self.eraser
-            } else if locked {
-                &mut self.alpha_painter
-            } else {
-                &mut self.painter
-            };
-            match self.scene.apply_live_dabs(painter, token, &dabs) {
-                Ok(_) => {}
-                Err(LiveStrokeError::SparseAtlasExhausted) => {
-                    return self.defer_tile_render(token, generation);
-                }
-                Err(e) => return Err(format!("integer mouse ink: {e:?}")),
-            }
-        }
+        self.scene
+            .discard_live_preview(token)
+            .map_err(|err| format!("unsettled ink: {err:?}"))?;
         let pending = match self.scene.read_ink_async(token) {
             Ok(pending) => pending,
             Err(GpuInkReadbackError::BufferLimit { .. }) => {

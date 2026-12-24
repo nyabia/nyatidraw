@@ -10,7 +10,7 @@ nyatidraw-outlink.workspace = true
 nyatidraw-api.workspace = true
 nyatidraw-brush.workspace = true
 nyatidraw-document.workspace = true
-nyatidraw-editor.workspace = true
+nyatidraw-editor = { workspace = true, features = ["clipboard-images"] }
 nyatidraw-input.workspace = true
 nyatidraw-input-queue.workspace = true
 nyatidraw-paint-gpu.workspace = true
@@ -35,9 +35,7 @@ rfd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
-wayland-client = { version = "=0.31.15", features = ["system", "dlopen"] }
-wayland-protocols = { version = "=0.32.13", features = ["client"] }
-x11rb = { version = "=0.14.0", features = ["dl-libxcb", "shape"] }
+gpui-fast-wgpu = "=0.1.24"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.5"
@@ -125,7 +123,7 @@ nyatidraw-document = { path = "crates/document" }
 nyatidraw-editor = { path = "crates/editor" }
 nyatidraw-editor-ui = { path = "crates/editor-ui" }
 nyatidraw-editor-gpui = { path = "crates/editor-gpui" }
-gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "x11"] }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["x11"] }
 nyatidraw-history = { path = "crates/history" }
 nyatidraw-input = { path = "crates/input" }
 nyatidraw-input-queue = { path = "crates/input-queue" }

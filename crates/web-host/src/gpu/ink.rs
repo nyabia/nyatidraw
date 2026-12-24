@@ -361,27 +361,29 @@ impl WebRenderer {
         }
     }
 
-    pub(crate) fn paint_ink(&mut self, dabs: &[BrushDab], replace: bool) -> Result<(), String> {
+    pub(crate) fn paint_ink(
+        &mut self,
+        settled: &[BrushDab],
+        preview: &[BrushDab],
+    ) -> Result<(), String> {
         self.check_device()?;
         let active = self.ink.active.as_mut().ok_or("WebGPU ink is not active")?;
         if !matches!(active.phase, InkPhase::Painting(_)) {
             return Err("WebGPU ink is waiting for readback".to_owned());
         }
-        if replace {
-            active.token = self
-                .scene
-                .replace_live_stroke(active.token.layer())
-                .map_err(|error| format!("Replace WebGPU ink: {error:?}"))?
-                .active;
-        }
-        if !dabs.is_empty() {
-            let painter = &mut self.ink.painters[active.mode as usize]
-                .as_mut()
-                .expect("active ink has a painter")
-                .painter;
+        let painter = &mut self.ink.painters[active.mode as usize]
+            .as_mut()
+            .expect("active ink has a painter")
+            .painter;
+        if !settled.is_empty() {
             self.scene
-                .apply_live_dabs(painter, active.token, dabs)
+                .apply_live_dabs(painter, active.token, settled)
                 .map_err(|error| format!("Apply WebGPU ink: {error:?}"))?;
+        }
+        if !preview.is_empty() || settled.is_empty() {
+            self.scene
+                .preview_live_dabs(painter, active.token, preview)
+                .map_err(|error| format!("Preview WebGPU ink: {error:?}"))?;
         }
         Ok(())
     }
@@ -392,6 +394,9 @@ impl WebRenderer {
         if !matches!(active.phase, InkPhase::Painting(_)) {
             return Err("WebGPU ink is already waiting for readback".to_owned());
         }
+        self.scene
+            .discard_live_preview(active.token)
+            .map_err(|error| format!("Discard WebGPU preview: {error:?}"))?;
         let packed = self
             .scene
             .copy_live_ink(active.token)

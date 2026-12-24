@@ -1,7 +1,7 @@
 use super::{
-    BTreeMap, BTreeSet, CompositeSurface, CompositeTileKey, GpuCompositeScene, LayerId,
-    LayerTreeNodeId, TILE_EDGE, TileCoordinate, TileKey, WORKING_TEXTURE_FORMAT,
-    create_document_texture, create_tile_pipeline, tile_requires_sparse,
+    BTreeMap, BTreeSet, CompositeSurface, GpuCompositeScene, LayerId, LayerTreeNodeId, TILE_EDGE,
+    TileCoordinate, TileKey, WORKING_TEXTURE_FORMAT, create_document_texture, create_tile_pipeline,
+    tile_requires_sparse,
 };
 
 const EDGE: i32 = TILE_EDGE.cast_signed();
@@ -324,11 +324,7 @@ impl GpuCompositeScene {
             return;
         };
         for tile in tiles {
-            for &group in &groups {
-                let key = CompositeTileKey { group, tile };
-                self.page_cache.remove(key);
-                self.sparse_cache.remove(key);
-            }
+            self.invalidate_preview_tile(&groups, tile);
         }
     }
 

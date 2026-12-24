@@ -1,267 +1,245 @@
-use super::Placement;
-use gpui_kit::Window;
-use raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
-    WaylandWindowHandle, XcbDisplayHandle, XcbWindowHandle,
+use super::{DesktopCanvasHandle, Graphics, Mailbox};
+use crate::{
+    live_ink::LiveInkBridge,
+    native_canvas::RenderedCanvas,
+    performance::compositor::{Submission, Submissions},
+    picker_overlay::PickerOverlay,
+    texture_presenter::{CanvasFrame, TexturePresenter},
 };
-use std::{error::Error, num::NonZeroU32, ptr::NonNull};
-use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
-    backend::{Backend, ObjectId},
-    delegate_noop,
-    globals::{GlobalListContents, registry_queue_init},
-    protocol::{
-        wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry,
-        wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface,
-    },
-};
-use wayland_protocols::wp::viewporter::client::{
-    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
-};
-use x11rb::{
-    connection::Connection as _,
-    protocol::{
-        shape::{self, ConnectionExt as _},
-        xproto::{
-            ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, WindowClass,
-        },
-    },
-    xcb_ffi::XCBConnection,
-};
+use gpui_kit::{App, Bounds, DevicePixels, IntoElement, Pixels, Styled, Window, canvas, px, size};
+use gpui_renderer_wgpu::{WgpuContext, WgpuDynamicTexture, wgpu_context};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-pub(super) struct Child(NativeWindow);
-
-enum NativeWindow {
-    Wayland(Wayland),
-    X11(X11),
+struct Frame {
+    display: RenderedCanvas,
+    scale: f64,
+    project: u64,
+    submission: Submission,
 }
 
-impl Child {
-    pub(super) fn new(
-        window: &Window,
-        instance: &wgpu::Instance,
-    ) -> Result<(Self, wgpu::Surface<'static>), String> {
-        Self::create(window, instance).map_err(|e| format!("캔버스 표시 영역 생성 실패: {e}"))
-    }
+struct Image {
+    texture: WgpuDynamicTexture,
+    dimensions: [u32; 2],
+    project: u64,
+}
 
-    fn create(
-        window: &Window,
-        instance: &wgpu::Instance,
-    ) -> Result<(Self, wgpu::Surface<'static>), Box<dyn Error>> {
-        let parent = HasWindowHandle::window_handle(window)?.as_raw();
-        let display = window.display_handle()?.as_raw();
-        let (child, raw_display_handle, raw_window_handle) = match (display, parent) {
-            (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(w)) => {
-                let child = Wayland::create(d, w)?;
-                let ptr = NonNull::new(child.surface.id().as_ptr().cast()).ok_or("wl_surface")?;
-                (
-                    NativeWindow::Wayland(child),
-                    display,
-                    WaylandWindowHandle::new(ptr).into(),
-                )
-            }
-            (_, RawWindowHandle::Xcb(w)) => X11::create(w.window.get())?,
-            (_, RawWindowHandle::Xlib(w)) => X11::create(w.window.try_into()?)?,
-            _ => return Err("지원하지 않는 Linux 창 형식".into()),
+struct Layer {
+    context: WgpuContext,
+    presenter: TexturePresenter,
+    picker: Option<PickerOverlay>,
+    image: Option<Image>,
+    error_generation: u64,
+}
+
+pub(super) struct View(Rc<RefCell<Layer>>);
+
+pub(super) struct Target {
+    context: WgpuContext,
+    frames: async_channel::Sender<Frame>,
+    submissions: Submissions,
+}
+
+impl Target {
+    pub(super) fn open(self, _: &Mailbox) -> Result<(Graphics, Self), String> {
+        if self.context.device_lost() {
+            return Err("GPU 연결이 끊어져 캔버스를 열 수 없습니다.".into());
+        }
+        let graphics = Graphics {
+            adapter: self.context.adapter.clone(),
+            device: (*self.context.device).clone(),
+            queue: (*self.context.queue).clone(),
         };
-        // Canvas joins the render thread before dropping its owned child and display connection.
-        let surface = unsafe {
-            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: Some(raw_display_handle),
-                raw_window_handle,
+        Ok((graphics, self))
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ink: &LiveInkBridge,
+        display: RenderedCanvas,
+        scale: f64,
+    ) -> Result<(), String> {
+        let frame = Frame {
+            submission: self.submissions.defer(display.history_timing),
+            display,
+            scale,
+            project: ink.project_epoch(),
+        };
+        // Only presentation can be superseded. Artwork and input stay on the render worker.
+        self.frames
+            .force_send(frame)
+            .map(|_| ())
+            .map_err(|_| "그림을 표시할 창이 닫혔습니다.".into())
+    }
+}
+
+impl View {
+    pub(super) fn new(
+        ink: &LiveInkBridge,
+        window: &Window,
+        cx: &App,
+    ) -> Result<(Self, Target), String> {
+        let context = wgpu_context().ok_or("GPUI가 사용하는 GPU에 연결할 수 없습니다.")?;
+        let layer = Rc::new(RefCell::new(Layer {
+            presenter: TexturePresenter::new(&context.device, context.color_texture_format()),
+            context: context.clone(),
+            image: None,
+            picker: None,
+            error_generation: 0,
+        }));
+        let (frames, receiver) = async_channel::bounded::<Frame>(1);
+        let target = Rc::downgrade(&layer);
+        let ink = ink.clone();
+        window
+            .spawn(cx, async move |cx| {
+                while let Ok(frame) = receiver.recv().await {
+                    let Some(layer) = target.upgrade() else { break };
+                    if ink.workspace_failed()
+                        || frame.project != ink.project_epoch()
+                        || frame.display.geometry_epoch
+                            != ink.canvas_viewport_snapshot().geometry_epoch
+                    {
+                        continue;
+                    }
+                    let Ok(result) =
+                        cx.update(|window, _| layer.borrow_mut().render(window, &ink, &frame))
+                    else {
+                        break;
+                    };
+                    if let Err(reason) = result {
+                        layer.borrow_mut().image = None;
+                        ink.publish_workspace_error(reason);
+                    }
+                }
             })
-        }?;
-        Ok((Self(child), surface))
-    }
-
-    pub(super) fn position(&mut self, placement: Placement) {
-        match &mut self.0 {
-            NativeWindow::Wayland(w) => w.position(placement),
-            NativeWindow::X11(w) => w.position(placement),
-        }
-    }
-
-    pub(super) fn hide(&self) {
-        match &self.0 {
-            NativeWindow::Wayland(w) => {
-                w.surface.attach(None, 0, 0);
-                w.surface.commit();
-                let _ = w.queue.flush();
-            }
-            NativeWindow::X11(w) => {
-                let _ = w.connection.unmap_window(w.id);
-                let _ = w.connection.flush();
-            }
-        }
-    }
-}
-
-struct Events;
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Events {
-    fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-delegate_noop!(Events: ignore WlCompositor);
-delegate_noop!(Events: ignore WlSubcompositor);
-delegate_noop!(Events: ignore WlSurface);
-delegate_noop!(Events: ignore WlSubsurface);
-delegate_noop!(Events: ignore WlRegion);
-delegate_noop!(Events: ignore WpViewporter);
-delegate_noop!(Events: ignore WpViewport);
-
-struct Wayland {
-    queue: EventQueue<Events>,
-    surface: WlSurface,
-    subsurface: WlSubsurface,
-    viewport: Option<WpViewport>,
-}
-
-impl Wayland {
-    fn create(d: WaylandDisplayHandle, w: WaylandWindowHandle) -> Result<Self, Box<dyn Error>> {
-        // GPUI owns both handles. This connection has a private event queue and never disconnects the display.
-        let backend = unsafe { Backend::from_foreign_display(d.display.as_ptr().cast()) };
-        let connection = Connection::from_backend(backend);
-        // The live window handle identifies the parent's wl_surface on this connection.
-        let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), w.surface.as_ptr().cast()) }?;
-        let parent = WlSurface::from_id(&connection, id)?;
-        let (globals, queue) = registry_queue_init::<Events>(&connection)?;
-        let handle = queue.handle();
-        let compositor: WlCompositor = globals.bind(&handle, 1..=4, ())?;
-        let sub: WlSubcompositor = globals.bind(&handle, 1..=1, ())?;
-        let surface = compositor.create_surface(&handle, ());
-        let region = compositor.create_region(&handle, ());
-        surface.set_input_region(Some(&region));
-        region.destroy();
-        let subsurface = sub.get_subsurface(&surface, &parent, &handle, ());
-        sub.destroy();
-        subsurface.set_desync();
-        let viewport = globals
-            .bind::<WpViewporter, _, _>(&handle, 1..=1, ())
-            .ok()
-            .map(|manager| {
-                let viewport = manager.get_viewport(&surface, &handle, ());
-                manager.destroy();
-                viewport
-            });
-        surface.commit();
-        queue.flush()?;
-        Ok(Self {
-            queue,
-            surface,
-            subsurface,
-            viewport,
-        })
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    fn position(&mut self, place: Placement) {
-        let _ = self.queue.dispatch_pending(&mut Events);
-        let [x, y] = place.origin.map(|v| v.round() as i32);
-        self.subsurface.set_position(x, y);
-        if let Some(viewport) = &self.viewport {
-            let [w, h] = place.size.map(|v| v.round().max(1.) as i32);
-            viewport.set_destination(w, h);
-        } else if self.surface.version() >= 3 {
-            self.surface
-                .set_buffer_scale(place.scale.round().max(1.) as i32);
-        }
-        self.surface.commit();
-        let _ = self.queue.flush();
-    }
-}
-
-impl Drop for Wayland {
-    fn drop(&mut self) {
-        if let Some(viewport) = self.viewport.take() {
-            viewport.destroy();
-        }
-        self.subsurface.destroy();
-        self.surface.destroy();
-        let _ = self.queue.flush();
-    }
-}
-
-struct X11 {
-    connection: XCBConnection,
-    id: u32,
-}
-
-impl X11 {
-    fn create(
-        parent: u32,
-    ) -> Result<(NativeWindow, RawDisplayHandle, RawWindowHandle), Box<dyn Error>> {
-        let (connection, _) = XCBConnection::connect(None)?;
-        let parent_root = connection.get_geometry(parent)?.reply()?.root;
-        // Inheriting a transparent 32-bit GPUI visual can leave an opaque Vulkan child blank.
-        let (screen, root) = connection
-            .setup()
-            .roots
-            .iter()
-            .enumerate()
-            .find(|(_, entry)| entry.root == parent_root)
-            .ok_or("X11 root")?;
-        let id = connection.generate_id()?;
-        connection
-            .create_window(
-                root.root_depth,
-                id,
-                parent,
-                0,
-                0,
-                1,
-                1,
-                0,
-                WindowClass::INPUT_OUTPUT,
-                root.root_visual,
-                &CreateWindowAux::default()
-                    .border_pixel(0)
-                    .background_pixel(0)
-                    .colormap(root.default_colormap),
-            )?
-            .check()?;
-        connection
-            .shape_rectangles(
-                shape::SO::SET,
-                shape::SK::INPUT,
-                ClipOrdering::UNSORTED,
-                id,
-                0,
-                0,
-                &[],
-            )?
-            .check()?;
-        let ptr = NonNull::new(connection.get_raw_xcb_connection()).ok_or("xcb_connection")?;
-        let display = XcbDisplayHandle::new(Some(ptr), screen.try_into()?);
-        let mut window = XcbWindowHandle::new(NonZeroU32::new(id).ok_or("xcb_window")?);
-        window.visual_id = NonZeroU32::new(root.root_visual);
+            .detach();
         Ok((
-            NativeWindow::X11(Self { connection, id }),
-            display.into(),
-            window.into(),
+            Self(layer),
+            Target {
+                context,
+                frames,
+                submissions: Submissions::default(),
+            },
         ))
     }
+}
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn position(&self, place: Placement) {
-        let [x, y] = place.origin.map(|v| (v * place.scale).round() as i32);
-        let [w, h] = place.size.map(|v| (v * place.scale).round().max(1.) as u32);
-        let size = ConfigureWindowAux::new().x(x).y(y).width(w).height(h);
-        let _ = self.connection.configure_window(self.id, &size);
-        let _ = self.connection.map_window(self.id);
-        let _ = self.connection.flush();
+impl Layer {
+    fn ensure_device(&mut self) -> Result<(), String> {
+        if self.context.device_lost()
+            || !wgpu_context()
+                .is_some_and(|current| Arc::ptr_eq(&current.device, &self.context.device))
+        {
+            return Err("표시 장치가 바뀌어 그리기를 중단했습니다. 그림을 다시 열어주세요.".into());
+        }
+        if let Some(error) = self
+            .context
+            .errors()
+            .observe_error(&mut self.error_generation)
+        {
+            return Err(format!("GPU 표시 오류로 그리기를 중단했습니다. {error}"));
+        }
+        Ok(())
+    }
+
+    fn render(
+        &mut self,
+        window: &mut Window,
+        ink: &LiveInkBridge,
+        frame: &Frame,
+    ) -> Result<(), String> {
+        self.ensure_device()?;
+        let display = &frame.display;
+        let dimensions = [display.texture.width(), display.texture.height()];
+        if self
+            .image
+            .as_ref()
+            .is_none_or(|image| image.dimensions != dimensions || image.project != frame.project)
+        {
+            let [w, h] = dimensions.map(|v| DevicePixels(i32::try_from(v).unwrap_or(i32::MAX)));
+            let texture = self
+                .context
+                .create_dynamic_texture(size(w, h))
+                .map_err(|e| e.to_string())?;
+            self.image = Some(Image {
+                texture,
+                dimensions,
+                project: frame.project,
+            });
+            window.refresh();
+        }
+        let image = self
+            .image
+            .as_ref()
+            .expect("allocated to match the viewport");
+        frame
+            .submission
+            .measure(|| {
+                image.texture.render(window, |target| {
+                    self.presenter.present_canvas(
+                        &self.context.device,
+                        &self.context.queue,
+                        target,
+                        &mut CanvasFrame {
+                            display,
+                            ink,
+                            picker: &mut self.picker,
+                            origin: [0, 0],
+                            visible_rects: None,
+                            scale: frame.scale,
+                        },
+                    );
+                    Ok(())
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        if let Some(view) = display.viewport {
+            let _ = ink.publish_renderer_view(
+                view.pan,
+                view.zoom,
+                view.rotation_radians,
+                view.mirrored_horizontal,
+                display.geometry_epoch,
+            );
+        }
+        Ok(())
+    }
+
+    fn paint(
+        &mut self,
+        window: &mut Window,
+        ink: &LiveInkBridge,
+        bounds: Bounds<Pixels>,
+    ) -> Result<(), String> {
+        self.ensure_device()?;
+        if let Some(image) = &self.image
+            && image.project == ink.project_epoch()
+        {
+            image
+                .texture
+                .paint(window, bounds)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }
 
-impl Drop for X11 {
-    fn drop(&mut self) {
-        let _ = self.connection.destroy_window(self.id);
-        let _ = self.connection.flush();
-    }
+pub(super) fn element(draw: DesktopCanvasHandle) -> impl IntoElement {
+    let paint = draw.clone();
+    canvas(
+        move |bounds, window, _| {
+            let scale = window.scale_factor();
+            let bounds = bounds.map(|value| px((f32::from(value) * scale).round() / scale));
+            draw.0.frame(bounds, window);
+            bounds
+        },
+        move |_, bounds, window, _| {
+            let state = &paint.0;
+            let mut layer = state.output.0.borrow_mut();
+            if let Err(reason) = layer.paint(window, &state.ink, bounds) {
+                layer.image = None;
+                state.ink.publish_workspace_error(reason);
+            }
+        },
+    )
+    .size_full()
 }

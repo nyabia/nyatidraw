@@ -995,24 +995,28 @@ impl WebUiBackend {
                 return self.editor.try_edit(WebDocument::redo);
             }
             EditorCommand::Edit(command) => {
-                let begin_group = matches!(
+                use nyatidraw_api::{EditCommand, TransformCommand};
+                if command == EditCommand::PasteSelection
+                    && !browser::prefers_local_copy(self.project_epoch())
+                {
+                    self.editor.paste_image(&wasm_bindgen::JsValue::UNDEFINED);
+                    return Ok(());
+                }
+                let copied = matches!(
                     command,
-                    nyatidraw_api::EditCommand::FreeTransform(
-                        nyatidraw_api::TransformCommand::BeginGroup(_)
-                    )
+                    EditCommand::CopySelection | EditCommand::CutSelection
+                );
+                let begin_transform = matches!(
+                    command,
+                    EditCommand::FreeTransform(TransformCommand::BeginGroup(_))
+                        | EditCommand::PasteSelection
                 );
                 self.editor.try_edit_command(command)?;
-                if begin_group {
-                    if let Some(runtime) = self.editor.runtime.peek().borrow_mut().as_mut() {
-                        runtime.selected_tool = DrawingTool::MoveSelection;
-                        runtime
-                            .document
-                            .set_project_tool(DrawingTool::MoveSelection);
-                    }
-                    browser::set_canvas_tool(crate::runtime::canvas_input_mode(
-                        DrawingTool::MoveSelection,
-                    ));
-                    self.editor.refresh();
+                if copied {
+                    browser::remember_local_copy(self.project_epoch());
+                }
+                if begin_transform {
+                    self.editor.activate_transform_tool();
                 }
                 return Ok(());
             }

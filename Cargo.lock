@@ -334,7 +334,7 @@ version = "0.38.0+1.3.281"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
 dependencies = [
- "libloading 0.8.9",
+ "libloading",
 ]
 
 [[package]]
@@ -1419,7 +1419,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.8.9",
+ "libloading",
 ]
 
 [[package]]
@@ -2212,6 +2212,7 @@ dependencies = [
  "data-url",
  "futures",
  "gpui",
+ "gpui-fast",
  "gpui-pre-macros",
  "gpui_sum_tree",
  "html5ever",
@@ -2254,6 +2255,7 @@ dependencies = [
  "gpui",
  "gpui-base",
  "gpui-component-macros",
+ "gpui-fast",
  "gpui-kit-assets",
  "gpui-pre-macros",
  "gpui_sum_tree",
@@ -2484,7 +2486,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-plasma",
  "wayland-protocols-wlr",
- "x11rb 0.13.2",
+ "x11rb",
  "xkbcommon 0.9.0",
  "zed-xim",
 ]
@@ -2671,7 +2673,9 @@ dependencies = [
  "gpui",
  "gpui-base",
  "gpui-component",
+ "gpui-fast",
  "gpui-fast-platform",
+ "gpui-fast-web",
  "gpui-kit-assets",
  "gpui-pre-macros",
  "gpui_platform",
@@ -2686,6 +2690,7 @@ checksum = "55fdd445b22974572102383c9d6ece249fb9344f78f90094412903b1aa06f984"
 dependencies = [
  "anyhow",
  "gpui",
+ "gpui-fast",
  "log",
  "reqwest",
  "rust-embed",
@@ -2863,7 +2868,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-plasma",
  "wayland-protocols-wlr",
- "x11rb 0.13.2",
+ "x11rb",
  "xkbcommon 0.8.0",
  "zed-scap",
  "zed-xim",
@@ -3856,7 +3861,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6aae1df220ece3c0ada96b8153459b67eebe9ae9212258bb0134ae60416fdf76"
 dependencies = [
  "libc",
- "libloading 0.8.9",
+ "libloading",
  "pkg-config",
 ]
 
@@ -3943,16 +3948,6 @@ name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
-dependencies = [
- "cfg-if",
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "libloading"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
 dependencies = [
  "cfg-if",
  "windows-link 0.2.1",
@@ -4585,6 +4580,7 @@ version = "0.1.40"
 dependencies = [
  "async-channel",
  "embed-resource",
+ "gpui-fast-wgpu",
  "gpui-kit",
  "image",
  "libc",
@@ -4615,11 +4611,8 @@ dependencies = [
  "rfd",
  "tempfile",
  "velopack",
- "wayland-client",
- "wayland-protocols",
  "wgpu",
  "windows 0.101.0",
- "x11rb 0.14.0",
 ]
 
 [[package]]
@@ -4648,12 +4641,14 @@ dependencies = [
 name = "nyatidraw-editor"
 version = "0.1.40"
 dependencies = [
+ "image",
  "nyatidraw-api",
  "nyatidraw-brush",
  "nyatidraw-document",
  "nyatidraw-history",
  "nyatidraw-input",
  "nyatidraw-paint-cpu",
+ "nyatidraw-png-io",
  "nyatidraw-project",
  "nyatidraw-stroke",
  "nyatidraw-tiles",
@@ -8386,7 +8381,7 @@ dependencies = [
  "js-sys",
  "khronos-egl",
  "libc",
- "libloading 0.8.9",
+ "libloading",
  "log",
  "naga",
  "naga-types",
@@ -9151,23 +9146,8 @@ dependencies = [
  "gethostname",
  "libc",
  "rustix",
- "x11rb-protocol 0.13.2",
+ "x11rb-protocol",
  "xcursor",
-]
-
-[[package]]
-name = "x11rb"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a8885a854a8bfdf87a301e53e41b17c5f8f33639903131338b997b1eb614f44"
-dependencies = [
- "as-raw-xcb-connection",
- "gethostname",
- "libc",
- "libloading 0.9.1",
- "once_cell",
- "rustix",
- "x11rb-protocol 0.14.0",
 ]
 
 [[package]]
@@ -9175,12 +9155,6 @@ name = "x11rb-protocol"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
-
-[[package]]
-name = "x11rb-protocol"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "acf4d1bc32aa46eec18caa634ec3cf4c05bfa151f12b93b510b15190f69a1ca8"
 
 [[package]]
 name = "x509-parser"
@@ -9573,7 +9547,7 @@ dependencies = [
  "ahash",
  "hashbrown 0.14.5",
  "log",
- "x11rb 0.13.2",
+ "x11rb",
  "zed-xim-ctext",
  "zed-xim-parser",
 ]

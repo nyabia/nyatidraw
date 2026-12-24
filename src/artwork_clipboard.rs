@@ -147,7 +147,7 @@ impl ArtworkClipboard for MemoryClipboard {
         self.bytes = Some(encode_exact(fragment));
         Ok(())
     }
-    fn read(&mut self) -> Result<RasterFragment, String> {
+    fn read(&mut self, _: nyatidraw_api::CanvasSpec) -> Result<RasterFragment, String> {
         decode_exact(self.bytes.as_deref().ok_or("Empty clipboard")?)
     }
 }
@@ -192,7 +192,7 @@ impl ArtworkClipboard for SystemClipboard {
     fn write(&mut self, _: &RasterFragment) -> Result<(), String> {
         Err("이 플랫폼은 아직 시스템 클립보드에 그림을 복사할 수 없습니다.".into())
     }
-    fn read(&mut self) -> Result<RasterFragment, String> {
+    fn read(&mut self, _: nyatidraw_api::CanvasSpec) -> Result<RasterFragment, String> {
         Err("이 플랫폼은 아직 시스템 클립보드에서 그림을 붙여넣을 수 없습니다.".into())
     }
 }
@@ -222,6 +222,7 @@ mod windows_clipboard {
 
     const CF_DIB: u32 = 8;
     const CF_DIBV5: u32 = 17;
+    const CF_HDROP: u32 = 15;
 
     struct Owner(HWND);
     impl Drop for Owner {
@@ -306,6 +307,72 @@ mod windows_clipboard {
         let _ = unsafe { GlobalUnlock(global) };
         Ok(bytes)
     }
+    fn copied_file() -> Result<std::path::PathBuf, String> {
+        use std::os::windows::ffi::OsStringExt as _;
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+        // SAFETY: the caller holds the clipboard open. The borrowed HDROP
+        // stays owned by the clipboard, including during the second query.
+        unsafe {
+            let handle = HDROP(GetClipboardData(CF_HDROP).map_err(|e| e.to_string())?.0);
+            if DragQueryFileW(handle, u32::MAX, None) != 1 {
+                return Err("그림 파일 한 개를 복사하세요.".into());
+            }
+            let length = DragQueryFileW(handle, 0, None);
+            if !(1..=32767).contains(&length) {
+                return Err("복사한 파일 경로를 읽을 수 없습니다.".into());
+            }
+            let mut buffer = vec![0; length as usize + 1];
+            if DragQueryFileW(handle, 0, Some(&mut buffer)) != length {
+                return Err("복사한 파일 경로가 변경되었습니다.".into());
+            }
+            Ok(std::ffi::OsString::from_wide(&buffer[..length as usize]).into())
+        }
+    }
+
+    enum Content {
+        Exact(Vec<u8>),
+        Png(Vec<u8>),
+        Dib(Vec<u8>),
+        File(std::path::PathBuf),
+    }
+
+    fn read_content() -> Result<Content, String> {
+        let (exact, png) = formats()?;
+        // SAFETY: static format name and a read-only clipboard session.
+        let mime = unsafe { RegisterClipboardFormatW(w!("image/png")) };
+        unsafe { OpenClipboard(None) }
+            .map_err(|_| "클립보드를 다른 앱이 사용 중입니다. 다시 시도하세요.")?;
+        let _open = Open;
+        // SAFETY: availability does not acquire any handles or transfer ownership.
+        let available =
+            |format| format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok();
+        if available(exact) {
+            return read_bytes(exact).map(Content::Exact);
+        }
+        for format in [png, mime] {
+            if available(format) {
+                return read_bytes(format).map(Content::Png);
+            }
+        }
+        let mut bitmap_error = None;
+        for format in [CF_DIBV5, CF_DIB] {
+            if available(format) {
+                match read_bytes(format) {
+                    Ok(bytes) => return Ok(Content::Dib(bytes)),
+                    Err(error) => bitmap_error = Some(error),
+                }
+            }
+        }
+        if let Some(error) = bitmap_error {
+            return Err(error);
+        }
+        if available(CF_HDROP) {
+            return copied_file().map(Content::File);
+        }
+        Err("클립보드에 붙여넣을 그림이 없습니다.".into())
+    }
+
     impl ArtworkClipboard for SystemClipboard {
         fn write(&mut self, fragment: &RasterFragment) -> Result<(), String> {
             let (exact, png) = formats()?;
@@ -352,43 +419,30 @@ mod windows_clipboard {
             png_block.publish(png)?;
             Ok(())
         }
-        fn read(&mut self) -> Result<RasterFragment, String> {
-            let (exact, png) = formats()?;
-            let (format, bytes) = {
-                // SAFETY: read-only access needs no owner; release before decode.
-                unsafe { OpenClipboard(None) }
-                    .map_err(|_| "클립보드를 다른 앱이 사용 중입니다. 다시 시도하세요.")?;
-                let _open = Open;
-                // SAFETY: queries registered identifiers only.
-                if unsafe { IsClipboardFormatAvailable(exact) }.is_ok() {
-                    (exact, read_bytes(exact)?)
-                } else if unsafe { IsClipboardFormatAvailable(png) }.is_ok() {
-                    (png, read_bytes(png)?)
-                } else if unsafe { IsClipboardFormatAvailable(CF_DIBV5) }.is_ok() {
-                    (CF_DIBV5, read_bytes(CF_DIBV5)?)
-                } else if unsafe { IsClipboardFormatAvailable(CF_DIB) }.is_ok() {
-                    (CF_DIB, read_bytes(CF_DIB)?)
-                } else {
-                    return Err("PNG 또는 비트맵 그림이 클립보드에 없습니다.".into());
+        fn read(&mut self, canvas: nyatidraw_api::CanvasSpec) -> Result<RasterFragment, String> {
+            let fragment = match read_content()? {
+                Content::Exact(bytes) => return decode_exact(&bytes),
+                Content::Dib(bytes) => dib::decode(&bytes)?,
+                Content::Png(bytes) => {
+                    let surface = nyatidraw_png_io::decode_png_surface(
+                        &bytes,
+                        nyatidraw_paint_cpu::EditLimits::default().max_pixels,
+                        u32::MAX,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    RasterFragment::new([0, 0], [surface.width, surface.height], surface.pixels)
+                        .map_err(|e| format!("Clipboard: {e:?}"))?
+                }
+                Content::File(path) => {
+                    let bytes = crate::image_import::read_clipboard_file(&path)?;
+                    let (size, pixels) =
+                        nyatidraw_editor::clipboard::decode_pixels(&bytes, u32::MAX)?;
+                    RasterFragment::new([0, 0], size, pixels)
+                        .map_err(|e| format!("Clipboard: {e:?}"))?
                 }
             };
-            if format == exact {
-                return decode_exact(&bytes);
-            }
-            if format != png {
-                return dib::decode(&bytes);
-            }
-            let imported = nyatidraw_png_io::decode_png_bytes(
-                &bytes,
-                nyatidraw_api::LayerId(1),
-                nyatidraw_paint_cpu::EditLimits::default().max_pixels,
-            )
-            .map_err(|e| e.to_string())?;
-            let surface = imported
-                .tiles
-                .crop_base_layer_rgba8_to_canvas(nyatidraw_api::LayerId(1), imported.canvas)
-                .map_err(|e| format!("Clipboard: {e:?}"))?;
-            RasterFragment::new([0, 0], [surface.width, surface.height], surface.pixels)
+            fragment
+                .centered_in(canvas)
                 .map_err(|e| format!("Clipboard: {e:?}"))
         }
     }
@@ -431,5 +485,18 @@ mod tests {
             .crop_base_layer_rgba8_to_canvas(nyatidraw_api::LayerId(1), imported.canvas)
             .unwrap();
         assert_eq!(flat.pixels, surface.pixels);
+        let (size, pixels) = nyatidraw_editor::clipboard::decode_pixels(&png, 2).unwrap();
+        let pasted = RasterFragment::new([0, 0], size, pixels)
+            .unwrap()
+            .centered_in(nyatidraw_api::CanvasSpec {
+                width_px: 1024,
+                height_px: 769,
+                pixels_per_inch: 96,
+            })
+            .unwrap();
+        assert_eq!(pasted.origin(), [511, 384]);
+        assert_eq!(pasted.pixels(), source.pixels());
+        assert!(nyatidraw_editor::clipboard::decode_pixels(&png, 1).is_err());
+        assert!(nyatidraw_editor::clipboard::decode_pixels(&png[..png.len() / 2], 2).is_err());
     }
 }

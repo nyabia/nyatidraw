@@ -29,6 +29,8 @@ enum Pending {
 #[derive(Default)]
 pub(super) struct Ink {
     dabs: Vec<BrushDab>,
+    tail: Vec<BrushDab>,
+    tail_dirty: bool,
     fence: Option<Rc<()>>,
     pending: VecDeque<Pending>,
     interrupted: bool,
@@ -37,6 +39,12 @@ pub(super) struct Ink {
 impl Ink {
     pub(super) fn closing(&self) -> bool {
         self.fence.is_some()
+    }
+
+    fn clear_frame(&mut self) {
+        self.dabs.clear();
+        self.tail.clear();
+        self.tail_dirty = false;
     }
 
     fn enqueue(&mut self, input: Pending) -> Result<(), String> {
@@ -112,16 +120,13 @@ impl Editor {
         runtime: &mut Runtime,
         phase: &str,
         point: StrokePoint,
-        mouse_grid: bool,
     ) -> Result<bool, String> {
         if phase == "begin" {
             runtime.flush_pending_uploads()?;
             runtime.renderer.reset_upload_cache();
         }
         let batch = match phase {
-            "begin" => runtime
-                .document
-                .begin_ink(point, runtime.viewport, mouse_grid),
+            "begin" => runtime.document.begin_ink(point, runtime.viewport),
             "end" => runtime.document.end_ink(point),
             _ => runtime.document.move_ink(point),
         }
@@ -129,9 +134,10 @@ impl Editor {
         if phase == "begin" {
             runtime.renderer.begin_ink(&runtime.document)?;
         }
-        let changed = batch.replace || !batch.dabs.is_empty();
+        let changed = !batch.dabs.is_empty() || batch.preview_changed;
         runtime.queue_ink(batch)?;
         if phase == "end" {
+            runtime.ink.tail_dirty = false;
             runtime.flush_ink()?;
             let readback = runtime.renderer.read_ink()?;
             self.seal_ink(runtime, readback);
@@ -211,15 +217,13 @@ impl Editor {
 
 impl Runtime {
     fn queue_ink(&mut self, mut batch: InkBatch) -> Result<(), String> {
-        if batch.replace {
-            self.ink.dabs.clear();
-            return self.renderer.paint_ink(&batch.dabs, true);
-        }
+        self.ink.tail_dirty |= batch.preview_changed;
         if self.ink.dabs.len() + batch.dabs.len() > MAX_BATCH_DABS {
-            self.flush_ink()?;
+            self.renderer.paint_ink(&self.ink.dabs, &[])?;
+            self.ink.dabs.clear();
         }
         if batch.dabs.len() >= MAX_BATCH_DABS {
-            return self.renderer.paint_ink(&batch.dabs, false);
+            return self.renderer.paint_ink(&batch.dabs, &[]);
         }
         if self.ink.dabs.capacity() == 0 {
             self.ink.dabs = batch.dabs;
@@ -230,15 +234,20 @@ impl Runtime {
     }
 
     pub(super) fn flush_ink(&mut self) -> Result<(), String> {
-        if !self.ink.dabs.is_empty() {
-            self.renderer.paint_ink(&self.ink.dabs, false)?;
-            self.ink.dabs.clear();
+        if self.ink.tail_dirty {
+            self.document
+                .preview_ink(&mut self.ink.tail)
+                .map_err(|error| error.to_string())?;
+        } else if self.ink.dabs.is_empty() {
+            return Ok(());
         }
+        self.renderer.paint_ink(&self.ink.dabs, &self.ink.tail)?;
+        self.ink.clear_frame();
         Ok(())
     }
 
     pub(super) fn cancel_brush(&mut self) -> Result<CanvasUpdate, String> {
-        self.ink.dabs.clear();
+        self.ink.clear_frame();
         self.pressure_mapper.clear();
         let update = self.document.cancel_stroke();
         self.renderer

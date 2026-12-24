@@ -42,8 +42,9 @@ pub(crate) enum Stage {
     GpuOps,
     Composite,
     Frame,
+    #[cfg(not(target_os = "linux"))]
     SurfaceAcquire,
-    SurfacePresent,
+    SurfacePresent = 7,
     HistoryAdoption,
     Projection,
     Replay,
@@ -99,9 +100,18 @@ impl HistoryTiming {
         with_recorder(|r| r.history_adopted = r.history_adopted.saturating_add(1));
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn presented(self) {
-        let presented = Instant::now();
-        record(Stage::HistoryQueueToPresent, self.at, self.exporting);
+        self.presented_at(Instant::now());
+    }
+
+    fn presented_at(self, presented: Instant) {
+        record_until(
+            Stage::HistoryQueueToPresent,
+            self.at,
+            presented,
+            self.exporting,
+        );
         with_recorder(|r| {
             r.history_presented = r.history_presented.saturating_add(1);
             if let (Some(worker), Some(received), Some(adopted)) =
@@ -324,7 +334,12 @@ fn with_recorder(f: impl FnOnce(&mut Recorder)) {
 }
 
 fn record(stage: Stage, at: Instant, exporting: bool) {
-    let micros = u64::try_from(at.elapsed().as_nanos().div_ceil(1000)).unwrap_or(u64::MAX);
+    record_until(stage, at, Instant::now(), exporting);
+}
+
+fn record_until(stage: Stage, at: Instant, end: Instant, exporting: bool) {
+    let micros = u64::try_from(end.saturating_duration_since(at).as_nanos().div_ceil(1000))
+        .unwrap_or(u64::MAX);
     with_recorder(|recorder| {
         recorder.histograms[stage as usize * 2 + usize::from(exporting)].add(micros);
     });
@@ -343,16 +358,20 @@ pub(crate) fn input_dequeued(at: Option<Instant>) {
     }
 }
 
+fn take_pending_input() -> Option<(Instant, bool)> {
+    RECORDER.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .and_then(|r| r.pending_input.take())
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn presented() {
     if start().is_none() {
         return;
     }
-    let pending = RECORDER.with(|cell| {
-        cell.borrow_mut()
-            .as_mut()
-            .and_then(|r| r.pending_input.take())
-    });
-    if let Some((at, exporting)) = pending {
+    if let Some((at, exporting)) = take_pending_input() {
         record(Stage::InputPresent, at, exporting);
     }
 }
@@ -412,9 +431,11 @@ pub(crate) enum FrameMark {
     Render,
     SceneBegin,
     SceneEnd,
+    #[cfg(not(target_os = "linux"))]
     AcquireBegin,
+    #[cfg(not(target_os = "linux"))]
     AcquireEnd,
-    PresentBegin,
+    PresentBegin = 5,
     PresentEnd,
     ViewportBegin,
     ViewportEnd,
@@ -679,40 +700,148 @@ impl Drop for FrameBatch {
             };
             sample.end = Instant::now();
             sample.input = trace.pending;
-            let present = sample.marks[FrameMark::PresentEnd as usize];
-            if present.is_some() {
-                trace.presented = trace.presented.saturating_add(1);
-                if sample.input.is_some_and(|input| input.batches > 1) {
-                    trace.coalesced_presentations = trace.coalesced_presentations.saturating_add(1);
-                }
-            } else if sample.marks[FrameMark::Render as usize].is_some() {
-                trace.skipped = trace.skipped.saturating_add(1);
-            } else {
-                trace.control_only = trace.control_only.saturating_add(1);
-            }
-            let input_tail = sample.input.is_some_and(|input| {
-                present
-                    .unwrap_or(sample.end)
-                    .saturating_duration_since(input.admission)
-                    .as_micros()
-                    >= FRAME_TRACE_TAIL_US
-            });
-            let tail = sample.end.duration_since(sample.wake).as_micros() >= FRAME_TRACE_TAIL_US;
-            let unpresented = sample.dequeues > 0 && present.is_none();
-            if tail || input_tail || unpresented {
-                if trace.stored < FRAME_TRACE_CAPACITY {
-                    trace.samples[trace.stored] = Some(sample);
-                    trace.stored += 1;
-                } else {
-                    trace.omitted = trace.omitted.saturating_add(1);
-                }
-            } else {
-                trace.below_threshold = trace.below_threshold.saturating_add(1);
-            }
-            if present.is_some() {
+            if sample.marks[FrameMark::PresentEnd as usize].is_some() {
                 trace.pending = None;
             }
+            trace.record_sample(&sample);
         });
+    }
+}
+
+impl FrameTrace {
+    fn record_sample(&mut self, sample: &FrameSample) {
+        let present = sample.marks[FrameMark::PresentEnd as usize];
+        if present.is_some() {
+            self.presented = self.presented.saturating_add(1);
+            if sample.input.is_some_and(|input| input.batches > 1) {
+                self.coalesced_presentations = self.coalesced_presentations.saturating_add(1);
+            }
+        } else if sample.marks[FrameMark::Render as usize].is_some() {
+            self.skipped = self.skipped.saturating_add(1);
+        } else {
+            self.control_only = self.control_only.saturating_add(1);
+        }
+        let input_tail = sample.input.is_some_and(|input| {
+            present
+                .unwrap_or(sample.end)
+                .saturating_duration_since(input.admission)
+                .as_micros()
+                >= FRAME_TRACE_TAIL_US
+        });
+        let tail = sample.end.duration_since(sample.wake).as_micros() >= FRAME_TRACE_TAIL_US;
+        let unpresented = sample.dequeues > 0 && present.is_none();
+        if tail || input_tail || unpresented {
+            if self.stored < FRAME_TRACE_CAPACITY {
+                self.samples[self.stored] = Some(*sample);
+                self.stored += 1;
+            } else {
+                self.omitted = self.omitted.saturating_add(1);
+            }
+        } else {
+            self.below_threshold = self.below_threshold.saturating_add(1);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod compositor {
+    use super::{
+        EXPORTING, FRAME_TRACE, FrameMark, FrameSample, HistoryTiming, Stage, record_until, start,
+        take_pending_input,
+    };
+    use std::{
+        sync::{Arc, OnceLock, atomic::Ordering},
+        time::Instant,
+    };
+
+    type Receipt = Arc<OnceLock<(Instant, Instant, bool)>>;
+
+    pub(crate) struct Submission(Option<Receipt>);
+
+    impl Submission {
+        pub(crate) fn measure<T, E>(&self, submit: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+            let Some(receipt) = &self.0 else {
+                return submit();
+            };
+            let exporting = EXPORTING.load(Ordering::Relaxed);
+            let begin = Instant::now();
+            let result = submit()?;
+            let _ = receipt.set((begin, Instant::now(), exporting));
+            Ok(result)
+        }
+    }
+
+    struct Pending {
+        receipt: Receipt,
+        sample: Option<FrameSample>,
+        input: Option<(Instant, bool)>,
+        history: Option<HistoryTiming>,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Submissions(Vec<Pending>);
+
+    impl Submissions {
+        pub(crate) fn defer(&mut self, history: Option<HistoryTiming>) -> Submission {
+            let Some(now) = start() else {
+                return Submission(None);
+            };
+            self.collect(false);
+            let sample = FRAME_TRACE.with(|cell| {
+                let mut trace = cell.borrow_mut();
+                let trace = trace.as_mut()?;
+                let mut sample = trace.current.take()?;
+                sample.end = now;
+                sample.input = trace.pending.take();
+                Some(sample)
+            });
+            let receipt = Arc::new(OnceLock::new());
+            self.0.push(Pending {
+                receipt: receipt.clone(),
+                sample,
+                input: take_pending_input(),
+                history,
+            });
+            Submission(Some(receipt))
+        }
+
+        // Only the frame being composited and one queued replacement can hold a receipt.
+        // Histograms stay on the worker, even when GPUI submits on the window thread.
+        fn collect(&mut self, closing: bool) {
+            self.0.retain_mut(|pending| {
+                if !closing && Arc::get_mut(&mut pending.receipt).is_none() {
+                    return true;
+                }
+                if let Some(&(begin, end, exporting)) = pending.receipt.get() {
+                    record_until(Stage::SurfacePresent, begin, end, exporting);
+                    if let Some((at, active)) = pending.input {
+                        record_until(Stage::InputPresent, at, end, active);
+                    }
+                    if let Some(history) = pending.history {
+                        history.presented_at(end);
+                    }
+                    if let Some(sample) = pending.sample.as_mut() {
+                        sample.marks[FrameMark::PresentBegin as usize] = Some(begin);
+                        sample.marks[FrameMark::PresentEnd as usize] = Some(end);
+                        sample.end = end;
+                    }
+                }
+                if let Some(sample) = pending.sample.as_ref() {
+                    FRAME_TRACE.with(|cell| {
+                        if let Some(trace) = cell.borrow_mut().as_mut() {
+                            trace.record_sample(sample);
+                        }
+                    });
+                }
+                false
+            });
+        }
+    }
+
+    impl Drop for Submissions {
+        fn drop(&mut self) {
+            self.collect(true);
+        }
     }
 }
 

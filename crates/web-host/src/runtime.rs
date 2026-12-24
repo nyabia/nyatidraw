@@ -252,7 +252,6 @@ impl std::ops::Deref for Editor {
 }
 
 type CanvasInput = Closure<dyn FnMut(String, f64, f64, f64, f64, bool, Option<u8>)>;
-const MOUSE_GRID_FLAG: u8 = 1;
 const SHIFT_FLAG: u8 = 2;
 
 pub struct EditorState {
@@ -270,6 +269,7 @@ pub struct EditorState {
     pub integration_busy: Signal<bool>,
     pub integration_closed: Signal<bool>,
     pub copying_png: Signal<bool>,
+    pub pasting: Cell<bool>,
     pub exporting_png: Signal<bool>,
 }
 
@@ -638,7 +638,6 @@ impl Editor {
             flags,
         } = input;
         let phase = phase.as_str();
-        let mouse_grid = flags & MOUSE_GRID_FLAG != 0;
         if *self.integration_busy.peek() || *self.integration_closed.peek() {
             return;
         }
@@ -1046,17 +1045,12 @@ impl Editor {
                 is_pen,
                 runtime.pressure_preset,
             );
-            if matches!(phase, "move" | "end") {
-                runtime
-                    .document
-                    .retain_mouse_grid_view(mouse_grid.then_some(runtime.viewport));
-            }
             if phase != "begin"
                 && (!matches!(phase, "move" | "end") || !runtime.document.is_drawing())
             {
                 return Ok(());
             }
-            let drawing = self.brush_input(runtime, phase, sample, mouse_grid);
+            let drawing = self.brush_input(runtime, phase, sample);
             match drawing {
                 Ok(changed) => redraw = changed || phase != "move",
                 Err(error) => {
@@ -1984,6 +1978,62 @@ impl Editor {
         });
     }
 
+    pub fn paste_image(&self, file: &JsValue) {
+        if self.pasting.get() {
+            return;
+        }
+        let Some(epoch) = self.read(|runtime| runtime.project_epoch) else {
+            return;
+        };
+        self.pasting.set(true);
+        let revision = *self.revision.peek();
+        let read = browser::read_image_clipboard(file);
+        let editor = self.clone();
+        spawn_local(async move {
+            let result = async {
+                let result = JsFuture::from(read)
+                    .await
+                    .map_err(|e| browser::error_text(&e))?;
+                if *editor.revision.peek() != revision
+                    || editor.read(|runtime| runtime.project_epoch) != Some(epoch)
+                {
+                    return Err("그림이 바뀌어 붙여넣기를 취소했습니다.".into());
+                }
+                let bytes = Uint8Array::new(&result).to_vec();
+                let import = nyatidraw_editor::clipboard::decode(
+                    &bytes,
+                    epoch,
+                    nyatidraw_web_core::MAX_CANVAS_EDGE,
+                )?;
+                editor.begin_raster_import(import)
+            }
+            .await;
+            editor.pasting.set(false);
+            if let Err(message) = result {
+                editor.warn(message);
+            }
+        });
+    }
+
+    fn begin_raster_import(&self, import: nyatidraw_api::RasterImport) -> Result<(), String> {
+        self.try_edit_command(EditCommand::FreeTransform(TransformCommand::ImportRaster(
+            import,
+        )))?;
+        self.activate_transform_tool();
+        Ok(())
+    }
+
+    pub(crate) fn activate_transform_tool(&self) {
+        if let Some(runtime) = self.runtime.peek().borrow_mut().as_mut() {
+            runtime.selected_tool = DrawingTool::MoveSelection;
+            runtime
+                .document
+                .set_project_tool(DrawingTool::MoveSelection);
+        }
+        browser::set_canvas_tool(canvas_input_mode(DrawingTool::MoveSelection));
+        self.refresh();
+    }
+
     pub async fn import_png_layer(&self) {
         let Some(epoch) = self.read(|runtime| runtime.project_epoch) else {
             return;
@@ -2011,17 +2061,7 @@ impl Editor {
                 size,
                 pixels: pixels.into(),
             };
-            self.try_edit_command(EditCommand::FreeTransform(TransformCommand::ImportRaster(
-                import,
-            )))?;
-            if let Some(runtime) = self.runtime.peek().borrow_mut().as_mut() {
-                runtime.selected_tool = DrawingTool::MoveSelection;
-                runtime
-                    .document
-                    .set_project_tool(DrawingTool::MoveSelection);
-            }
-            browser::set_canvas_tool(canvas_input_mode(DrawingTool::MoveSelection));
-            self.refresh();
+            self.begin_raster_import(import)?;
             self.report("이미지를 가져왔습니다. 위치를 조정한 뒤 확정하세요.");
             Ok::<(), String>(())
         }

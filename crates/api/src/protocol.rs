@@ -489,11 +489,12 @@ pub struct BrushSettings {
     pub size_minimum_u16: u16,
     pub opacity_minimum_u16: u16,
     pub hardness_u16: u16,
-    /// Session input smoothing strength. Zero is exact bypass.
+    /// Zero is exact bypass. One curves through samples without delaying the tip.
     pub smoothing: u8,
 }
 
 impl BrushSettings {
+    pub const DEFAULT_SMOOTHING: u8 = 1;
     pub const SOFT_ERASER_HARDNESS_U16: u16 = 16_384;
 
     #[must_use]
@@ -525,7 +526,7 @@ impl BrushSettings {
                 DrawingTool::Pen => 60_292,
                 _ => u16::MAX,
             },
-            smoothing: 0,
+            smoothing: Self::DEFAULT_SMOOTHING,
         }
     }
 
@@ -539,7 +540,7 @@ impl BrushSettings {
             size_minimum_u16: 0,
             opacity_minimum_u16: 0,
             hardness_u16: u16::MAX,
-            smoothing: 0,
+            smoothing: Self::DEFAULT_SMOOTHING,
         }
     }
 }

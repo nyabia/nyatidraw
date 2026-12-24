@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "linux"))]
 pub(crate) struct BackdropRequest {
     pub size: [u32; 2],
     pub scale: f64,
@@ -10,6 +11,7 @@ pub(crate) struct CanvasFrame<'a> {
     pub(crate) ink: &'a crate::live_ink::LiveInkBridge,
     pub(crate) picker: &'a mut Option<crate::picker_overlay::PickerOverlay>,
     pub(crate) origin: [i32; 2],
+    pub(crate) visible_rects: Option<&'a [[u32; 4]]>,
     pub(crate) scale: f64,
 }
 
@@ -151,19 +153,21 @@ impl TexturePresenter {
                 let ([x, y], diameter) = canvas.ink.brush_hover()?;
                 let radius = (diameter * view.zoom * canvas.scale * 0.5).max(canvas.scale);
                 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-                let cursor = [
-                    x as f32 + 0.5,
-                    y as f32 + 0.5,
-                    radius as f32,
-                    canvas.scale as f32,
-                ];
+                let cursor = [x as f32, y as f32, radius as f32, canvas.scale as f32];
                 Some(cursor)
             })
         } else {
             None
         };
         self.set_brush_cursor(queue, brush_cursor);
-        self.present(device, queue, &display.texture, target, picker);
+        self.present(
+            device,
+            queue,
+            &display.texture,
+            target,
+            picker,
+            canvas.visible_rects,
+        );
     }
 
     pub(crate) fn present(
@@ -173,6 +177,7 @@ impl TexturePresenter {
         source: &wgpu::Texture,
         target: &wgpu::TextureView,
         picker: Option<&crate::picker_overlay::PickerOverlay>,
+        visible_rects: Option<&[[u32; 4]]>,
     ) {
         let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.bind(device, &source_view, &self.sampler);
@@ -186,7 +191,7 @@ impl TexturePresenter {
                     view: target,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -196,11 +201,22 @@ impl TexturePresenter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
-            if let Some(picker) = picker {
-                picker.draw(&mut pass);
+            let full = [[0, 0, source.width(), source.height()]];
+            for &[x, y, w, h] in visible_rects.unwrap_or(&full) {
+                let w = w.min(source.width().saturating_sub(x));
+                let h = h.min(source.height().saturating_sub(y));
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                if visible_rects.is_some() {
+                    pass.set_scissor_rect(x, y, w, h);
+                }
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.draw(0..3, 0..1);
+                if let Some(picker) = picker {
+                    picker.draw(&mut pass);
+                }
             }
         }
         queue.submit([encoder.finish()]);
@@ -233,9 +249,11 @@ impl TexturePresenter {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[derive(Default)]
 pub(crate) struct Backdrop(std::cell::OnceCell<TexturePresenter>);
 
+#[cfg(not(target_os = "linux"))]
 impl Backdrop {
     pub(crate) fn capture(
         &self,
@@ -258,7 +276,7 @@ impl Backdrop {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         self.0
             .get_or_init(|| TexturePresenter::new(device, format))
-            .present(device, queue, source, &view, None);
+            .present(device, queue, source, &view, None, None);
         let pixels = nyatidraw_paint_gpu::readback_overlay(device, queue, &target)
             .map_err(|e| format!("캔버스 보기를 읽지 못했습니다: {e:?}"))?;
         image::RgbaImage::from_raw(target.width(), target.height(), pixels)

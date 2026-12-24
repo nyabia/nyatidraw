@@ -13,7 +13,8 @@ pub struct QueuedSample {
 }
 
 impl QueuedSample {
-    fn new(sample: StylusSample) -> Self {
+    #[must_use]
+    pub fn new(sample: StylusSample) -> Self {
         Self {
             pressure_min: sample.pressure,
             pressure_max: sample.pressure,
@@ -74,11 +75,17 @@ impl InputQueue {
     /// or a queue containing only non-droppable transitions cannot accept the
     /// sample. The caller must drain the queue and retry transition samples.
     pub fn push(&mut self, sample: StylusSample) -> Result<(), PushError> {
+        self.push_queued(QueuedSample::new(sample))
+    }
+
+    /// # Errors
+    /// Returns [`PushError::TransitionQueueFull`] when no move can be evicted.
+    pub fn push_queued(&mut self, mut incoming: QueuedSample) -> Result<(), PushError> {
+        let sample = incoming.sample;
         if self.capacity == 0 {
             self.count_rejected_transition(sample.phase);
             return Err(PushError::TransitionQueueFull);
         }
-        let mut incoming = QueuedSample::new(sample);
         if self.entries.len() == self.capacity {
             if let Some(index) = self.least_important_move(&incoming) {
                 let Some(removed) = self.entries.remove(index) else {

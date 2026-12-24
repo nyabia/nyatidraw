@@ -2,12 +2,10 @@
 
 mod canvas_mode;
 mod curve;
-pub mod mouse_grid;
 mod smoothing;
 
 pub use canvas_mode::CanvasInputMode;
 pub use curve::{StrokePath, StrokePathError, StrokeSampleBatch};
-pub use smoothing::{SmoothingError, StrokeSmoother};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {

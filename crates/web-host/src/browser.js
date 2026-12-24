@@ -851,7 +851,6 @@ export function bindCanvas(canvas, callback) {
   let mode = null;
   let strokeMoveSource = null;
   let penStroke = null;
-  let mouseGridOrigin = null;
   const canvasTouches = new Map();
   let pendingTouch = null;
   let touchView = null;
@@ -914,18 +913,10 @@ export function bindCanvas(canvas, callback) {
     event.clientY - rect.top,
   ];
   // Last CanvasInput argument; view-only callbacks omit it.
-  const mouseGridFlag = 1;
   const shiftFlag = 2;
   const send = (phase, event, rect = canvas.getBoundingClientRect()) => {
     const [x, y] = local(event, rect);
     const pen = event.pointerType === "pen";
-    if (phase === "begin" && canvasTool === "stroke" && event.pointerType === "mouse") {
-      mouseGridOrigin = rect;
-    }
-    const mouseGrid = Number.isInteger(event.clientX) && Number.isInteger(event.clientY) &&
-      mouseGridOrigin !== null && mouseGridOrigin.left === rect.left &&
-      mouseGridOrigin.top === rect.top;
-    if (!mouseGrid || phase === "end") mouseGridOrigin = null;
     const pressure = pen ? (penStroke?.pressure(phase, event) ?? event.pressure) : 1;
     callback(
       phase,
@@ -934,7 +925,7 @@ export function bindCanvas(canvas, callback) {
       pressure,
       event.timeStamp,
       pen,
-      (mouseGrid ? mouseGridFlag : 0) | (event.shiftKey ? shiftFlag : 0),
+      event.shiftKey ? shiftFlag : 0,
     );
   };
   const releaseActivePointer = (
@@ -942,7 +933,6 @@ export function bindCanvas(canvas, callback) {
     timeStamp = 0,
   ) => {
     clearPicker();
-    mouseGridOrigin = null;
     const captured = active;
     active = null;
     activePointerType = null;
@@ -1294,7 +1284,6 @@ export function bindCanvas(canvas, callback) {
     updateBrushCursor();
   });
   const resize = new ResizeObserver(() => {
-    mouseGridOrigin = null;
     callback("resize", 0, 0, 0, 0, false);
     updateBrushCursor();
   });

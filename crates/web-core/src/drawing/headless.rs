@@ -1,7 +1,7 @@
 //! Native project probes use a GPU device without a browser event loop.
 use super::{
-    BrushDab, BrushEffect, CanvasUpdate, PointerPhase, StrokePoint, ViewportTransform, WebDocument,
-    WebError, difference, grid_view_for, ink::InkFootprint,
+    BrushDab, BrushEffect, CanvasUpdate, PointerPhase, StrokePoint, WebDocument, WebError,
+    difference, ink::InkFootprint,
 };
 use crate::within_resident_tile_budget;
 
@@ -22,28 +22,7 @@ impl WebDocument {
         point: StrokePoint,
         scale: f64,
     ) -> Result<CanvasUpdate, WebError> {
-        self.start_stroke(point, scale, None)
-    }
-
-    /// Previews with the supplied samples and permits bounded CSS-grid refinement at End.
-    /// The host must verify any subsequent sample still uses this view and canvas origin.
-    /// # Errors
-    /// The normal stroke-start input, layer, and paint errors apply.
-    pub fn begin_mouse_stroke(
-        &mut self,
-        point: StrokePoint,
-        view: ViewportTransform,
-    ) -> Result<CanvasUpdate, WebError> {
-        self.start_stroke(point, view.zoom, grid_view_for(view))
-    }
-
-    fn start_stroke(
-        &mut self,
-        point: StrokePoint,
-        scale: f64,
-        grid_view: Option<ViewportTransform>,
-    ) -> Result<CanvasUpdate, WebError> {
-        let dabs = self.capture_stroke(point, scale, grid_view)?;
+        let dabs = self.capture_stroke(point, scale)?;
         self.paint_or_cancel(&dabs)
     }
 
@@ -60,13 +39,8 @@ impl WebDocument {
     /// Invalid input or exhausted work bounds cancel the stroke. No-op paint is not an error.
     pub fn end_stroke(&mut self, point: StrokePoint) -> Result<CanvasUpdate, WebError> {
         self.require_headless_stroke()?;
-        if let Some(dabs) = self.grid_dabs(point)
-            && let Some(update) = self.finish_grid_stroke(&dabs)
-        {
-            return Ok(update);
-        }
         self.advance_stroke(point, PointerPhase::End)?;
-        self.end_active_stroke(None)
+        self.end_active_stroke()
     }
 
     fn require_headless_stroke(&self) -> Result<(), WebError> {
@@ -79,21 +53,6 @@ impl WebDocument {
         } else {
             Err(WebError::NoStroke)
         }
-    }
-
-    fn finish_grid_stroke(&mut self, dabs: &[BrushDab]) -> Option<CanvasUpdate> {
-        // Stage the rerasterization against the original artwork. If optional work
-        // exceeds paint limits, the already-validated live stroke can still finish.
-        let stroke = self.stroke.as_mut()?;
-        let before = stroke.before.clone();
-        let mask_work = std::mem::take(&mut stroke.mask_work);
-        let preview = std::mem::replace(&mut self.artwork, before);
-        if self.paint_dabs(dabs).is_err() {
-            self.artwork = preview;
-            self.stroke.as_mut()?.mask_work = mask_work;
-            return None;
-        }
-        self.end_active_stroke(Some(&preview)).ok()
     }
 
     fn advance_stroke(

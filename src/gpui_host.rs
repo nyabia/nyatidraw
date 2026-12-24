@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "linux"))]
 pub(crate) mod backdrop;
 mod close;
 
@@ -9,14 +10,16 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(not(target_os = "linux"))]
+use gpui_kit::Pixels;
 use gpui_kit::{
     AnyElement, App, AppContext as _, AsyncApp, Bounds, Entity, TitlebarOptions, Window,
     WindowBounds, WindowOptions, px, size,
 };
 #[cfg(windows)]
 use gpui_kit::{
-    InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels,
-    StatefulInteractiveElement as _, Styled as _, canvas, div,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, canvas, div,
 };
 use nyatidraw_api::{
     CanvasSpec, EditCommand, EditorCommand, LayerId, ProjectCommand, Revision, TransformCommand,
@@ -44,7 +47,7 @@ pub(crate) fn launch() -> Result<(), String> {
     let launch_error = error.clone();
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         nyatidraw_editor_gpui::install_overlay_surfaces(cx);
         let live_ink = LiveInkBridge::with_capacity(512, LayerId(1));
         #[cfg(windows)]
@@ -125,7 +128,7 @@ fn pointer_display(cx: &App) -> Option<gpui_kit::DisplayId> {
         .then_some(id)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 #[derive(PartialEq)]
 struct OverlayClip {
     width: i32,
@@ -137,12 +140,10 @@ struct DesktopHost {
     ink: LiveInkBridge,
     canvas: DesktopCanvasHandle,
     #[cfg(windows)]
-    _raw_mouse: Option<nyatidraw_input_platform::WindowsRawMouseRegistration>,
-    #[cfg(windows)]
     geometry: Rc<Cell<Option<[f64; 5]>>>,
     #[cfg(windows)]
     visible: Rc<Cell<bool>>,
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     overlay_clip: RefCell<Option<OverlayClip>>,
     #[cfg(windows)]
     backdrop: Rc<RefCell<backdrop::Backdrop>>,
@@ -164,7 +165,7 @@ impl DesktopHost {
         legacy_heights: Option<PanelHeights>,
     ) -> Result<Self, String> {
         #[cfg(windows)]
-        let (canvas, raw_mouse) = {
+        let canvas = {
             let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)
                 .map_err(|e| e.to_string())?
                 .as_raw()
@@ -172,21 +173,10 @@ impl DesktopHost {
                 return Err("GPUI did not supply a Win32 window".into());
             };
             let parent = HWND(handle.hwnd.get() as *mut _);
-            let raw_mouse =
-                nyatidraw_input_platform::WindowsRawMouseRegistration::install_if_absent(
-                    handle.hwnd.get().cast_unsigned(),
-                )
-                .unwrap_or_else(|reason| {
-                    eprintln!(
-                        "desktop-input event=raw-mouse-registration-unavailable reason={reason}"
-                    );
-                    None
-                });
-            let canvas = DesktopCanvasHandle::create(parent, &ink)?;
-            (canvas, raw_mouse)
+            DesktopCanvasHandle::create(parent, &ink)?
         };
         #[cfg(unix)]
-        let canvas = DesktopCanvasHandle::create(&ink, window)?;
+        let canvas = DesktopCanvasHandle::create(&ink, window, cx)?;
         let notify_ink = ink.clone();
         let (palette, pins) = PalettePreferences::open(Arc::new(move || notify_ink.notify_ui()));
         Ok(Self {
@@ -194,12 +184,10 @@ impl DesktopHost {
             ink,
             canvas,
             #[cfg(windows)]
-            _raw_mouse: raw_mouse,
-            #[cfg(windows)]
             geometry: Rc::default(),
             #[cfg(windows)]
             visible: Rc::new(Cell::new(true)),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "linux"))]
             overlay_clip: RefCell::default(),
             #[cfg(windows)]
             backdrop: Rc::default(),
@@ -234,6 +222,49 @@ impl DesktopHost {
         self.canvas.install_close_handler(window, cx);
         println!("desktop-shell event=gpui-editor-ready");
         editor
+    }
+
+    #[cfg(unix)]
+    fn paste_image(&self, revision: Revision) -> Result<(), String> {
+        if self.dialog_open.replace(true) {
+            return Err("진행 중인 가져오기를 먼저 마쳐주세요.".into());
+        }
+        let busy = self.dialog_open.clone();
+        let ink = self.ink.clone();
+        let canvas = self.canvas.clone();
+        let epoch = ink.project_epoch();
+        self.app
+            .spawn(async move |cx| {
+                let result = async {
+                    let clipboard = cx
+                        .update(|cx| cx.read_from_clipboard_async())
+                        .await
+                        .map_err(|_| "시스템 클립보드를 읽지 못했습니다.")?
+                        .ok_or("클립보드에 그림이 없습니다.")?;
+                    let import = cx
+                        .background_executor()
+                        .spawn(
+                            async move { crate::image_import::decode_clipboard(clipboard, epoch) },
+                        )
+                        .await?;
+                    if ink.is_closing() || epoch != ink.project_epoch() {
+                        return Err("그림이 바뀌어 붙여넣기를 취소했습니다.".into());
+                    }
+                    let command =
+                        EditCommand::FreeTransform(TransformCommand::ImportRaster(import));
+                    ink.push_editor_command(revision, EditorCommand::Edit(command))
+                        .map_err(|_| "캔버스가 처리 중입니다. 다시 시도하세요.")?;
+                    canvas.wake_for_command();
+                    Ok::<(), String>(())
+                }
+                .await;
+                busy.set(false);
+                if let Err(error) = result {
+                    ink.publish_activation_notice(error);
+                }
+            })
+            .detach();
+        Ok(())
     }
 
     fn select_file(&self, action: FileAction) -> Result<(), String> {
@@ -596,6 +627,10 @@ impl EditorHost for DesktopHost {
     }
 
     fn dispatch(&self, based_on: Revision, command: EditorCommand) -> Result<(), String> {
+        #[cfg(unix)]
+        if command == EditorCommand::Edit(EditCommand::PasteSelection) {
+            return self.paste_image(based_on);
+        }
         self.ink
             .push_editor_command(based_on, command)
             .map(|_| ())
@@ -662,11 +697,8 @@ impl EditorHost for DesktopHost {
         use nyatidraw_api::HistoryCommand;
         #[cfg(unix)]
         {
-            use nyatidraw_api::EditCommand::{CopySelection, CutSelection, PasteSelection};
-            if matches!(
-                command,
-                EditorCommand::Edit(CopySelection | CutSelection | PasteSelection)
-            ) {
+            use nyatidraw_api::EditCommand::{CopySelection, CutSelection};
+            if matches!(command, EditorCommand::Edit(CopySelection | CutSelection)) {
                 return false;
             }
         }
@@ -695,7 +727,7 @@ impl EditorHost for DesktopHost {
 
     fn close_screen(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         #[cfg(unix)]
-        if self.ink.close_status() == CloseStatus::Ready {
+        if self.ink.close_status() == CloseStatus::Ready && self.canvas.renderer_stopped() {
             window.defer(cx, |window, _| window.remove_window());
         }
         self.render_close_screen(window, cx)
@@ -764,7 +796,6 @@ impl EditorHost for DesktopHost {
         }
     }
 
-    #[cfg(windows)]
     fn document_canvas_dock_drag(&self, active: bool) {
         self.canvas.set_dock_drag(active);
     }
@@ -774,37 +805,51 @@ impl EditorHost for DesktopHost {
         true
     }
 
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
+    fn menus_over_live_canvas(&self) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clips_live_overlays(&self) -> bool {
+        self.canvas.clips_live_overlays()
+    }
+
+    #[cfg(not(target_os = "linux"))]
     #[allow(clippy::cast_possible_truncation)]
     fn overlay_surface_bounds(&self, _: &Window, bounds: &[Bounds<Pixels>]) {
-        let clip = self
-            .geometry
-            .get()
-            .and_then(|[x, y, width, height, scale]| {
-                let x = (x * scale).round();
-                let y = (y * scale).round();
-                let width = ((width * scale).round() as i32).max(1);
-                let height = ((height * scale).round() as i32).max(1);
-                let mut holes: Vec<_> = bounds
-                    .iter()
-                    .filter_map(|bounds| {
-                        let end = bounds.bottom_right();
-                        let physical = |v: Pixels| f64::from(f32::from(v)) * scale;
-                        let left = ((physical(bounds.origin.x) - x).floor() as i32).clamp(0, width);
-                        let top = ((physical(bounds.origin.y) - y).floor() as i32).clamp(0, height);
-                        let right = ((physical(end.x) - x).ceil() as i32).clamp(0, width);
-                        let bottom = ((physical(end.y) - y).ceil() as i32).clamp(0, height);
-                        (left < right && top < bottom).then_some([left, top, right, bottom])
-                    })
-                    .collect();
-                holes.sort_unstable();
-                holes.dedup();
-                (!holes.is_empty()).then_some(OverlayClip {
-                    width,
-                    height,
-                    holes,
+        if !self.clips_live_overlays() {
+            return;
+        }
+        #[cfg(windows)]
+        let geometry = self.geometry.get();
+        #[cfg(unix)]
+        let geometry = self.canvas.overlay_geometry();
+        let clip = geometry.and_then(|[x, y, width, height, scale]| {
+            let x = (x * scale).round();
+            let y = (y * scale).round();
+            let width = ((width * scale).round() as i32).max(1);
+            let height = ((height * scale).round() as i32).max(1);
+            let mut holes: Vec<_> = bounds
+                .iter()
+                .filter_map(|bounds| {
+                    let end = bounds.bottom_right();
+                    let physical = |v: Pixels| f64::from(f32::from(v)) * scale;
+                    let left = ((physical(bounds.origin.x) - x).floor() as i32).clamp(0, width);
+                    let top = ((physical(bounds.origin.y) - y).floor() as i32).clamp(0, height);
+                    let right = ((physical(end.x) - x).ceil() as i32).clamp(0, width);
+                    let bottom = ((physical(end.y) - y).ceil() as i32).clamp(0, height);
+                    (left < right && top < bottom).then_some([left, top, right, bottom])
                 })
-            });
+                .collect();
+            holes.sort_unstable();
+            holes.dedup();
+            (!holes.is_empty()).then_some(OverlayClip {
+                width,
+                height,
+                holes,
+            })
+        });
         if *self.overlay_clip.borrow() != clip {
             if self.canvas.set_overlay_clip(
                 clip.as_ref()

@@ -17,7 +17,7 @@ pub trait ArtworkClipboard {
     fn write(&mut self, fragment: &RasterFragment) -> Result<(), String>;
     /// # Errors
     /// Returns missing, invalid or unavailable clipboard data.
-    fn read(&mut self) -> Result<RasterFragment, String>;
+    fn read(&mut self, canvas: CanvasSpec) -> Result<RasterFragment, String>;
 }
 
 #[derive(Default)]
@@ -27,7 +27,7 @@ impl ArtworkClipboard for MemoryArtworkClipboard {
         self.0 = Some(fragment.clone());
         Ok(())
     }
-    fn read(&mut self) -> Result<RasterFragment, String> {
+    fn read(&mut self, _: CanvasSpec) -> Result<RasterFragment, String> {
         self.0
             .clone()
             .ok_or_else(|| "복사한 그림이 없습니다.".into())
@@ -189,7 +189,7 @@ pub fn execute_pixel_edit(
             None
         }
         EditCommand::PasteSelection => {
-            let fragment = clipboard.read().map_err(PixelEditError)?;
+            let fragment = clipboard.read(canvas).map_err(PixelEditError)?;
             let id = crate::layer_edit::next_layer_node_id(tree)
                 .map_err(PixelEditError)?
                 .max(next_id);

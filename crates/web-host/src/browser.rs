@@ -106,6 +106,12 @@ pub fn error_text(error: &JsValue) -> String {
 
 #[wasm_bindgen(module = "/src/clipboard.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = rememberLocalCopy)]
+    pub fn remember_local_copy(epoch: u64);
+    #[wasm_bindgen(js_name = prefersLocalCopy)]
+    pub fn prefers_local_copy(epoch: u64) -> bool;
+    #[wasm_bindgen(js_name = readImageClipboard)]
+    pub fn read_image_clipboard(file: &JsValue) -> Promise;
     #[wasm_bindgen(js_name = writePngClipboard)]
     pub fn write_png_clipboard(bytes: &Uint8Array) -> Promise;
 }

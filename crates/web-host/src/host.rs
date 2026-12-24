@@ -121,6 +121,7 @@ impl BrowserEditor {
             integration_busy: state.field(false),
             integration_closed: state.field(false),
             copying_png: state.field(false),
+            pasting: Cell::new(false),
             exporting_png: state.field(false),
         }));
         Self {
@@ -242,6 +243,15 @@ impl BrowserEditor {
     pub fn copy_png(&self) {
         self.adapter.editor.copy_png();
     }
+    #[must_use]
+    pub fn prefers_local_copy(&self) -> bool {
+        crate::browser::prefers_local_copy(self.project_epoch())
+    }
+
+    pub fn paste_image(&self, file: &wasm_bindgen::JsValue) {
+        self.adapter.editor.paste_image(file);
+    }
+
     pub async fn import_layer(&self) {
         self.adapter.editor.import_png_layer().await;
     }

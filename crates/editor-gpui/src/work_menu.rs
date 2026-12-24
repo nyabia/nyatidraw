@@ -163,6 +163,17 @@ impl EditorView {
                 .h(px(31.))
                 .px(px(9.))
                 .label(group.name())
+                .on_hover(cx.listener(move |view, entered: &bool, window, cx| {
+                    if *entered
+                        && let Some(current) = view.menu.as_ref().and_then(WorkMenu::group)
+                        && current != group
+                        && Group::CLASSIC.contains(&current)
+                    {
+                        window.focus(&view.focus, cx);
+                        view.menu = Some(WorkMenu::Open(group));
+                        cx.notify();
+                    }
+                }))
         } else {
             controls::ribbon_button(id, group.name(), IconName::Ellipsis, "", true)
         };

@@ -6,12 +6,17 @@ license.workspace = true
 
 [dependencies]
 image.workspace = true
-gpui-kit = { workspace = true, features = ["component", "assets"] }
 nyatidraw-api.workspace = true
 nyatidraw-tiles.workspace = true
 nyatidraw-editor-ui.workspace = true
 nyatidraw-input.workspace = true
 nyatidraw-png-io.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui-kit = { workspace = true, features = ["gpui-fast", "component", "assets"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui-kit = { workspace = true, features = ["gpui-pre", "component", "assets"] }
 
 [target.'cfg(any(windows, target_arch = "wasm32"))'.dependencies]
 rfd = { workspace = true, features = ["file-handle-inner"] }

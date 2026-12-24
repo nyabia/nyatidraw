@@ -16,7 +16,9 @@ use crate::preview::{
     LayerThumbnailFrame, LayerThumbnailSnapshot, NavigatorSnapshot, NavigatorViewport,
 };
 
+#[cfg(not(target_os = "linux"))]
 mod backdrop;
+#[cfg(not(target_os = "linux"))]
 pub(crate) use backdrop::BackdropView;
 mod frame_previews;
 
@@ -216,7 +218,7 @@ struct LiveInkInner {
     layer_thumbnails: Mutex<LayerThumbnailSnapshot>,
     frame_thumbnails: Mutex<nyatidraw_editor_ui::preview::FrameThumbnailCache>,
     picker: Mutex<Option<PickerSnapshot>>,
-    brush_hover: Mutex<Option<[i32; 2]>>,
+    brush_hover: Mutex<Option<[f64; 2]>>,
     picker_epoch: AtomicU64,
     project_epoch: AtomicU64,
     canvas_client_css_origin: Mutex<Option<[f64; 2]>>,
@@ -303,10 +305,9 @@ struct RawInputState {
     queue: InputQueue,
     /// Bounded retry lane for transitions encountered while the primary queue
     /// contains only transitions. The producer never waits for the consumer.
-    pending_transitions: VecDeque<StylusSample>,
+    pending_transitions: VecDeque<QueuedSample>,
     transition_capacity: usize,
     begins: VecDeque<BeginMetadata>,
-    integer_mouse_ends: VecDeque<u64>,
     admission_layer: LayerId,
     admitted_active: bool,
     admitted_temporary_picker: bool,
@@ -329,7 +330,6 @@ struct BeginMetadata {
 pub(crate) struct NativeInputIntent {
     pub(crate) temporary_picker: bool,
     pub(crate) shift_at_begin: bool,
-    pub(crate) integer_mouse_end: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -353,11 +353,22 @@ pub(crate) struct AdmittedSample {
     /// The authoritative active layer observed when this Begin was admitted.
     /// Non-Begin samples intentionally carry no UI/editor state.
     pub(crate) begin_layer: Option<LayerId>,
-    pub(crate) integer_mouse_end: bool,
     /// Begin-only intent, ordered with the raw sample rather than UI commands.
     pub(crate) temporary_picker: bool,
     pub(crate) picker_epoch: u64,
     pub(crate) transform_scale_mode: TransformScaleMode,
+}
+
+impl AdmittedSample {
+    fn new(queued: QueuedSample) -> Self {
+        Self {
+            queued,
+            begin_layer: None,
+            temporary_picker: false,
+            picker_epoch: 0,
+            transform_scale_mode: TransformScaleMode::default(),
+        }
+    }
 }
 
 impl LiveInkBridge {
@@ -459,7 +470,6 @@ impl LiveInkBridge {
                     pending_transitions: VecDeque::with_capacity(capacity),
                     transition_capacity: capacity,
                     begins: VecDeque::with_capacity(capacity.saturating_mul(2)),
-                    integer_mouse_ends: VecDeque::new(),
                     admission_layer: initial_layer,
                     admitted_active: false,
                     admitted_temporary_picker: false,
@@ -617,7 +627,8 @@ impl LiveInkBridge {
             raw.skipped_edit_gesture = false;
         }
         let admission_layer = raw.admission_layer;
-        match raw.queue.push(sample) {
+        let queued = QueuedSample::new(sample);
+        match raw.queue.push_queued(queued) {
             Ok(()) => {}
             Err(error @ PushError::TransitionQueueFull) if sample.phase != PointerPhase::Move => {
                 if raw.pending_transitions.len() >= raw.transition_capacity {
@@ -638,7 +649,7 @@ impl LiveInkBridge {
                     self.request_redraw();
                     return Err(error);
                 }
-                raw.pending_transitions.push_back(sample);
+                raw.pending_transitions.push_back(queued);
             }
             Err(error) => return Err(error),
         }
@@ -658,9 +669,6 @@ impl LiveInkBridge {
                     .with_shift(intent.shift_at_begin),
             });
         } else if matches!(sample.phase, PointerPhase::End | PointerPhase::Cancel) {
-            if intent.integer_mouse_end {
-                raw.integer_mouse_ends.push_back(sample.sequence);
-            }
             raw.admitted_active = false;
             raw.temporary_read_pending = (sample.phase == PointerPhase::End
                 && raw.admitted_temporary_picker)
@@ -936,7 +944,7 @@ impl LiveInkBridge {
         (protocol.projection.clone(), protocol.last_rejection.take())
     }
 
-    pub(crate) fn set_brush_hover(&self, point: Option<[i32; 2]>) {
+    pub(crate) fn set_brush_hover(&self, point: Option<[f64; 2]>) {
         let mut hover = self
             .inner
             .brush_hover
@@ -949,13 +957,17 @@ impl LiveInkBridge {
         }
     }
 
-    pub(crate) fn brush_hover(&self) -> Option<([i32; 2], f64)> {
-        use nyatidraw_api::DrawingTool;
+    pub(crate) fn brush_hover(&self) -> Option<([f64; 2], f64)> {
         let point = (*self
             .inner
             .brush_hover
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+        Some((point, self.brush_diameter()?))
+    }
+
+    pub(crate) fn brush_diameter(&self) -> Option<f64> {
+        use nyatidraw_api::DrawingTool;
         let protocol = self
             .inner
             .protocol
@@ -971,7 +983,7 @@ impl LiveInkBridge {
                 p.drawing_tool,
                 DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush | DrawingTool::Eraser
             ))
-        .then_some((point, f64::from(p.brush_size_tenths) / 10.0))
+        .then_some(f64::from(p.brush_size_tenths) / 10.0)
     }
 
     pub(crate) fn take_command_receipt(&self, id: u128) -> Option<Result<(), String>> {
@@ -1042,7 +1054,6 @@ impl LiveInkBridge {
             while raw.queue.pop().is_some() {}
             raw.pending_transitions.clear();
             raw.begins.clear();
-            raw.integer_mouse_ends.clear();
             raw.performance_batch_start = None;
             raw.discontinuity = None;
             raw.admitted_active = false;
@@ -1663,38 +1674,11 @@ impl LiveInkBridge {
         let mut raw = self.raw_input();
         let first = output.len();
         while let Some(queued) = raw.queue.pop() {
-            output.push(AdmittedSample {
-                queued,
-                begin_layer: None,
-                integer_mouse_end: false,
-                temporary_picker: false,
-                picker_epoch: 0,
-                transform_scale_mode: TransformScaleMode::default(),
-            });
+            output.push(AdmittedSample::new(queued));
         }
-        while let Some(sample) = raw.pending_transitions.pop_front() {
-            output.push(AdmittedSample {
-                queued: QueuedSample {
-                    pressure_min: sample.pressure,
-                    pressure_max: sample.pressure,
-                    sample,
-                },
-                begin_layer: None,
-                integer_mouse_end: false,
-                temporary_picker: false,
-                picker_epoch: 0,
-                transform_scale_mode: TransformScaleMode::default(),
-            });
-        }
+        output.extend(raw.pending_transitions.drain(..).map(AdmittedSample::new));
         for admitted in &mut output[first..] {
             let sample = admitted.queued.sample;
-            if sample.phase == PointerPhase::End
-                && sample.device_id == u64::MAX
-                && raw.integer_mouse_ends.front() == Some(&sample.sequence)
-            {
-                raw.integer_mouse_ends.pop_front();
-                admitted.integer_mouse_end = true;
-            }
             if admitted.queued.sample.phase != PointerPhase::Begin {
                 continue;
             }

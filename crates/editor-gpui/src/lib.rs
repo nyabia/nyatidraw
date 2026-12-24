@@ -138,6 +138,9 @@ pub trait EditorHost {
         (self.snapshot(), None)
     }
     fn dispatch(&self, based_on: Revision, command: EditorCommand) -> Result<(), String>;
+    fn uses_paste_event(&self) -> bool {
+        false
+    }
     fn begin_tracked_command(
         &self,
         revision: Revision,
@@ -290,6 +293,14 @@ impl EditorView {
         }
         if matches!(command, EditorCommand::Dock(_)) {
             self.panels.expanded_dock = None;
+        }
+        if matches!(
+            command,
+            EditorCommand::Edit(EditCommand::ColorAdjustment(ColorAdjustmentCommand::Cancel))
+        ) && self.panels.defer_correction_cancel()
+        {
+            cx.notify();
+            return;
         }
         if matches!(
             command,
@@ -581,6 +592,20 @@ impl EditorView {
             })
     }
 
+    fn artwork_has_focus(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+            || self.layer_row_has_focus(window)
+            || self.wheel.has_keyboard_focus(window)
+            || self.panels.frames_have_focus(window)
+    }
+
+    #[must_use]
+    pub fn accepts_image_paste(&self, window: &Window, on_canvas: bool) -> bool {
+        !self.blocking_overlay()
+            && (on_canvas || self.artwork_has_focus(window))
+            && commands::Command::Paste.resolve(self).enabled
+    }
+
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.outlink_locked() {
             cx.stop_propagation();
@@ -628,8 +653,12 @@ impl EditorView {
         if let Some(adjustment) = self.projection.edit.color_adjustment.as_ref() {
             match key {
                 "escape" if !e.is_held => self.run_command(commands::Command::Cancel, window, cx),
-                "enter" if !e.is_held && self.focus.is_focused(window) => {
-                    panels::apply_adjustment(self, adjustment.target, cx);
+                "enter" => {
+                    // A single-line field lets Enter bubble. Consume it before the
+                    // browser turns the same press into a second line-break event.
+                    if !e.is_held && self.focus.is_focused(window) {
+                        panels::apply_adjustment(self, adjustment.target, cx);
+                    }
                 }
                 _ => return,
             }
@@ -646,11 +675,13 @@ impl EditorView {
             cx.stop_propagation();
             return;
         }
-        if !(self.focus.is_focused(window)
-            || self.layer_row_has_focus(window)
-            || self.wheel.has_keyboard_focus(window)
-            || self.panels.frames_have_focus(window))
-            || e.keystroke.modifiers.platform
+        let paste = key == "v"
+            && (e.keystroke.modifiers.control
+                || (cfg!(any(target_os = "macos", target_arch = "wasm32"))
+                    && e.keystroke.modifiers.platform));
+        if !self.artwork_has_focus(window)
+            || (e.keystroke.modifiers.platform && !paste)
+            || (paste && self.host.uses_paste_event())
         {
             return;
         }
@@ -661,7 +692,7 @@ impl EditorView {
             }
             return;
         }
-        let ctrl = e.keystroke.modifiers.control;
+        let ctrl = e.keystroke.modifiers.control || paste;
         let shift = e.keystroke.modifiers.shift;
         let command = match (ctrl, key) {
             (false, "enter") if !e.is_held && !self.panels.preview_not_ready() => {

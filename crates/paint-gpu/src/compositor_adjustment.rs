@@ -1,9 +1,6 @@
 //! Pinned source and raw-layer results for the ordinary clipping/mask stack.
-use super::{
-    COMPOSITE_FIXED_BYTES, CompositeSurface, GpuCompositeScene, MAX_PERSISTENT_SCENE_BYTES,
-    create_document_texture, storage_buffer_limit,
-};
-use nyatidraw_api::{ColorAdjustment, CompositeTileKey, LayerId, LayerTreeNodeId, TileCoordinate};
+use super::{CompositeSurface, GpuCompositeScene, create_document_texture, storage_buffer_limit};
+use nyatidraw_api::{ColorAdjustment, LayerId, LayerTreeNodeId, TileCoordinate};
 use nyatidraw_tiles::{
     ContentRoot, TILE_BYTE_LEN, TILE_EDGE, TileKey, TileSnapshot, adjustment_tiles,
 };
@@ -148,7 +145,7 @@ fn source_slots(
 
 impl Preview {
     fn pin(
-        scene: &GpuCompositeScene,
+        scene: &mut GpuCompositeScene,
         source: &TileSnapshot,
         layer: LayerId,
         locked: bool,
@@ -170,10 +167,6 @@ impl Preview {
             16
         };
         let params_bytes = u64::from(uniform_stride(device)) * count.div_ceil(BATCH) as u64;
-        let [width, height] = scene.document_size.map(u64::from);
-        let used = width * height * 4 * (scene.rasters.len() + scene.groups.len() + 1) as u64
-            + COMPOSITE_FIXED_BYTES
-            + ((scene.sparse_atlas.slots.len() + 1) * TILE_BYTE_LEN) as u64;
         let buffers = [
             input_bytes,
             table_bytes,
@@ -184,10 +177,13 @@ impl Preview {
         if buffers
             .iter()
             .any(|&size| size > storage_buffer_limit(device))
-            || used + buffers.iter().sum::<u64>() + output_bytes > MAX_PERSISTENT_SCENE_BYTES
+            || !scene.fit_workspace_cache(
+                buffers.iter().sum::<u64>() + output_bytes + TILE_BYTE_LEN as u64,
+            )
         {
             return Err("Adjustment exceeds GPU memory budget".into());
         }
+        let device = &scene.device;
         let input = storage(device, input_bytes, Usage::COPY_DST);
         for (&key, &slot) in &slots {
             let tile = source.get(key).ok_or("Missing adjustment source")?;
@@ -461,14 +457,7 @@ impl GpuCompositeScene {
     fn invalidate_adjustment(&mut self, preview: &Preview) {
         if let Some(groups) = self.tree.ancestors(LayerTreeNodeId::Raster(preview.layer)) {
             for tile in &preview.keys {
-                for &group in &groups {
-                    let key = CompositeTileKey {
-                        group,
-                        tile: tile.coordinate(),
-                    };
-                    self.page_cache.remove(key);
-                    self.sparse_cache.remove(key);
-                }
+                self.invalidate_preview_tile(&groups, tile.coordinate());
             }
         }
     }

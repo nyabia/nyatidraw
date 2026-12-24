@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 pub mod animation;
 pub mod animation_display;
 pub mod animation_export;
+#[cfg(feature = "clipboard-images")]
+pub mod clipboard;
 pub mod color_adjustment;
 pub mod frame_preview;
 pub mod gesture;

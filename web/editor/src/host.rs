@@ -205,6 +205,10 @@ impl EditorHost for WebHost {
         self.editor.dispatch(based_on, command)
     }
 
+    fn uses_paste_event(&self) -> bool {
+        !self.editor.prefers_local_copy()
+    }
+
     fn supports_command(&self, command: &EditorCommand) -> bool {
         self.editor.supports_command(command)
     }
@@ -410,6 +414,36 @@ pub fn replace_selection(text: String) -> bool {
                 })
             })
         })
+    })
+}
+
+#[wasm_bindgen]
+pub fn paste_image(file: &JsValue, on_canvas: bool) -> bool {
+    EDITOR.with_borrow(|editor| {
+        let Some(WebSession {
+            host, view, window, ..
+        }) = editor
+        else {
+            return false;
+        };
+        if !host.editor.ready() || host.editor.busy() || host.editor.modal().is_some() {
+            return false;
+        }
+        let accepts = APPLICATION.with_borrow(|app| {
+            app.as_ref().is_some_and(|app| {
+                app.update(|cx| {
+                    window
+                        .update(cx, |_, window, cx| {
+                            view.read(cx).accepts_image_paste(window, on_canvas)
+                        })
+                        .unwrap_or(false)
+                })
+            })
+        });
+        if accepts {
+            host.editor.paste_image(file);
+        }
+        accepts
     })
 }
 

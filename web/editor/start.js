@@ -4,7 +4,7 @@ const status = document.getElementById("startup-status");
 try {
   const wasm = new URL(document.getElementById("editor-bootstrap").dataset.wasm, document.baseURI);
   const bindings = import(document.getElementById("editor-bindings").href);
-  const { browser_action, canvas_dialog_action, canvas_key, replace_selection, run } = await loadWasm(wasm, bindings);
+  const { browser_action, canvas_dialog_action, canvas_key, paste_image, replace_selection, run } = await loadWasm(wasm, bindings);
   // GPUI's touch IME diff drops a shared prefix when replacing a selection (100 → 150).
   document.addEventListener("beforeinput", event => {
     const field = event.target;
@@ -13,6 +13,14 @@ try {
         field.selectionStart === field.selectionEnd) return;
     if (replace_selection(event.data)) event.preventDefault();
   });
+  window.addEventListener("paste", event => {
+    if (!event.clipboardData || event.defaultPrevented ||
+        event.target instanceof HTMLInputElement || event.target?.isContentEditable) return;
+    const file = [...event.clipboardData.files].find(item => item.type.startsWith("image/"));
+    if (!file || !paste_image(file, event.target?.id === "drawing-canvas")) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, { capture: true });
   const canvasDialog = document.getElementById("canvas-dimensions-dialog");
   const sizeAction = (action, value = "") => canvas_dialog_action(action, value);
   canvasDialog.addEventListener("input", event => {

@@ -1,5 +1,8 @@
 use super::super::samples::sample_tree;
-use crate::HeadlessInk;
+use crate::{
+    GpuCompositeScene, GpuRoundDabPainter, HeadlessInk, LiveStrokeDisposition, LiveStrokeError,
+    LiveStrokeToken,
+};
 use nyatidraw_api::{BrushEffect, LayerId, MaskId};
 use nyatidraw_brush::BrushDab;
 use nyatidraw_document::LayerMask;
@@ -59,6 +62,143 @@ fn pixel(tiles: &Tiles, x: i32, y: i32) -> Pixel {
     tiles
         .get(&TileKey::from_pixel(LAYER, EDGE, x, y))
         .map_or([0; 4], |tile| tile.as_chunks::<4>().0[tile_index(x, y)])
+}
+
+fn visible(scene: &mut GpuCompositeScene) -> Vec<u8> {
+    let viewport = nyatidraw_input::ViewportTransform {
+        revision: 0,
+        window_origin_physical: Point::default(),
+        physical_size: [320, 244],
+        dpi_scale: 1.0,
+        pan: Point { x: 32.0, y: 22.0 },
+        zoom: 1.0,
+        rotation_radians: 0.0,
+        mirrored_horizontal: false,
+    };
+    scene.render_viewport(viewport).unwrap();
+    scene.readback_display().unwrap().unwrap().pixels
+}
+
+fn replace_tip(
+    scene: &mut GpuCompositeScene,
+    painter: &mut GpuRoundDabPainter,
+    token: LiveStrokeToken,
+    wide: &[BrushDab],
+    name: &str,
+) {
+    let settled = visible(scene);
+    scene.preview_live_dabs(painter, token, wide).unwrap();
+    let once = visible(scene);
+    assert!(once != settled, "{name} preview never appeared");
+    assert!(scene.copy_live_ink(token).is_err());
+    assert_eq!(
+        scene.finish_live_stroke(token, LiveStrokeDisposition::Commit),
+        Err(LiveStrokeError::UnsettledTail)
+    );
+    scene.preview_live_dabs(painter, token, wide).unwrap();
+    assert!(visible(scene) == once, "{name} accumulated twice");
+    scene.discard_live_preview(token).unwrap();
+    assert!(
+        visible(scene) == settled,
+        "{name} damaged the settled prefix"
+    );
+    scene.preview_live_dabs(painter, token, wide).unwrap();
+}
+
+#[test]
+fn changing_the_visible_tip_cannot_double_paint_erase_or_leak_across_the_page_boundary() {
+    let gpu = HeadlessInk::renderer().unwrap();
+    let image: Vec<_> = (0..241 * 197)
+        .flat_map(|n| {
+            if n % 241 < 120 {
+                [0, 74, 32, 144]
+            } else {
+                [80, 16, 10, 86]
+            }
+        })
+        .collect();
+    let tip = |x, y, radius_px| BrushDab {
+        center: Point { x, y },
+        radius_px,
+        opacity: 0.37,
+        ..dab(x)
+    };
+    for (name, effect) in [
+        ("paint", None),
+        ("erase", None),
+        ("alpha", None),
+        ("mask", None),
+        ("smudge", Some(BrushEffect::Smudge)),
+        ("blur", Some(BrushEffect::Blur)),
+        (
+            "blend",
+            Some(BrushEffect::Blend(
+                nyatidraw_api::LayerBlendMode::Multiply,
+                [45, 22, 10, 160],
+            )),
+        ),
+    ] {
+        let mask = (name == "mask").then_some(LayerMask {
+            id: MaskId(2),
+            enabled: true,
+            default_coverage: 255,
+        });
+        let mut scene = GpuCompositeScene::new(
+            &gpu.device,
+            &gpu.queue,
+            [241, 197],
+            sample_tree(mask).unwrap(),
+        )
+        .unwrap();
+        scene.upload_layer_rgba8(LAYER, &image).unwrap();
+        let original = visible(&mut scene);
+        let color = [0.8, 0.1, 0.5, 0.9];
+        let mut painter = match name {
+            "erase" => GpuRoundDabPainter::new_eraser(&gpu.device, &gpu.queue),
+            "alpha" => GpuRoundDabPainter::new_alpha_locked(&gpu.device, &gpu.queue, color),
+            _ => GpuRoundDabPainter::new(&gpu.device, &gpu.queue, color),
+        };
+        let mut reference = None;
+        for replace in [false, true] {
+            let token = scene.begin_live_stroke(LAYER).unwrap();
+            if let Some(mask) = mask {
+                scene
+                    .set_mask_brush(token, mask, [0, 0, 0, 255], false, None)
+                    .unwrap();
+            }
+            if let Some(effect) = effect {
+                scene.set_brush_effect(token, effect, false).unwrap();
+            }
+            let prefix = [tip(106.5, 90.5, 42.0), tip(140.5, 90.5, 42.0)];
+            let end = [tip(128.5, 96.5, 37.0), tip(124.5, 101.5, 29.0)];
+            scene.apply_live_dabs(&mut painter, token, &prefix).unwrap();
+            if replace {
+                let wide = [tip(123.5, 105.5, 256.0)];
+                replace_tip(&mut scene, &mut painter, token, &wide, name);
+            }
+            scene.apply_live_dabs(&mut painter, token, &end).unwrap();
+            let pixels = scene.read_ink_async(token).unwrap().resolve().unwrap();
+            let result = (pixels, visible(&mut scene));
+            if let Some(expected) = &reference {
+                assert!(
+                    expected == &result,
+                    "{name} preview changed final pixels or tile keys"
+                );
+            } else {
+                reference = Some(result);
+            }
+            scene
+                .preview_live_dabs(&mut painter, token, &[tip(-1.5, 96.0, 88.0)])
+                .unwrap();
+            scene
+                .finish_live_stroke(token, LiveStrokeDisposition::Cancel)
+                .unwrap();
+            assert!(
+                visible(&mut scene) == original,
+                "{name} cancel left a trace"
+            );
+        }
+    }
 }
 
 fn seed(x: i32, value: Pixel) -> (TileKey, Vec<u8>) {

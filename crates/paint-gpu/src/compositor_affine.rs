@@ -1,13 +1,11 @@
 //! Immutable raw input for one ordinary raster. Only the stack's cached products change.
 use super::{
-    COMPOSITE_FIXED_BYTES, GpuCompositeScene, MAX_PERSISTENT_SCENE_BYTES, NonZeroU64,
-    SparseSurfaceKey, TILE_BYTE_LEN, TILE_EDGE, TileKey, create_uniform_buffer, tile_region,
-    tile_requires_sparse,
+    GpuCompositeScene, NonZeroU64, SparseSurfaceKey, TILE_BYTE_LEN, TILE_EDGE, TileKey,
+    create_uniform_buffer, tile_requires_sparse,
 };
 use crate::{GpuWorkingTile, RGBA8_BYTES_PER_PIXEL, WORKING_TEXTURE_FORMAT};
 use nyatidraw_api::{
-    AffineTransform, CompositeTileKey, LayerId, LayerTreeNodeId, TileCoordinate,
-    TransformProjection,
+    AffineTransform, LayerId, LayerTreeNodeId, TileCoordinate, TransformProjection,
 };
 
 const MAX_MASK_PIXELS: u64 = 16 * 1024 * 1024;
@@ -454,16 +452,9 @@ impl GpuCompositeScene {
             + TILE_BYTE_LEN as u64
             + UNIFORM_BYTES as u64
             + u64::from(RGBA8_BYTES_PER_PIXEL);
-        let [width, height] = self.document_size.map(u64::from);
-        let page = width
-            * height
-            * u64::from(RGBA8_BYTES_PER_PIXEL)
-            * (self.rasters.len() + self.groups.len() + 1) as u64;
-        let used =
-            page + COMPOSITE_FIXED_BYTES + (self.sparse_atlas.slots.len() * TILE_BYTE_LEN) as u64;
         if !source.gpu_coordinates()
             || size.iter().any(|&v| v > limit)
-            || used + transient > MAX_PERSISTENT_SCENE_BYTES
+            || !self.fit_workspace_cache(transient)
         {
             return false;
         }
@@ -629,17 +620,7 @@ impl GpuCompositeScene {
         let Some(groups) = self.tree.ancestors(LayerTreeNodeId::Raster(layer)) else {
             return;
         };
-        let mut invalidate = |tile| {
-            for &group in &groups {
-                let key = CompositeTileKey { group, tile };
-                if tile_region(tile, self.document_size).is_some() {
-                    self.page_cache.remove(key);
-                }
-                if tile_requires_sparse(tile, self.document_size) {
-                    self.sparse_cache.remove(key);
-                }
-            }
-        };
+        let mut invalidate = |tile| self.invalidate_preview_tile(&groups, tile);
         if old.is_some() != new.is_some() {
             source.tiles().for_each(&mut invalidate);
         }

@@ -218,6 +218,38 @@ impl RoundBrushEvaluator {
             }
         }
     }
+
+    /// Evaluate a replaceable tip without advancing spacing, pressure, or grain.
+    /// A budget failure discards the entire proposed tip.
+    #[must_use]
+    pub fn preview_dabs(
+        &self,
+        token: &RoundBrushStroke,
+        samples: &[StylusSample],
+        out: &mut Vec<BrushDab>,
+        limits: LiveDabLimits,
+    ) -> bool {
+        let mut preview = token.clone();
+        let mut evaluator = self.clone();
+        let start = out.len();
+        for sample in samples {
+            let emitted = (out.len() - start) as u64;
+            evaluator.push_live(
+                &mut preview,
+                std::slice::from_ref(sample),
+                out,
+                LiveDabLimits {
+                    per_segment: limits.per_segment.saturating_sub(emitted),
+                    ..limits
+                },
+            );
+            if preview.is_discontinuous() {
+                out.truncate(start);
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl Default for RoundBrushEvaluator {
