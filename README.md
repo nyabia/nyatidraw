@@ -4,6 +4,9 @@ NyatiDraw는 게임을 만드는 도중 Godot 프로젝트의 PNG를 열어 러�
 돌아가기 위한 Windows 우선 래스터 편집기입니다. 편집할 레이어와 복구 기록은 `.ntdr`에,
 게임에 쓸 그림은 바로 옆 PNG에 보관합니다. PNG 내보내기 실패가 저장된 프로젝트를 되돌리지는 않습니다.
 
+0.1.41부터 그리는 동안에도 OS의 마우스 위치와 가속을 그대로 따릅니다. 새 설정의 **손떨림 보정 1**은 입력점을 지나며 곡선으로 잇습니다. 0은 직선으로 잇고, 값을 높이면 여러 입력점을 참고해 흔들림을 줄입니다.
+기존에 지정한 0은 유지합니다. [입력과 보정 사용법](site-docs/src/content/docs/guide/input.md#손떨림-보정)과 [장치별 동작](docs/platform-support.md#그리기-입력)을 참고하세요.
+
 Windows x64 설치판의 최신 버전은
 [Releases](https://github.com/nyabia/nyatidraw/releases)에서 확인할 수 있습니다.
 [홈페이지](https://nyabia.github.io/nyatidraw/)에서 설치 파일을 받을 수 있습니다.
@@ -33,7 +36,7 @@ Windows와 웹에서 기본 브러시는 중심을 덮고 테두리는 부드럽
 
 색조·채도·명도, 밝기·대비와 가우시안 블러를 상단에서 열 수 있습니다. [색상 보정과 블러](site-docs/src/content/docs/guide/start.md#색상-보정과-블러)에서 선택 영역에 적용하는 방법과 미리보기 조작을 확인하세요.
 
-[0.1.40 변경 기록](docs/releases/0.1.40.md)에서 상단 리본과 메뉴, GPU 미리보기 및 도구 모음 변경을 확인할 수 있습니다. 이전 버전의 변경 사항은 [버전별 기록](docs/releases/)에 있습니다.
+[0.1.41 변경 기록](docs/releases/0.1.41.md)에서 축소 화면의 그리기 지연 개선, 손떨림 보정, 외부 이미지 붙여넣기와 Linux 화면 변경을 확인할 수 있습니다. 이전 버전의 변경 사항은 [버전별 기록](docs/releases/)에 있습니다.
 
 애니메이션의 레이어와 프레임을 한 타임라인에서 선택해 편집합니다. [레이어별 애니메이션 사용법](site-docs/src/content/docs/guide/start.md#레이어별-애니메이션)
 
@@ -87,7 +90,7 @@ nyatidraw validate sketch.ntdr
 
 저장소 루트에서는 `rust-toolchain.toml`을 따르므로 `cargo install --locked --path .`도 가능합니다. 위의 `+stable`은 Cargo가 설치할 때 도구 모음이 자동 선택됐다는 경고를 피하기 위해 명시했습니다. 저장소 밖에서는 첫 명령으로 타깃을 준비한 뒤 `cargo +stable install --locked --git https://github.com/nyabia/nyatidraw nyatidraw`를 사용하세요.
 
-Linux에서도 같은 편집기 실행 명령을 사용합니다. Rust 외에 C/C++ 빌드 도구, pkg-config, GPUI용 그래픽·글꼴·입력 라이브러리, Vulkan 드라이버가 필요합니다. 현재 Linux는 마우스 드로잉과 파일 저장을 확인한 실험 단계입니다. 전용 펜 입력과 시스템 클립보드 교환은 지원하지 않습니다. macOS 실행 경로는 실기 검증 전입니다.
+Linux에서도 같은 편집기 실행 명령을 사용합니다. Rust 외에 C/C++ 빌드 도구, pkg-config, GPUI용 그래픽·글꼴·입력 라이브러리, Vulkan 드라이버가 필요합니다. 현재 Linux는 마우스 드로잉과 파일 저장을 확인한 실험 단계입니다. 시스템에서 복사한 이미지는 **편집 → 붙여넣기**로 가져올 수 있습니다. 전용 펜 입력과 시스템으로 그림 복사·잘라내기는 아직 지원하지 않습니다. macOS 실행 경로는 실기 검증 전입니다.
 
 데스크톱 오른쪽 위의 **Outlink**로 같은 네트워크의 태블릿에서 이어 그릴 수 있습니다. 터미널에서는 `nyatidraw outlink sketch.png --no-project`로 PNG만 저장합니다. [연결과 인증서 설정](site-docs/src/content/docs/guide/save.md)을 확인하세요. 기본 TCP 포트는 `29470`입니다. 기기를 연결하기 전에 Outlink 화면에서 직접 변경하거나 터미널에서 `--port 29471`처럼 한 번만 지정할 수 있습니다.
 

@@ -56,7 +56,7 @@
 | 히스토리/도구 창 | [128단계 우회, 세 패널 분리와 목업 단축키 복원](ADR-0047-bounded-history-and-brush-panels.md) |
 | 저장 크기 | [타일 무손실 압축, 참조 회수와 최신 redb/SQLite 비교](ADR-0048-compressed-tile-storage.md) |
 | 알파 변환 | [redb 4.2와 제거 가능한 알파 자동 변환](ADR-0049-redb4-alpha-upgrade.md) |
-| 그림 클립보드 | [원본 픽셀 보존 형식, Windows PNG 교환과 실패 원자성](ADR-0050-artwork-clipboard.md) |
+| 그림 클립보드 | [원본 픽셀 보존, 외부 이미지 붙여넣기와 실패 원자성](ADR-0050-artwork-clipboard.md) |
 | 기본 브러시 표현 | [독립 필압·경도·도구 기억과 engine1/2 저장 호환](ADR-0051-basic-brush-controls.md) |
 | 보기/임시 색 채취 | [반전 좌표·원래 도구 유지·표시 합성의 Solo 의미](ADR-0052-view-and-temporary-picker.md) |
 | 페이지 밖 선택 | [Signed ROI·선택 조합·유한 반전·저장 호환](ADR-0053-signed-selection.md) |
@@ -87,3 +87,8 @@ Windows와 웹 편집 UI의 구현과 검증은 [ADR-0066](ADR-0066-gpui-editor.
 - [0073 · 데스크톱과 웹의 의존성 및 NTDR 호환성](ADR-0073-stable-dependencies.md)
 - [0074 · 컴팩트 리본과 클래식 메뉴](ADR-0074-compact-ribbon.md) · 설계 채택. 리본의 버튼 표기는 0070을 보완한다.
 - [0075 · GPU 미리보기와 작품 확정](ADR-0075-gpu-previews.md) · 0072의 원칙을 보정과 필터까지 확장한다.
+- [0076 · 마우스 관측값과 앱 추정값](ADR-0076-mouse-observations.md) · 과거 구현 기록. 커서 정렬과 격자 복원은 0077에서 폐기했다.
+- [0077 · 장치 입력과 선 보정](ADR-0077-input-and-stroke-path.md) · 시스템 포인터의 위치를 보존한다. 0054의 기본값과 0076의 위치 처리 방식을 대체한다.
+- [0078 · 획의 확정 구간과 미확정 구간](ADR-0078-live-stroke-tail.md) · 0072의 GPU 잉크를 확장한다. 마지막 구간만 교체하고 획 전체를 한 번에 기록한다.
+- [0079 · Linux 캔버스와 편집 UI를 한 창에서 합성](ADR-0079-linux-gpui-canvas.md) · 0073의 Linux 자식 창을 GPUI와 같은 장치에서 그리는 GPU 텍스처로 교체한다.
+- [0080 · 축소 화면에서 페이지 밖 그림 다시 그리기](ADR-0080-workspace-projection.md) · 뷰가 고정된 동안 변경된 화면 영역만 다시 합성한다.

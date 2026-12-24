@@ -38,6 +38,7 @@ GPU는 worker 결과를 기존 adoption 경로에서 받는다. UI/원시 펜 �
 아니면 같은 좌표에 page surface와 signed workspace surface가 함께 존재한다. 한쪽 합성
 완료가 다른 쪽의 오래된 texture를 유효하게 만들지 않도록 두 캐시를 분리한다. 그림/트리/
 Solo 변경은 둘 다 무효화하고 sparse atlas eviction은 sparse 유효성만 제거한다.
+[0080](ADR-0080-workspace-projection.md)은 이 타일 캐시와 이미 합성한 화면의 유효성을 구분한다.
 
 최대 픽셀 수 16 Mi, workspace 256 MiB와 frontier 제한을 유지한다. retained 선택·출력·작업
 버퍼를 예산에 포함한다. 기존 polygon work 한도를 재사용하면 일반 4K 그림이 거절되므로

@@ -17,9 +17,12 @@ mapping and optional stabilization when a stroke begins.
    fractional positions and coalesced sample order. Keep device capture and
    temporary picker/navigation gestures in the host.
 2. Call `begin_ink`, `move_ink` and `end_ink`. Submit each returned `InkBatch`
-   in order. Only a mouse stroke with integer input throughout can qualify for
-   the [zoomed-out grid exception](../../docs/research/high-resolution-mouse-input.md).
-   If `replace` is set, restore the pixels captured at Begin before applying the batch.
+   in order, including the final batch. The [input policy](../../docs/decisions/ADR-0077-input-and-stroke-path.md)
+   preserves the live path at release, including on a zoomed-out canvas.
+   Batches contain settled dabs only. When `InkBatch::preview_changed` is set,
+   call `preview_ink` once at the next display update to replace the temporary
+   tip, even when the replacement is empty. Drop any outstanding preview on
+   End before readback. See [ADR-0078](../../docs/decisions/ADR-0078-live-stroke-tail.md).
 3. End closes input and retains the edit lock. Map the dirty tiles asynchronously
    and pass the complete result to `accept_ink`. Only a successful commit can
    enter history or trigger artwork recovery. The live preview stays on the GPU.

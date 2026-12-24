@@ -2,7 +2,7 @@
 
 처음 그릴 때는 [사용자 안내](https://nyabia.github.io/nyatidraw/docs/)를 읽는다. 개발 중 판단이 필요할 때는 질문에 맞는 문서를 고른다.
 
-[제품의 목적](../PRODUCT.md#product-purpose) · [입력 원칙](research/high-resolution-mouse-input.md) · [GPU 그리기와 저장](decisions/ADR-0072-gpu-ink.md) · [편집기 버튼과 전환](decisions/ADR-0070-editor-controls.md) · [컴팩트 리본과 클래식 메뉴](decisions/ADR-0074-compact-ribbon.md) · [Outlink 저장과 연결](decisions/ADR-0069-outlink.md)
+[제품의 목적](../PRODUCT.md#product-purpose) · [입력 원칙](decisions/ADR-0077-input-and-stroke-path.md) · [GPU 그리기와 저장](decisions/ADR-0072-gpu-ink.md) · [편집기 버튼과 전환](decisions/ADR-0070-editor-controls.md) · [컴팩트 리본과 클래식 메뉴](decisions/ADR-0074-compact-ribbon.md) · [Outlink 저장과 연결](decisions/ADR-0069-outlink.md)
 
 ## 문서 지도
 
@@ -31,7 +31,10 @@
 | [도구 상태 저장](editor-tool-state.md) | 파일 우선·앱 마지막 값 fallback과 웹/데스크톱 양쪽 저장은 어떻게 동작하는가? |
 | [필압 매핑 조사](research/pen-pressure-mapping.md) | 향후 앱 레벨 압력 보정을 어디에 두며 기존 브러시·획 재생과 어떻게 구분하는가? |
 | [축소 드로잉과 마우스 정밀도](research/high-resolution-mouse-input.md) | 타 제품은 마우스 좌표·곡선을 어떻게 다루며, 정밀도와 Windows 커서 가속을 함께 보존하려면 무엇을 검증해야 하는가? |
-| [정밀 입력과 보정 검증](measurements/input-precision.md) | Windows raw 이동·Linux Wayland 좌표·웹 rawupdate·공용 손떨림 보정의 저장 불변식과 실행 검증 범위는 무엇인가? |
+| [Krita의 손떨림 보정](research/krita-stabilization-behavior.md) | 손을 멈추거나 펜을 떼면 보정 방식에 따라 획이 어떻게 달라지는가? |
+| [정밀 입력과 보정 검증](measurements/input-precision.md) | OS 위치와 웹 입력을 받아 획을 표시하고 저장한 결과가 일치하는가? |
+| [획의 확정 구간과 미확정 구간](decisions/ADR-0078-live-stroke-tail.md) | 움직이는 붓 끝을 다시 그릴 때 덧칠과 실행 취소 이력 중복을 어떻게 막는가? |
+| [GPUI Fast 창 합성 실험](measurements/gpui-fast-composition.md) | WGPU 캔버스와 GPUI 팝업의 표시 순서와 입력이 일치하는가? |
 | [2026-09-08 완료 타일 중복 복사](status-completion-adoption-2026-09-08.md) | 연속 획의 CPU 재복사를 얼마나 제거했고 재시작 검사는 무엇이 남았는가? |
 | [2026-09-08 초기 실행·프레임 진단](status-frame-triage-2026-09-08.md) | 간헐적 초기 실행 정지와 입력 tail을 같은 실행 경계로 어떻게 좁혔는가? |
 | [2026-09-08 렌더 격리·CPU 합성](status-performance-2026-09-08.md) | Windows 렌더 대기·창 수명·동일 4K 전후 성능을 어떻게 검증하는가? |

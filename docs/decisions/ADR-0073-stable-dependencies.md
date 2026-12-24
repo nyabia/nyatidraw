@@ -1,5 +1,7 @@
 # ADR 0073 · 데스크톱과 웹의 의존성 및 NTDR 호환성
 
+> [후속 결정 0079](ADR-0079-linux-gpui-canvas.md)에서 Linux의 GPUI 기능 선택과 자식 창 표시 방식을 변경했다.
+
 도구 체인은 [ADR-0071](ADR-0071-one-executable.md)대로 최신 Rust stable을 따른다. 소스에서 설치할 때와 CI에서 같은 버전을 사용하도록 직접 의존성은 매니페스트에, 전체 그래프는 `Cargo.lock`과 `site-docs/package-lock.json`에 고정한다. 아래는 이번 변경의 기준 버전이다.
 
 ## 데스크톱과 웹
