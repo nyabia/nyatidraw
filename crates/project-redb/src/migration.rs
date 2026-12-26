@@ -144,28 +144,28 @@ fn migrate_inner(
     // Both old v2 containers and already-upgraded v3 files need the tile rewrite.
     // Legacy repair/upgrade writes operate only on our private copy.
     let before = match redb::Database::open(&copy) {
-        Ok(db) => current_digest(db.begin_read().map_err(|e| io(e.to_string()))?).map_err(&io)?,
+        Ok(db) => current_digest(db.begin_read().map_err(|e| io(e.to_string()))?).map_err(io)?,
         Err(redb::DatabaseError::UpgradeRequired(_)) => {
             let mut legacy = redb_legacy::Database::open(&copy).map_err(|e| io(e.to_string()))?;
-            let before = legacy_digest(&legacy).map_err(&io)?;
+            let before = legacy_digest(&legacy).map_err(io)?;
             legacy.upgrade().map_err(|e| io(e.to_string()))?;
             before
         }
         Err(error) => return Err(io(error.to_string())),
     };
     let upgraded = redb::Database::open(&copy).map_err(|e| io(e.to_string()))?;
-    if current_digest(upgraded.begin_read().map_err(|e| io(e.to_string()))?).map_err(&io)? != before
+    if current_digest(upgraded.begin_read().map_err(|e| io(e.to_string()))?).map_err(io)? != before
     {
         return Err(io("container upgrade changed project records".into()));
     }
     let rebuilt = staging.0.join("rebuilt.ntdr");
-    rebuild_storage(&upgraded, &rebuilt).map_err(&io)?;
+    rebuild_storage(&upgraded, &rebuilt).map_err(io)?;
     drop(upgraded);
     fs::rename(&rebuilt, &copy).map_err(|e| io(e.to_string()))?;
     // Validate all persisted artwork/metadata without trimming >128 histories
     // during conversion. The normal editor's retention policy is separate.
     let (validated, _, _) = ProjectDb::open_inner(&copy, false, || Ok(()))?;
-    if current_digest(validated.db.begin_read().map_err(|e| io(e.to_string()))?).map_err(&io)?
+    if current_digest(validated.db.begin_read().map_err(|e| io(e.to_string()))?).map_err(io)?
         != before
     {
         return Err(io(

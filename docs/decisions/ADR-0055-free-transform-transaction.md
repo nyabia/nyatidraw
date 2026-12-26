@@ -45,7 +45,7 @@ generation은 증가해야 한다. 새 preview가 실패해도 마지막 유효 
 - preview는 renderer 표시만 바꾸며 프로젝트/PNG/Undo에는 확정 전 픽셀이 들어가지 않는다.
 - 선택 이동 도구를 고르는 것만으로 draft를 열지 않는다. 네이티브 선택 안/핸들 접촉이나
   명시적 변형 시작이 draft를 연다. 실제 drag 중 Move는 갱신, End는 drag 종료다.
-  0.1.42부터 Enter와 Esc로 적용하고 Z 또는 Ctrl+Z로 미리보기만 버린다. 다른 도구를 고르면 아래의 원자적 전환 규칙을 따른다.
+  0.1.43부터 Enter와 Esc로 적용하고 Z 또는 Ctrl+Z로 미리보기만 버린다. 다른 도구를 고르면 아래의 원자적 전환 규칙을 따른다.
 - Save/Close/history/layer 변경과 provisional paste의 의미를 actor/worker 경계에서 명시한다.
   paste 취소 시 임시 레이어까지 복원해야 하며, 성공한 확정만 하나의 history operation이다.
 - 렌더 snapshot이 미리보기라고 durable CPU 상태를 덮어쓰거나 실패한 preview를 저장하면 안 된다.

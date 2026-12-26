@@ -2350,14 +2350,15 @@ impl GpuCompositeScene {
     }
 
     fn child_visible(&self, child: &LayerTreeNode) -> bool {
-        self.solo_scope.as_ref().map_or_else(
-            || match child {
-                LayerTreeNode::Raster(layer) => layer.visible,
-                LayerTreeNode::Group(group) => group.visible,
-            },
-            |scope| scope.contains(&child.id()),
-        )
+        if let Some(scope) = &self.solo_scope {
+            return scope.contains(&child.id());
+        }
+        match child {
+            LayerTreeNode::Raster(layer) => layer.visible,
+            LayerTreeNode::Group(group) => group.visible,
+        }
     }
+
     fn sparse_group_has_content(&self, group: &GroupNode, coordinate: TileCoordinate) -> bool {
         layer_stacks(group).any(|stack| {
             self.child_visible(stack.base)
