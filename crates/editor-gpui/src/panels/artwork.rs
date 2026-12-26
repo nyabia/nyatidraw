@@ -4,55 +4,48 @@ use gpui_kit::component::{
     popover::Popover,
 };
 
-const TOOLS: [(ToolCommand, &str, IconName, &str, &str); 14] = [
+const TOOLS: [(ToolCommand, &str, IconName, &str); 14] = [
     (
         ToolCommand::Select(DrawingTool::MoveArtwork),
         "그림 이동",
         IconName::Move,
-        "G",
-        "그림 이동 (G) · 그림 픽셀 이동",
+        "그림 픽셀 이동",
     ),
     (
         ToolCommand::Select(DrawingTool::Move),
         "화면 이동",
         IconName::Hand,
-        "G",
-        "화면 이동 (G) · 보기 이동",
+        "보기 이동",
     ),
     (
         ToolCommand::Select(DrawingTool::MoveSelection),
         "자유 변형",
         IconName::Scaling,
-        "G",
-        "자유 변형 (G) · 선택 영역 또는 레이어 변형",
+        "선택 영역 또는 레이어 변형",
     ),
     (
         ToolCommand::Select(DrawingTool::Wand),
         "마법봉",
         IconName::Wand,
-        "G",
-        "마법봉 (G) · 색이 연결된 영역 선택",
+        "색이 연결된 영역 선택",
     ),
     (
         ToolCommand::Select(DrawingTool::Lasso),
         "올가미",
         IconName::Lasso,
-        "G",
-        "올가미 (G) · 영역을 둘러싸서 선택",
+        "영역을 둘러싸서 선택",
     ),
     (
         ToolCommand::Select(DrawingTool::RectangleSelection),
         "사각형 선택",
         IconName::SquareDashed,
-        "G",
-        "사각형 선택 (G) · 끌어서 영역 선택",
+        "끌어서 영역 선택",
     ),
     (
         ToolCommand::Select(DrawingTool::Pencil),
         "연필",
         IconName::Pencil,
-        "B",
-        "연필 (B) · 필압으로 연필선 그리기",
+        "필압으로 연필선 그리기",
     ),
     crate::quick_tools::TOOLS[0],
     crate::quick_tools::TOOLS[1],
@@ -60,8 +53,7 @@ const TOOLS: [(ToolCommand, &str, IconName, &str, &str); 14] = [
         ToolCommand::SelectSmudge,
         "문지르기",
         IconName::Droplets,
-        "R",
-        "문지르기 (R) · 레이어의 색 밀기 · R로 흐리기 전환",
+        "레이어의 색 밀기 · 세부 도구에서 흐리기 선택",
     ),
     crate::quick_tools::TOOLS[2],
     crate::quick_tools::TOOLS[3],
@@ -69,8 +61,7 @@ const TOOLS: [(ToolCommand, &str, IconName, &str, &str); 14] = [
         ToolCommand::Select(DrawingTool::Gradient),
         "그라데이션",
         IconName::Blend,
-        "F",
-        "그라데이션 (F) · 끌어서 색 연결",
+        "끌어서 색 연결",
     ),
     crate::quick_tools::TOOLS[4],
 ];
@@ -104,7 +95,8 @@ pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {
         })
         .gap(px(3.))
         .children(TOOLS[first..].iter().chain(&TOOLS[..first]).map(
-            |&(command, label, icon, key, help)| {
+            |&(command, label, icon, help)| {
+                let (key, _) = crate::quick_tools::shortcut(command);
                 let selected = match command {
                     ToolCommand::SelectSmudge => wet,
                     ToolCommand::Select(tool) => p.drawing_tool == tool && !wet,
@@ -114,7 +106,7 @@ pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {
                     .command_button(label, EditorCommand::Tool(command), enabled)
                     .selected(selected)
                     .toggled(selected)
-                    .tooltip(help)
+                    .tooltip(crate::quick_tools::tool_hint(command, label, help))
                     .w(px(width))
                     .h(px(if compact { 44. } else { 36. }))
                     .flex_shrink_0()
@@ -152,7 +144,7 @@ pub(super) fn tools(ui: &PanelUi, p: &UiProjection) -> Div {
                                     .text_size(px(10.))
                                     .line_height(px(12.))
                                     .px(px(2.))
-                                    .child(key),
+                                    .child(key.to_string()),
                             ),
                     ),
                     _ => button.label(label),
@@ -355,8 +347,8 @@ fn brush_image(ui: &mut PanelUi, p: &UiProjection) -> Option<Img> {
 fn preset_tile(
     ui: &mut PanelUi,
     p: &UiProjection,
-    id: impl Into<ElementId>,
-    label: &str,
+    label: &'static str,
+    tooltip: impl Into<SharedString>,
     values: BrushPresetValues,
     command: EditorCommand,
     selected: bool,
@@ -364,13 +356,13 @@ fn preset_tile(
     let width = preset_tile_width(ui);
     let compact = ui.narrow_rail || ui.horizontal_rail;
     let image = preset_sample(ui, p, values);
-    ui.command_button(id, command, !busy(p))
+    ui.command_button(label, command, !busy(p))
         .selected(selected)
         .toggled(selected)
         .accessibility_label(label.to_owned())
-        .tooltip(label.to_owned())
+        .tooltip(tooltip.into())
         .w(px(width))
-        .h(px(if compact { 44. } else { 68. }))
+        .h(px(if compact { 44. } else { 56. }))
         .flex_shrink_0()
         .p_0()
         .child(
@@ -383,7 +375,7 @@ fn preset_tile(
                     d.child(
                         div()
                             .w_full()
-                            .h(px(if compact { 36. } else { 38. }))
+                            .h(px(if compact { 36. } else { 32. }))
                             .bg(rgb(0xf4f4f4))
                             .child(image.size_full()),
                     )
@@ -401,104 +393,52 @@ fn preset_tile(
         )
 }
 
-fn brush_mode_choices(ui: &mut PanelUi, p: &UiProjection) -> Div {
-    let wet = p.brush_settings.mode.is_wet();
+fn painting_subtools(ui: &mut PanelUi, p: &UiProjection, custom_selected: bool) -> Div {
     let mut tiles = row()
         .gap(px(4.))
         .when(ui.horizontal_rail, |d| d.flex_nowrap().flex_shrink_0());
-    for (mode, id, label) in [
-        (BrushMode::Coloring, "coloring-brush", "단단한 원형"),
-        (BrushMode::Soft, "soft-brush", "부드러운 원형"),
-        (BrushMode::Smudge, "smudge-brush", "문지르기"),
-        (BrushMode::Blur, "blur-brush", "흐리기"),
-    ] {
-        if mode.is_wet() != wet {
-            continue;
-        }
-        let mut values = BrushPresetValues::from_projection(p);
-        values.settings.mode = mode;
-        values.size_tenths = 160;
-        if !wet {
-            values.settings.legacy_tip = false;
-        }
-        tiles = tiles.child(preset_tile(
-            ui,
-            p,
-            id,
-            label,
-            values,
-            EditorCommand::Tool(ToolCommand::SelectBrushMode(mode)),
-            p.brush_settings.mode == mode,
-        ));
-    }
-    tiles
-}
-
-fn painting_subtools(ui: &mut PanelUi, p: &UiProjection) -> Option<Div> {
-    let mut tiles = row()
-        .gap(px(4.))
-        .when(ui.horizontal_rail, |d| d.flex_nowrap().flex_shrink_0());
-    match p.drawing_tool {
-        DrawingTool::Pencil => {
-            for (template, name) in [
-                (PencilTemplate::Mechanical2H, "2H 샤프펜슬"),
-                (PencilTemplate::Graphite2B, "2B 연필"),
-            ] {
-                let mut values = BrushPresetValues::from_projection(p);
-                values.pencil_template = template;
-                values.settings.legacy_tip = false;
-                values.size_tenths = 120;
-                tiles = tiles.child(preset_tile(
-                    ui,
-                    p,
-                    name,
-                    name,
-                    values,
-                    EditorCommand::Tool(ToolCommand::SelectPencilTemplate(template)),
-                    p.pencil_template == template,
-                ));
-            }
-        }
-        DrawingTool::Brush => return Some(brush_mode_choices(ui, p)),
-        DrawingTool::Pen => {
-            let mut values = BrushPresetValues::from_projection(p);
+    let current = BrushPresetValues::from_projection(p);
+    if p.drawing_tool == DrawingTool::Pencil {
+        for (template, name) in [
+            (PencilTemplate::Mechanical2H, "2H 샤프펜슬"),
+            (PencilTemplate::Graphite2B, "2B 연필"),
+        ] {
+            let mut values = current;
+            values.pencil_template = template;
             values.settings.legacy_tip = false;
             values.size_tenths = 120;
             tiles = tiles.child(preset_tile(
                 ui,
                 p,
-                "잉크 펜",
-                "잉크 펜",
+                name,
+                name,
                 values,
-                EditorCommand::Tool(ToolCommand::SelectInkPen),
-                !p.brush_settings.legacy_tip,
+                EditorCommand::Tool(ToolCommand::SelectPencilTemplate(template)),
+                !custom_selected && p.pencil_template == template,
             ));
         }
-        DrawingTool::Eraser => {
-            for (soft, label) in [(false, "단단한 지우개"), (true, "부드러운 지우개")]
-            {
-                let mut values = BrushPresetValues::from_projection(p);
-                values.settings.legacy_tip = false;
-                values.settings.hardness_u16 = if soft {
-                    BrushSettings::SOFT_ERASER_HARDNESS_U16
-                } else {
-                    u16::MAX
-                };
-                values.size_tenths = 160;
-                tiles = tiles.child(preset_tile(
-                    ui,
-                    p,
-                    label,
-                    label,
-                    values,
-                    EditorCommand::Tool(ToolCommand::SelectEraserTip { soft }),
-                    soft == (p.brush_settings.hardness_u16 < u16::MAX),
-                ));
-            }
-        }
-        _ => return None,
     }
-    Some(tiles)
+    for choice in nyatidraw_editor_ui::brush_library::choices(p.drawing_tool, p.brush_settings.mode)
+    {
+        let values = choice.with_smoothing(p.brush_settings.smoothing);
+        let tooltip = format!(
+            "{} · {}px · {}%  {}",
+            choice.name,
+            values.size_tenths / 10,
+            percent(values.opacity_u16),
+            choice.description
+        );
+        tiles = tiles.child(preset_tile(
+            ui,
+            p,
+            choice.name,
+            tooltip,
+            values,
+            EditorCommand::Tool(ToolCommand::ApplyBrushPreset(values)),
+            !custom_selected && current.settings == values.settings,
+        ));
+    }
+    tiles
 }
 
 fn tool_label(tool: DrawingTool) -> &'static str {
@@ -519,7 +459,6 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
     if p.drawing_tool == DrawingTool::Fill {
         return panel.child(source_choices(ui, p, true));
     }
-    panel = panel.children(painting_subtools(ui, p));
     let current = BrushPresetValues::from_projection(p);
     if !current.valid() {
         return panel.child(tool_label(p.drawing_tool));
@@ -534,6 +473,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
         .find(|preset| Some(preset.name) == ui.view.panels.selected_brush_preset)
         .or_else(|| matching().next())
         .map(|preset| preset.name);
+    panel = panel.child(painting_subtools(ui, p, active_name.is_some()));
     let mut tiles = row()
         .gap(px(4.))
         .when(ui.horizontal_rail, |d| d.flex_nowrap().flex_shrink_0());
@@ -550,7 +490,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
         };
         let name = preset.name;
         let managing = ui.view.panels.managed_preset == Some(name);
-        let command = EditorCommand::Tool(ToolCommand::ApplyBrushPreset(index));
+        let command = EditorCommand::Tool(ToolCommand::ApplyBrushPreset(preset.values));
         let revision = p.revision;
         let tile_width = preset_tile_width(ui);
         let image = preset_sample(ui, p, preset.values);
@@ -565,7 +505,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                         .accessibility_label(name.as_str().to_owned())
                         .tooltip(name.as_str().to_owned())
                         .w_full()
-                        .h(px(if compact { 44. } else { 68. }))
+                        .h(px(if compact { 44. } else { 56. }))
                         .p_0()
                         .selected(active_name == Some(name))
                         .disabled(busy(p) || !ui.view.host.supports_command(&command))
@@ -579,7 +519,7 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
                                     d.child(
                                         div()
                                             .w_full()
-                                            .h(px(if compact { 36. } else { 38. }))
+                                            .h(px(if compact { 36. } else { 32. }))
                                             .bg(rgb(0xf4f4f4))
                                             .child(image.size_full()),
                                     )
@@ -737,7 +677,12 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
             }
         }
     }
-    panel = panel.child(tiles).child(details);
+    if !p.brush_presets.is_empty() {
+        panel = panel.child(tiles);
+    }
+    if managing_list {
+        panel = panel.child(details);
+    }
     let enabled = p.brush_presets_writable
         && !busy(p)
         && p.brush_presets.len() < BRUSH_PRESETS_MAX
@@ -937,6 +882,9 @@ fn property_strip(ui: &mut PanelUi, p: &UiProjection) -> Div {
 
 pub(super) fn properties(ui: &mut PanelUi, p: &UiProjection) -> Div {
     if let Some(transform) = &p.edit.transform {
+        if is_panel_rail(ui) {
+            return panel_rail(ui).child(ui.heading("변형"));
+        }
         return transform_controls(ui, p, transform);
     }
     if is_panel_rail(ui) {
@@ -1089,7 +1037,7 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
     };
     let mut panel = column()
         .when(ui.view.compact_workspace, |d| {
-            d.children(painting_subtools(ui, p))
+            d.child(painting_subtools(ui, p, false))
         })
         .child(
             div()
@@ -1626,53 +1574,37 @@ fn transform_controls(ui: &mut PanelUi, p: &UiProjection, t: &TransformProjectio
             })),
     );
     panel.child(
-        row()
-            .children(
-                [
-                    (
-                        "좌우 반전",
-                        TransformCommand::Preview(AffineTransform {
-                            flip_x: !value.flip_x,
-                            ..value
-                        }),
-                        value.flip_x,
-                        !p.edit.busy,
-                    ),
-                    (
-                        "상하 반전",
-                        TransformCommand::Preview(AffineTransform {
-                            flip_y: !value.flip_y,
-                            ..value
-                        }),
-                        value.flip_y,
-                        !p.edit.busy,
-                    ),
-                ]
-                .map(|(label, cmd, on, enabled)| {
-                    ui.button(
-                        label,
-                        EditorCommand::Edit(EditCommand::FreeTransform(cmd)),
-                        on,
-                        enabled
-                            && !ui.view.panels.has_unapplied_preview()
-                            && ui.view.panels.pending_preview.is_none(),
-                    )
-                }),
-            )
-            .child(
-                compact_button("apply-transform")
-                    .label("변형 적용")
-                    .disabled(!p.edit.can_cancel)
-                    .on_click(
-                        ui.cx
-                            .listener(move |v, _, _, cx| apply_preview(v, epoch, layer, None, cx)),
-                    ),
-            )
-            .child(ui.button(
-                "변형 취소",
-                EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Cancel)),
-                false,
-                p.edit.can_cancel,
-            )),
+        row().children(
+            [
+                (
+                    "좌우 반전",
+                    TransformCommand::Preview(AffineTransform {
+                        flip_x: !value.flip_x,
+                        ..value
+                    }),
+                    value.flip_x,
+                    !p.edit.busy,
+                ),
+                (
+                    "상하 반전",
+                    TransformCommand::Preview(AffineTransform {
+                        flip_y: !value.flip_y,
+                        ..value
+                    }),
+                    value.flip_y,
+                    !p.edit.busy,
+                ),
+            ]
+            .map(|(label, cmd, on, enabled)| {
+                ui.button(
+                    label,
+                    EditorCommand::Edit(EditCommand::FreeTransform(cmd)),
+                    on,
+                    enabled
+                        && !ui.view.panels.has_unapplied_preview()
+                        && ui.view.panels.pending_preview.is_none(),
+                )
+            }),
+        ),
     )
 }

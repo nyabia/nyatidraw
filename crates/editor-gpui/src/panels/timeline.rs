@@ -131,7 +131,7 @@ pub(super) fn animation(ui: &mut PanelUi, p: &UiProjection) -> Div {
             .justify_between()
             .w_full()
             .flex_shrink_0()
-            .bg(rgb(theme::SELECTION_BAR))
+            .bg(rgb(theme::TAB_STRIP))
             .p_1()
             .child(ui.button(
                 "애니메이션 시작",

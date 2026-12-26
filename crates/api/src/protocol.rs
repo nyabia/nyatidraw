@@ -321,6 +321,44 @@ pub struct EditProjection {
     pub color_adjustment: Option<ColorAdjustmentProjection>,
 }
 
+impl EditProjection {
+    #[must_use]
+    pub fn has_preview(&self) -> bool {
+        self.transform.is_some() || self.color_adjustment.is_some()
+    }
+
+    #[must_use]
+    pub fn commit_preview(&self) -> Option<EditCommand> {
+        if let Some(t) = &self.transform {
+            t.can_commit
+                .then_some(EditCommand::FreeTransform(TransformCommand::Commit {
+                    generation: t.generation,
+                }))
+        } else {
+            let a = self.color_adjustment.as_ref()?;
+            a.can_commit.then_some(EditCommand::ColorAdjustment(
+                ColorAdjustmentCommand::Commit {
+                    generation: a.generation,
+                },
+            ))
+        }
+    }
+
+    #[must_use]
+    pub fn cancel_preview(&self) -> Option<EditCommand> {
+        if !self.can_cancel {
+            return None;
+        }
+        if self.transform.is_some() {
+            Some(EditCommand::FreeTransform(TransformCommand::Cancel))
+        } else {
+            self.color_adjustment
+                .as_ref()
+                .map(|_| EditCommand::ColorAdjustment(ColorAdjustmentCommand::Cancel))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DrawingTool {
     /// Viewport navigation only; never moves artwork.
@@ -554,7 +592,7 @@ impl Default for BrushSettings {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolCommand {
     SaveBrushPreset(crate::BrushPresetName),
-    ApplyBrushPreset(u8),
+    ApplyBrushPreset(crate::BrushPresetValues),
     UpdateBrushPreset(u8),
     RenameBrushPreset(u8, crate::BrushPresetName),
     DeleteBrushPreset(u8),
@@ -566,17 +604,11 @@ pub enum ToolCommand {
     /// Selects the remembered wet brush independently of the dry Brush tool.
     SelectSmudge,
     SelectPencilTemplate(PencilTemplate),
-    SelectBrushMode(BrushMode),
     SetBrushBlendMode(LayerBlendMode),
-    SelectInkPen,
-    SelectEraserTip {
-        soft: bool,
+    Cycle {
+        group: crate::ToolGroup,
+        reverse: bool,
     },
-    CycleBrushFamily,
-    /// Enters Smudge, or switches between Smudge and Blur when already selected.
-    CycleSmudgeFamily,
-    CycleSelectionFamily,
-    CycleFillFamily,
     SetSizeTenths(u16),
     /// Applies relative steps to the writer-owned size, avoiding stale UI values.
     AdjustSizeSteps {

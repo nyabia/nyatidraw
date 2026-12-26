@@ -1,10 +1,9 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 
 use nyatidraw_api::{
-    BrushMode, BrushSettings, DockCommand, DockTree, DrawingTool, EditorCommand, EditorEvent,
-    EventEnvelope, HistoryCommand, HistoryEntryProjection, HistoryOperationLabel, LayerCommand,
-    PencilTemplate, Revision, ToolCommand, UiProjection, ViewportCommand, ViewportProjection,
-    WorkspaceProjection,
+    BrushSettings, DockCommand, DockTree, DrawingTool, EditorCommand, EditorEvent, EventEnvelope,
+    HistoryCommand, HistoryEntryProjection, HistoryOperationLabel, LayerCommand, PencilTemplate,
+    Revision, ToolCommand, UiProjection, ViewportCommand, ViewportProjection, WorkspaceProjection,
 };
 use nyatidraw_editor_ui::{
     layout_store::PanelHeights,
@@ -361,15 +360,6 @@ impl WebUiBackend {
         })
     }
 
-    fn active_brush_mode(&self) -> Option<BrushMode> {
-        self.editor
-            .read(|runtime| {
-                (runtime.selected_tool == DrawingTool::Brush)
-                    .then_some(runtime.document.brush_settings().mode)
-            })
-            .flatten()
-    }
-
     fn brush(
         &self,
         change: impl FnOnce(&mut nyatidraw_web_core::BrushSettings),
@@ -384,7 +374,10 @@ impl WebUiBackend {
     #[allow(clippy::too_many_lines)]
     fn tool_command(&self, command: ToolCommand) -> Result<(), String> {
         match command {
-            ToolCommand::ApplyBrushPreset(index) => {
+            ToolCommand::ApplyBrushPreset(value) => {
+                if !value.valid() {
+                    return Err("프리셋 설정을 확인하세요.".into());
+                }
                 if self
                     .editor
                     .read(|r| r.document.color_adjustment_projection().is_some())
@@ -403,13 +396,6 @@ impl WebUiBackend {
                 {
                     return Err("변형을 확정하거나 취소한 뒤 프리셋을 적용하세요.".into());
                 }
-                let value = self
-                    .preferences
-                    .borrow()
-                    .brush_presets
-                    .get(usize::from(index))
-                    .ok_or("프리셋이 없습니다.")?
-                    .values;
                 let tool = match value.tool {
                     DrawingTool::Pencil if value.pencil_template == PencilTemplate::Graphite2B => {
                         WebTool::Pencil2B
@@ -482,99 +468,18 @@ impl WebUiBackend {
             ToolCommand::SetBrushBlendMode(mode) => self
                 .editor
                 .try_preferences(|document| document.set_brush_blend_mode(mode)),
-            ToolCommand::SelectBrushMode(mode) => {
-                if self
-                    .active_brush_mode()
-                    .is_none_or(|active| active.is_wet() != mode.is_wet())
-                {
-                    return Err("모드에 맞는 브러시 또는 문지르기 도구를 먼저 선택하세요.".into());
-                }
-                self.brush(|s| {
-                    s.mode = mode;
-                    if !mode.is_wet() {
-                        s.legacy_tip = false;
-                    }
-                })
-            }
-            ToolCommand::SelectInkPen => {
-                if self.editor.read(|runtime| runtime.selected_tool) != Some(DrawingTool::Pen) {
-                    return Err("펜을 먼저 선택하세요.".into());
-                }
-                self.brush(|s| {
-                    if s.legacy_tip {
-                        s.legacy_tip = false;
-                        s.opacity_pressure = true;
-                        if s.hardness >= 1.0 {
-                            s.hardness =
-                                nyatidraw_web_core::BrushSettings::for_tool(WebTool::Pen).hardness;
-                        }
-                    }
-                })
-            }
-            ToolCommand::SelectEraserTip { soft } => {
-                if self.editor.read(|runtime| runtime.selected_tool) != Some(DrawingTool::Eraser) {
-                    return Err("지우개를 먼저 선택하세요.".into());
-                }
-                self.brush(|s| {
-                    s.legacy_tip = false;
-                    if !soft {
-                        s.hardness = 1.0;
-                    } else if s.hardness >= 1.0 {
-                        s.hardness = f32::from(BrushSettings::SOFT_ERASER_HARDNESS_U16)
-                            / f32::from(u16::MAX);
-                    }
-                })
-            }
-            ToolCommand::CycleBrushFamily => {
-                let tool = self
+            ToolCommand::Cycle { group, reverse } => {
+                let next = self
                     .editor
-                    .read(|runtime| runtime.selected_tool)
-                    .unwrap_or(DrawingTool::Pencil);
-                self.select_tool(match tool {
-                    DrawingTool::Pencil => DrawingTool::Pen,
-                    DrawingTool::Pen => DrawingTool::Brush,
-                    DrawingTool::Brush
-                        if self.active_brush_mode().is_some_and(BrushMode::is_wet) =>
-                    {
-                        DrawingTool::Brush
-                    }
-                    _ => DrawingTool::Pencil,
-                })
-            }
-            ToolCommand::CycleSmudgeFamily => {
-                let mode = if self.active_brush_mode() == Some(BrushMode::Smudge) {
-                    BrushMode::Blur
-                } else {
-                    BrushMode::Smudge
-                };
-                self.switch_tool(DrawingTool::Brush, Some(WebTool::Smudge), |settings| {
-                    settings.mode = mode;
-                })
-            }
-            ToolCommand::CycleSelectionFamily => {
-                let tool = self
-                    .editor
-                    .read(|runtime| runtime.selected_tool)
-                    .unwrap_or(DrawingTool::Move);
-                self.select_tool(match tool {
-                    DrawingTool::MoveArtwork => DrawingTool::Move,
-                    DrawingTool::Move => DrawingTool::MoveSelection,
-                    DrawingTool::MoveSelection => DrawingTool::Wand,
-                    DrawingTool::Wand => DrawingTool::Lasso,
-                    DrawingTool::Lasso => DrawingTool::RectangleSelection,
-                    _ => DrawingTool::MoveArtwork,
-                })
-            }
-            ToolCommand::CycleFillFamily => {
-                let tool = self
-                    .editor
-                    .read(|runtime| runtime.selected_tool)
-                    .unwrap_or(DrawingTool::Fill);
-                self.select_tool(if tool == DrawingTool::Fill {
-                    DrawingTool::Gradient
-                } else {
-                    DrawingTool::Fill
-                })
+                    .read(|runtime| {
+                        group.step(
+                            runtime.selected_tool,
+                            runtime.document.brush_settings().mode.is_wet(),
+                            reverse,
+                        )
+                    })
+                    .ok_or("그림을 준비하는 중입니다.")?;
+                self.tool_command(next)
             }
             ToolCommand::SetSizeMinimumU16(value) => self.brush(|s| s.size_minimum_u16 = value),
             ToolCommand::SetOpacityMinimumU16(value) => {

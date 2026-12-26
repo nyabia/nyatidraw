@@ -448,8 +448,8 @@ pub fn paste_image(file: &JsValue, on_canvas: bool) -> bool {
 }
 
 #[wasm_bindgen]
-pub fn canvas_key(key: String, modifiers: u8, repeat: bool) -> bool {
-    use gpui_kit::{Focusable, KeyDownEvent, Keystroke, Modifiers, PlatformInput};
+pub fn canvas_key(key: String, modifiers: u8, repeat: bool, released: bool) -> bool {
+    use gpui_kit::{Focusable, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, PlatformInput};
     EDITOR.with_borrow(|editor| {
         let Some(WebSession {
             host,
@@ -460,7 +460,7 @@ pub fn canvas_key(key: String, modifiers: u8, repeat: bool) -> bool {
         else {
             return false;
         };
-        if host.editor.busy() || host.editor.modal().is_some() {
+        if !released && (host.editor.busy() || host.editor.modal().is_some()) {
             return false;
         }
         APPLICATION.with_borrow(|app| {
@@ -468,7 +468,9 @@ pub fn canvas_key(key: String, modifiers: u8, repeat: bool) -> bool {
                 app.update(|cx| {
                     handle
                         .update(cx, |_, window, cx| {
-                            window.focus(&view.read(cx).focus_handle(cx), cx);
+                            if !released {
+                                window.focus(&view.read(cx).focus_handle(cx), cx);
+                            }
                             let key = Keystroke {
                                 key,
                                 modifiers: Modifiers {
@@ -480,14 +482,16 @@ pub fn canvas_key(key: String, modifiers: u8, repeat: bool) -> bool {
                                 },
                                 ..Default::default()
                             };
-                            let result = window.dispatch_event(
+                            let input = if released {
+                                PlatformInput::KeyUp(KeyUpEvent { keystroke: key })
+                            } else {
                                 PlatformInput::KeyDown(KeyDownEvent {
                                     keystroke: key,
                                     is_held: repeat,
                                     prefer_character_input: false,
-                                }),
-                                cx,
-                            );
+                                })
+                            };
+                            let result = window.dispatch_event(input, cx);
                             !result.propagate || result.default_prevented
                         })
                         .unwrap_or(false)

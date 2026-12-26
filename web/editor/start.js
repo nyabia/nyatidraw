@@ -57,16 +57,18 @@ try {
     event.stopPropagation();
     if (!canvasDialog.open && !event.repeat) browser_action("save");
   }, { capture: true });
-  document.addEventListener("keydown", event => {
+  function forwardCanvasKey(event) {
     if (event.target.id !== "drawing-canvas" || event.isComposing || event.code === "Space") return;
     const modifiers = Number(event.ctrlKey) | Number(event.shiftKey) << 1 |
       Number(event.altKey) << 2 | Number(event.metaKey) << 3;
     const key = /^Key[A-Z]$/.test(event.code) ? event.code.slice(3).toLowerCase() : event.key.toLowerCase();
-    if (canvas_key(key, modifiers, event.repeat)) {
+    if (canvas_key(key, modifiers, event.repeat, event.type === "keyup")) {
       event.preventDefault();
       event.stopPropagation();
     }
-  });
+  }
+  document.addEventListener("keydown", forwardCanvasKey);
+  document.addEventListener("keyup", forwardCanvasKey);
   document.body.addEventListener("click", event => {
     const button = event.target.closest("button[data-action]");
     if (!button || button.disabled) return;

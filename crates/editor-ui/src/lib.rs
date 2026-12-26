@@ -1,3 +1,4 @@
+pub mod brush_library;
 pub mod brush_preview;
 pub mod canvas_size;
 pub mod layout_codec;
@@ -6,6 +7,7 @@ mod mask_preview;
 pub mod palette;
 pub mod picker_loupe;
 pub mod preview;
+pub mod tool_shortcuts;
 pub mod workspace_appearance;
 pub use palette::PalettePins;
 

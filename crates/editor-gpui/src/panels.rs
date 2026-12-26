@@ -17,7 +17,9 @@ use crate::{
 };
 
 mod adjustment;
-pub(crate) use adjustment::{AdjustmentMode, adjustment_overlay, apply_adjustment};
+pub(crate) use adjustment::AdjustmentMode;
+mod edit_overlay;
+pub(crate) use edit_overlay::edit_overlay;
 mod artwork;
 mod colors;
 mod layers;
@@ -175,6 +177,9 @@ pub(crate) fn reconcile_preview(view: &mut EditorView, cx: &mut Context<EditorVi
     } else {
         None
     };
+    if session.is_none() && !p.edit.has_selection {
+        view.panels.overlay = Default::default();
+    }
     if view.panels.preview_session != session {
         view.panels.preview_session = session;
         view.panels.pending_preview = None;
@@ -263,6 +268,29 @@ pub(crate) fn reconcile_preview(view: &mut EditorView, cx: &mut Context<EditorVi
     }
 }
 
+pub(crate) fn finish_edit(
+    view: &mut EditorView,
+    window: &mut Window,
+    cx: &mut Context<EditorView>,
+) {
+    let correction = view
+        .projection
+        .edit
+        .color_adjustment
+        .as_ref()
+        .map(|a| a.target);
+    apply_preview(
+        view,
+        view.epoch,
+        view.projection.active_layer,
+        correction,
+        cx,
+    );
+    if !view.panels.has_unapplied_preview() {
+        window.focus(&view.focus, cx);
+    }
+}
+
 fn apply_preview(
     view: &mut EditorView,
     epoch: u64,
@@ -316,25 +344,8 @@ fn apply_preview(
         return;
     }
     let p = view.host.snapshot();
-    let command = if let Some(t) = &p.edit.transform {
-        t.can_commit
-            .then_some(EditorCommand::Edit(EditCommand::FreeTransform(
-                TransformCommand::Commit {
-                    generation: t.generation,
-                },
-            )))
-    } else if let Some(a) = &p.edit.color_adjustment {
-        a.can_commit
-            .then_some(EditorCommand::Edit(EditCommand::ColorAdjustment(
-                ColorAdjustmentCommand::Commit {
-                    generation: a.generation,
-                },
-            )))
-    } else {
-        None
-    };
-    if let Some(command) = command {
-        view.send_at(p.revision, command, cx);
+    if let Some(command) = p.edit.commit_preview() {
+        view.send_at(p.revision, EditorCommand::Edit(command), cx);
     }
 }
 
@@ -361,9 +372,7 @@ pub(crate) struct PanelState {
     managed_preset: Option<BrushPresetName>,
     selected_brush_preset: Option<BrushPresetName>,
     pub(crate) adjustment_mode: AdjustmentMode,
-    adjustment_position: Option<Point<Pixels>>,
-    adjustment_drag: Option<Point<Pixels>>,
-    adjustment_folded: bool,
+    overlay: edit_overlay::EditOverlay,
     pending_preview: Option<PendingPreview>,
     preview_session: Option<PreviewSession>,
     failed_preview: bool,
@@ -422,6 +431,12 @@ impl PanelState {
     pub(crate) fn cancel_reference_contact(&mut self) -> bool {
         self.reference.cancel_contact()
     }
+    pub(super) fn preview_field_focused(&self, window: &Window, cx: &App) -> bool {
+        self.fields
+            .values()
+            .any(|field| field.preview && field.state.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     pub(crate) fn has_unapplied_preview(&self) -> bool {
         self.fields
             .values()
@@ -781,16 +796,15 @@ impl PanelUi<'_, '_> {
         );
         let slider = crate::touch_regions::pen_control(slider, self.view.host.pen_scroll());
         let track = control.track(slider, enabled);
-        let track = match control.binding {
-            EditorCommand::Edit(EditCommand::ColorAdjustment(
-                ColorAdjustmentCommand::BeginLayer(target),
-            )) => track.on_key_down(self.cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "enter" && !event.is_held {
-                    apply_adjustment(view, target, cx);
-                    cx.stop_propagation();
-                }
-            })),
-            _ => track,
+        let track = if matches!(
+            control.binding,
+            EditorCommand::Edit(EditCommand::ColorAdjustment(_))
+        ) {
+            track.on_key_down(self.cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                view.edit_preview_key(event, window, cx);
+            }))
+        } else {
+            track
         };
         if inline {
             return row().flex_nowrap().child(track.flex_1()).child(display);
@@ -841,7 +855,6 @@ impl PanelUi<'_, '_> {
                     .default_value(value.clone())
             });
             let commit: FieldCommit = std::rc::Rc::new(commit);
-            let on_commit = commit.clone();
             let subscription = self.cx.subscribe_in(
                 &state,
                 self.window,
@@ -871,21 +884,19 @@ impl PanelUi<'_, '_> {
                             cx.notify();
                         }
                     }
-                    let enter = matches!(event, InputEvent::PressEnter { .. });
-                    if enter || (commit_on_blur && field.dirty && matches!(event, InputEvent::Blur))
-                    {
-                        let text = input.read(cx).value();
-                        let error = on_commit(view, text.as_str(), cx).err().map(str::to_owned);
-                        let ok = error.is_none() && view.notice.is_none();
-                        if ok && let Some(field) = view.panels.fields.get_mut(label) {
-                            field.authority.clear();
-                            field.dirty = false;
+                    match event {
+                        InputEvent::PressEnter { .. } if field.preview => {
+                            finish_edit(view, window, cx)
                         }
-                        if enter && ok {
-                            window.focus(&view.focus, cx);
+                        InputEvent::PressEnter { .. } => {
+                            if commit_field(view, label, cx) {
+                                window.focus(&view.focus, cx);
+                            }
                         }
-                        view.panels.input_error = error;
-                        cx.notify();
+                        InputEvent::Blur if commit_on_blur && field.dirty => {
+                            commit_field(view, label, cx);
+                        }
+                        _ => {}
                     }
                 },
             );
@@ -1098,7 +1109,18 @@ fn history(ui: &PanelUi, p: &UiProjection) -> Div {
             IconName::Redo2,
         ),
     ] {
-        let button = ui.command_button(id, EditorCommand::History(command), !busy(p));
+        let button =
+            if command == HistoryCommand::Undo && p.edit.has_preview() {
+                let item = crate::commands::Command::Undo.resolve(ui.view);
+                compact_ghost_button(id)
+                    .disabled(!item.enabled)
+                    .tooltip(format!("{} (Z)", item.label))
+                    .on_click(ui.cx.listener(|v, _, w, cx| {
+                        v.run_command(crate::commands::Command::Undo, w, cx)
+                    }))
+            } else {
+                ui.command_button(id, EditorCommand::History(command), !busy(p))
+            };
         controls = controls.child(if rail {
             panel_icon_button(button, label, glyph)
         } else {

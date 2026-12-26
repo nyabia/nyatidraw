@@ -219,6 +219,7 @@ pub struct EditorView {
     pub(crate) panels: panels::PanelState,
     palette: nyatidraw_editor_ui::palette::Palette,
     focus: FocusHandle,
+    tool_shortcuts: nyatidraw_editor_ui::tool_shortcuts::ToolShortcuts,
     wheel: color_wheel::Wheel,
     outlink_port: Option<outlink::PortField>,
     epoch: u64,
@@ -246,6 +247,8 @@ impl EditorView {
         gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, Some(window), cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        cx.observe_window_activation(window, |view, _, _| view.tool_shortcuts.clear())
+            .detach();
         Self {
             projection: Rc::new(UiProjection::empty()),
             wheel: color_wheel::Wheel::new(cx),
@@ -267,6 +270,7 @@ impl EditorView {
             host,
             panels: Default::default(),
             focus,
+            tool_shortcuts: Default::default(),
             settings: None,
             menu: None,
             timeline: None,
@@ -324,10 +328,7 @@ impl EditorView {
                 ToolCommand::Select(_)
                     | ToolCommand::SelectSmudge
                     | ToolCommand::SelectPencilTemplate(_)
-                    | ToolCommand::CycleBrushFamily
-                    | ToolCommand::CycleSmudgeFamily
-                    | ToolCommand::CycleSelectionFamily
-                    | ToolCommand::CycleFillFamily
+                    | ToolCommand::Cycle { .. }
                     | ToolCommand::ApplyBrushPreset(_)
             )
         );
@@ -387,23 +388,6 @@ impl EditorView {
         }
     }
 
-    fn command_button(
-        &self,
-        label: &'static str,
-        command: EditorCommand,
-        enabled: bool,
-        cx: &Context<Self>,
-    ) -> Button {
-        let enabled = enabled && self.host.supports_command(&command);
-        let base = self.projection.revision;
-        action_control(label, enabled).when(enabled, |el| {
-            el.on_click(cx.listener(move |view, _, window, cx| {
-                window.focus(&view.focus, cx);
-                view.send_at(base, command.clone(), cx);
-            }))
-        })
-    }
-
     fn toolbar(
         &mut self,
         kind: PanelKind,
@@ -423,7 +407,7 @@ impl EditorView {
             .when(vertical, |d| d.flex_col().flex_nowrap().w_full());
         bar = match kind {
             PanelKind::CanvasActions => bar
-                .children([ClearLayer, Transform, Cancel].map(|cmd| self.ribbon_command(cmd, cx)))
+                .children([ClearLayer, Transform].map(|cmd| self.ribbon_command(cmd, cx)))
                 .child(self.menu_trigger(Group::MoreEdit, window, cx)),
             PanelKind::Viewport => bar
                 .child(self.ribbon_command(Fit, cx))
@@ -606,6 +590,33 @@ impl EditorView {
             && commands::Command::Paste.resolve(self).enabled
     }
 
+    fn edit_preview_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = e.keystroke.modifiers;
+        if !self.projection.edit.has_preview() || mods.alt {
+            return false;
+        }
+        match e.keystroke.key.as_str() {
+            "enter" | "escape" if !mods.platform && !mods.control => {
+                if !e.is_held {
+                    panels::finish_edit(self, window, cx);
+                }
+            }
+            "z" => {
+                if !e.is_held && !mods.shift {
+                    self.run_command(commands::Command::Undo, window, cx);
+                }
+            }
+            _ => return false,
+        }
+        cx.stop_propagation();
+        true
+    }
+
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.outlink_locked() {
             cx.stop_propagation();
@@ -650,21 +661,6 @@ impl EditorView {
             cx.stop_propagation();
             return;
         }
-        if let Some(adjustment) = self.projection.edit.color_adjustment.as_ref() {
-            match key {
-                "escape" if !e.is_held => self.run_command(commands::Command::Cancel, window, cx),
-                "enter" => {
-                    // A single-line field lets Enter bubble. Consume it before the
-                    // browser turns the same press into a second line-break event.
-                    if !e.is_held && self.focus.is_focused(window) {
-                        panels::apply_adjustment(self, adjustment.target, cx);
-                    }
-                }
-                _ => return,
-            }
-            cx.stop_propagation();
-            return;
-        }
         if self.compact_workspace
             && self.compact_page != compact_workspace::Page::Canvas
             && key == "escape"
@@ -673,6 +669,12 @@ impl EditorView {
             window.focus(&self.focus, cx);
             cx.notify();
             cx.stop_propagation();
+            return;
+        }
+        if self.artwork_has_focus(window) && self.edit_preview_key(e, window, cx) {
+            return;
+        }
+        if self.projection.edit.color_adjustment.is_some() {
             return;
         }
         let paste = key == "v"
@@ -694,17 +696,25 @@ impl EditorView {
         }
         let ctrl = e.keystroke.modifiers.control || paste;
         let shift = e.keystroke.modifiers.shift;
-        let command = match (ctrl, key) {
-            (false, "enter") if !e.is_held && !self.panels.preview_not_ready() => {
-                let Some(transform) = self.host.snapshot().edit.transform.filter(|t| t.can_commit)
-                else {
+        if !ctrl && let [letter] = key.as_bytes() {
+            use nyatidraw_editor_ui::tool_shortcuts::KeyAction;
+            match self.tool_shortcuts.press(*letter, shift, e.is_held) {
+                KeyAction::Pass => {}
+                action => {
+                    if let KeyAction::Select(command) = action {
+                        self.send(EditorCommand::Tool(command), cx);
+                    }
+                    cx.stop_propagation();
                     return;
-                };
-                EditorCommand::Edit(EditCommand::FreeTransform(TransformCommand::Commit {
-                    generation: transform.generation,
-                }))
+                }
             }
-            (false, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "f6") => {
+        }
+        let command = match (ctrl, key) {
+            (_, "z") if e.is_held => {
+                cx.stop_propagation();
+                return;
+            }
+            (false, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "f6") if !e.is_held => {
                 let kind = match key {
                     "1" | "f6" => PanelKind::Canvas,
                     "2" => PanelKind::Tools,
@@ -732,21 +742,6 @@ impl EditorView {
             (true, "c") => EditorCommand::Edit(EditCommand::CopySelection),
             (true, "x") => EditorCommand::Edit(EditCommand::CutSelection),
             (true, "v") => EditorCommand::Edit(EditCommand::PasteSelection),
-            (false, "b" | "r") if key == "b" || !shift => {
-                if e.is_held {
-                    cx.stop_propagation();
-                    return;
-                }
-                EditorCommand::Tool(if key == "b" {
-                    ToolCommand::CycleBrushFamily
-                } else {
-                    ToolCommand::CycleSmudgeFamily
-                })
-            }
-            (false, "g") => EditorCommand::Tool(ToolCommand::CycleSelectionFamily),
-            (false, "f") => EditorCommand::Tool(ToolCommand::CycleFillFamily),
-            (false, "c") => EditorCommand::Tool(ToolCommand::Select(DrawingTool::Eyedropper)),
-            (false, "e") => EditorCommand::Tool(ToolCommand::Select(DrawingTool::Eraser)),
             (false, "x") => EditorCommand::Tool(ToolCommand::SwapColors),
             (false, "[" | "]") => EditorCommand::Tool(ToolCommand::AdjustSizeSteps {
                 tool: self.host.snapshot().drawing_tool,
@@ -809,6 +804,7 @@ impl Render for EditorView {
             self.host.pen_scroll().invalidate_contact();
             self.epoch = epoch;
             self.panels.reset_document(window, cx);
+            self.tool_shortcuts.clear();
             self.wheel.cancel();
             self.page = None;
             self.menu = None;
@@ -854,7 +850,20 @@ impl Render for EditorView {
         let mut root = div()
             .id("editor")
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| {
+                if matches!(e.keystroke.key.as_str(), "enter" | "escape" | "z")
+                    && !view.blocking_overlay()
+                    && view.panels.preview_field_focused(window, cx)
+                {
+                    view.edit_preview_key(e, window, cx);
+                }
+            }))
             .on_key_down(cx.listener(Self::key))
+            .on_key_up(cx.listener(|view, e: &KeyUpEvent, _, _| {
+                if let [key] = e.keystroke.key.as_bytes() {
+                    view.tool_shortcuts.release(*key);
+                }
+            }))
             .on_drop(
                 cx.listener(|view, drag: &dock::SplitDrag, _, cx| view.finish_resize(drag, cx)),
             )
@@ -914,12 +923,12 @@ impl Render for EditorView {
             self.host
                 .present_canvas_dialog(self.browser_canvas_dialog());
         }
-        if let Some(adjustment) = state.edit.color_adjustment.as_ref()
+        if (state.edit.has_preview() || state.edit.has_selection)
             && self.canvas_drawn
             && self.settings.is_none()
             && self.page.is_none()
         {
-            root = root.child(panels::adjustment_overlay(self, adjustment, window, cx));
+            root = root.child(panels::edit_overlay(self, window, cx));
         }
         if let Some(dialog) = self.page_dialog(window, cx) {
             root = root.child(self.pen_overlay(dialog));

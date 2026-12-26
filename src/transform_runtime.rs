@@ -49,6 +49,10 @@ pub(super) fn selected_tool(
             drawing.is_smudge().then_some(drawing.brush_settings.mode),
         ),
     };
+    let command = match command {
+        ToolCommand::Cycle { group, reverse } => group.step(current, wet_mode.is_some(), reverse),
+        other => other,
+    };
     let tool = match command {
         ToolCommand::Select(tool) => tool,
         ToolCommand::SelectSmudge => {
@@ -57,35 +61,6 @@ pub(super) fn selected_tool(
         }
         ToolCommand::SelectPencilTemplate(template) => {
             return Some(ToolSelection::Pencil(template));
-        }
-        ToolCommand::CycleBrushFamily => match current {
-            DrawingTool::Pencil => DrawingTool::Pen,
-            DrawingTool::Pen => DrawingTool::Brush,
-            DrawingTool::Brush if wet_mode.is_some() => DrawingTool::Brush,
-            _ => DrawingTool::Pencil,
-        },
-        ToolCommand::CycleSmudgeFamily => {
-            let mode = if wet_mode == Some(BrushMode::Smudge) {
-                BrushMode::Blur
-            } else {
-                BrushMode::Smudge
-            };
-            return Some(ToolSelection::Smudge(mode));
-        }
-        ToolCommand::CycleSelectionFamily => match current {
-            DrawingTool::MoveArtwork => DrawingTool::Move,
-            DrawingTool::Move => DrawingTool::MoveSelection,
-            DrawingTool::MoveSelection => DrawingTool::Wand,
-            DrawingTool::Wand => DrawingTool::Lasso,
-            DrawingTool::Lasso => DrawingTool::RectangleSelection,
-            _ => DrawingTool::MoveArtwork,
-        },
-        ToolCommand::CycleFillFamily => {
-            if current == DrawingTool::Fill {
-                DrawingTool::Gradient
-            } else {
-                DrawingTool::Fill
-            }
         }
         _ => return None,
     };
@@ -151,8 +126,7 @@ impl ActiveCanvas {
         }
         let active = self.stroke.transform_projection.is_some();
         if command == TransformCommand::Cancel && self.transform_active() {
-            // A dispatched commit is already durable work; Escape cannot turn
-            // it into a cancellation or clear the selection behind its back.
+            // A dispatched commit is already durable work. Ignore late cancellation.
             if self.artwork_job.as_ref().is_some_and(|job| {
                 matches!(
                     job.transform,
@@ -339,8 +313,7 @@ impl ActiveCanvas {
         let pending_tool = self.stroke.pending_tool;
         match self.enqueue_free_transform(command.clone()) {
             Ok(_) => {
-                // Internal Cancel must retain a tool transition; explicit Esc
-                // clears it before reaching this flush.
+                // Internal cancellation must retain the requested tool transition.
                 self.stroke.pending_tool = pending_tool;
                 if !matches!(
                     command,

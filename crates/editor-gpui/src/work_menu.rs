@@ -62,7 +62,7 @@ impl Group {
             Self::Edit => &[
                 &[Undo, Redo],
                 &[Cut, Copy, Paste],
-                &[ClearLayer, Transform, Cancel, Canvas],
+                &[ClearLayer, Transform, Canvas],
                 &[Swap],
             ],
             Self::Selection => &[

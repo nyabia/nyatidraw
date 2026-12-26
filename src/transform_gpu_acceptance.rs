@@ -1,6 +1,6 @@
 //! Actual adapter/actor acceptance, excluded from ordinary headless test runs.
 use super::*;
-use nyatidraw_api::{AffineTransform, HistoryCommand, TransformCommand};
+use nyatidraw_api::{AffineTransform, HistoryCommand, ToolGroup, TransformCommand};
 use nyatidraw_paint_cpu::{EditLimits, transform_selection_affine};
 use std::time::Duration;
 
@@ -250,17 +250,20 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
             1.0,
         )
         .unwrap();
-    for tool in [
-        DrawingTool::MoveSelection,
-        DrawingTool::Wand,
-        DrawingTool::Lasso,
-        DrawingTool::RectangleSelection,
-        DrawingTool::MoveArtwork,
-        DrawingTool::Move,
+    for (group, tool) in [
+        (ToolGroup::Move, DrawingTool::MoveSelection),
+        (ToolGroup::Select, DrawingTool::Wand),
+        (ToolGroup::Select, DrawingTool::Lasso),
+        (ToolGroup::Select, DrawingTool::RectangleSelection),
+        (ToolGroup::Move, DrawingTool::MoveArtwork),
+        (ToolGroup::Move, DrawingTool::Move),
     ] {
         canvas
             .apply_editor_command(
-                EditorCommand::Tool(ToolCommand::CycleSelectionFamily),
+                EditorCommand::Tool(ToolCommand::Cycle {
+                    group,
+                    reverse: false,
+                }),
                 VIEW[0],
                 VIEW[1],
                 1.0,
@@ -484,7 +487,10 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
     canvas.stroke.pending_transform = Some(chosen);
     canvas
         .apply_editor_command(
-            EditorCommand::Tool(ToolCommand::CycleBrushFamily),
+            EditorCommand::Tool(ToolCommand::Cycle {
+                group: ToolGroup::Draw,
+                reverse: false,
+            }),
             VIEW[0],
             VIEW[1],
             1.0,
@@ -498,7 +504,10 @@ fn actor_preview_cancel_commit_matches_gpu_and_durable_artwork() {
     // Repeated family intent uses one latest target, without queuing commits.
     canvas
         .apply_editor_command(
-            EditorCommand::Tool(ToolCommand::CycleBrushFamily),
+            EditorCommand::Tool(ToolCommand::Cycle {
+                group: ToolGroup::Draw,
+                reverse: false,
+            }),
             VIEW[0],
             VIEW[1],
             1.0,

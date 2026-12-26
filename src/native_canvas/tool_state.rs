@@ -411,6 +411,10 @@ mod tests {
     #[test]
     fn wet_switching_and_presets_preserve_dry_brush_parameters() {
         use nyatidraw_api::{BrushMode, ToolCommand};
+        let brush = |reverse| ToolCommand::Cycle {
+            group: nyatidraw_api::ToolGroup::Draw,
+            reverse,
+        };
 
         let mut drawing = DrawingConfig::from_projection(&nyatidraw_api::UiProjection::empty());
         let select = |drawing: &mut DrawingConfig, command| {
@@ -424,17 +428,17 @@ mod tests {
         drawing.brush_settings.smoothing = 37;
         let dry = drawing.brush_preset_values();
 
-        select(&mut drawing, ToolCommand::CycleSmudgeFamily);
+        select(&mut drawing, brush(false));
         assert_eq!(drawing.brush_settings.mode, BrushMode::Smudge);
         drawing.size_tenths = 404;
         drawing.opacity_u16 = 20_000;
-        select(&mut drawing, ToolCommand::CycleSmudgeFamily);
+        drawing.brush_settings.mode = BrushMode::Blur;
         let wet = drawing.brush_preset_values();
         assert_eq!(wet.settings.mode, BrushMode::Blur);
 
         let mut restored = decode(&encode(drawing)).unwrap();
         assert_eq!(restored.brush_preset_values(), wet);
-        select(&mut restored, ToolCommand::CycleBrushFamily);
+        select(&mut restored, brush(true));
         assert_eq!(restored.brush_preset_values(), dry);
         select(&mut restored, ToolCommand::SelectSmudge);
         assert_eq!(restored.brush_preset_values(), wet);
@@ -442,8 +446,33 @@ mod tests {
         assert_eq!(restored.brush_preset_values(), dry);
         restored.apply_brush_preset(wet);
         assert_eq!(restored.brush_preset_values(), wet);
-        select(&mut restored, ToolCommand::CycleBrushFamily);
+        select(&mut restored, brush(true));
         assert_eq!(restored.brush_preset_values(), dry);
+    }
+
+    #[test]
+    fn restored_built_in_brushes_replay_the_same_tip_strength_and_pressure_response() {
+        use nyatidraw_api::BrushMode;
+        let mut drawing = DrawingConfig::from_projection(&nyatidraw_api::UiProjection::empty());
+        for (tool, mode) in [
+            (DrawingTool::Pen, BrushMode::Soft),
+            (DrawingTool::Brush, BrushMode::Coloring),
+            (DrawingTool::Brush, BrushMode::Smudge),
+            (DrawingTool::Eraser, BrushMode::Soft),
+        ] {
+            for choice in nyatidraw_editor_ui::brush_library::choices(tool, mode) {
+                let values = choice.with_smoothing(37);
+                assert!(values.valid(), "{}", choice.name);
+                drawing.apply_brush_preset(values);
+                let restored = decode(&encode(drawing)).unwrap();
+                assert!(
+                    restored.brush_preset_values().matches(values),
+                    "{}",
+                    choice.name
+                );
+                assert_eq!(restored.preset(), drawing.preset(), "{}", choice.name);
+            }
+        }
     }
 
     #[test]

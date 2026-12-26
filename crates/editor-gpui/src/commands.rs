@@ -21,7 +21,6 @@ pub(super) enum Command {
     Paste,
     ClearLayer,
     Transform,
-    Cancel,
     Canvas,
     SelectAll,
     Invert,
@@ -91,7 +90,6 @@ impl Command {
             Paste => ("붙여넣기", IconName::ClipboardPaste, "Ctrl V"),
             ClearLayer => ("레이어 비우기", IconName::SquareX, ""),
             Transform => ("변형", IconName::Scaling, ""),
-            Cancel => ("취소", IconName::X, "Esc"),
             Canvas => ("캔버스 설정", IconName::Frame, ""),
             SelectAll => ("전체 선택", IconName::SquareDashed, "Ctrl A"),
             Invert => ("선택 반전", IconName::Contrast, "Ctrl Shift I"),
@@ -164,6 +162,7 @@ impl Command {
             Export => (File(FileAction::ExportPng), !busy),
             ExportSized => (Target::Sized, idle),
             Sheet => (File(FileAction::ExportSpriteSheet), !busy),
+            Undo if edit.has_preview() => (Dispatch(Edit(edit.cancel_preview()?)), true),
             Undo => (Dispatch(History(HistoryCommand::Undo)), idle),
             Redo => (Dispatch(History(HistoryCommand::Redo)), idle),
             Copy => (Dispatch(Edit(EditCommand::CopySelection)), selected),
@@ -173,14 +172,6 @@ impl Command {
             Transform => (
                 Dispatch(Edit(EditCommand::FreeTransform(TransformCommand::Begin))),
                 nyatidraw_editor_ui::can_begin_transform(p),
-            ),
-            Cancel => (
-                Dispatch(if edit.color_adjustment.is_some() {
-                    Edit(EditCommand::ColorAdjustment(ColorAdjustmentCommand::Cancel))
-                } else {
-                    EditorCommand::Tool(ToolCommand::CancelGesture)
-                }),
-                edit.can_cancel || (idle && edit.has_selection),
             ),
             Canvas => (Target::Canvas, idle),
             SelectAll => (Dispatch(Edit(EditCommand::SelectAll)), idle),
@@ -265,6 +256,11 @@ impl Command {
 
     pub(super) fn resolve(self, view: &EditorView) -> Action {
         let (label, icon, shortcut) = self.description(view.projection.animation.playing);
+        let label = match self {
+            Self::Undo if view.projection.edit.transform.is_some() => "변형 되돌리기",
+            Self::Undo if view.projection.edit.color_adjustment.is_some() => "보정 되돌리기",
+            _ => label,
+        };
         let target = self.target(view);
         let enabled = target.is_some();
         let p = &view.projection;

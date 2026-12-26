@@ -58,17 +58,11 @@ impl EditorView {
             bar = bar.child(self.protect_panel_touch(kind, button));
         }
         if self.host.panel_visible("toolbar") {
-            let history = &self.projection.history;
             bar = bar.child(
-                self.command_button(
-                    "실행 취소",
-                    EditorCommand::History(HistoryCommand::Undo),
-                    history.entries.len() > 1 || history.has_older_entries,
-                    cx,
-                )
-                .min_h(px(44.))
-                .min_w(px(44.))
-                .px_1(),
+                self.ribbon_command(commands::Command::Undo, cx)
+                    .min_h(px(44.))
+                    .min_w(px(44.))
+                    .px_1(),
             );
         }
         let show_more = self.host.panel_visible("toolbar")
@@ -243,13 +237,8 @@ impl EditorView {
             .child(self.toolbar(PanelKind::Viewport, false, false, window, cx))
             .child(
                 div().child(
-                    self.command_button(
-                        "다시 실행",
-                        EditorCommand::History(HistoryCommand::Redo),
-                        true,
-                        cx,
-                    )
-                    .min_h(px(44.)),
+                    self.ribbon_command(commands::Command::Redo, cx)
+                        .min_h(px(44.)),
                 ),
             )
             .child(self.toolbar(PanelKind::CanvasActions, false, false, window, cx))

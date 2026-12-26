@@ -10,6 +10,7 @@ use windows::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{BeginPaint, EndPaint, MapWindowPoints, PAINTSTRUCT, ScreenToClient},
         System::LibraryLoader::GetModuleHandleW,
+        UI::Controls::{FEEDBACK_PEN_PRESSANDHOLD, SetWindowFeedbackSetting},
         UI::HiDpi::GetDpiForWindow,
         UI::Input::KeyboardAndMouse::{
             GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_LWIN, VK_RWIN, VK_SPACE,
@@ -27,14 +28,14 @@ use windows::{
             LoadCursorW, MSG, PEN_FLAG_BARREL, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, PostMessageW,
             RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW,
             SetWindowPos, ShowWindow, WM_ACTIVATEAPP, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-            WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-            WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
-            WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
-            WM_POINTERUP, WM_POINTERUPDATE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD,
-            WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
+            WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+            WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER,
+            WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_SIZE, WM_TIMER, WNDCLASSW,
+            WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
         },
     },
-    core::w,
+    core::{BOOL, w},
 };
 
 use crate::{
@@ -43,6 +44,7 @@ use crate::{
     native_canvas::SharedGpuCanvas,
     render_host::{Geometry, RenderHost, RenderLifetime},
 };
+use nyatidraw_editor_ui::tool_shortcuts::{KeyAction, ToolShortcuts};
 
 mod composition_surface;
 #[cfg(test)]
@@ -100,6 +102,21 @@ impl DesktopCanvasHandle {
                 return Err(format!("create child canvas HWND: {error}"));
             }
         };
+
+        let feedback = BOOL::from(false);
+        // SAFETY: the canvas HWND is live and the BOOL is borrowed only during this call.
+        let configured = unsafe {
+            SetWindowFeedbackSetting(
+                hwnd,
+                FEEDBACK_PEN_PRESSANDHOLD,
+                0,
+                u32::try_from(size_of::<BOOL>()).expect("Win32 BOOL size fits UINT32"),
+                Some((&raw const feedback).cast()),
+            )
+        };
+        if !configured.as_bool() {
+            eprintln!("desktop-input event=pen-hold-feedback-unavailable");
+        }
 
         // SAFETY: the HWND is live and its user data was installed by
         // WM_NCCREATE before CreateWindowExW returned.
@@ -896,6 +913,7 @@ unsafe extern "system" fn canvas_wnd_proc(
             }
             WM_NAYATI_CANCEL_INPUT | WM_KILLFOCUS => {
                 state.live_ink.invalidate_picker();
+                state.viewport.tool_shortcuts.clear();
                 let timestamp = current_message(hwnd, message, wparam, lparam).time;
                 state.viewport.drag = None;
                 state.mouse.capture_lost(timestamp);
@@ -972,6 +990,7 @@ unsafe extern "system" fn canvas_wnd_proc(
             | WM_MOUSEWHEEL
             | WM_MOUSEHWHEEL
             | WM_KEYDOWN
+            | WM_KEYUP
             | WM_CAPTURECHANGED => {
                 if state.overlay_hidden || state.live_ink.is_closing() {
                     return LRESULT(0);
@@ -1095,6 +1114,7 @@ enum ViewportDragSource {
 }
 
 struct WindowsViewportInput {
+    tool_shortcuts: ToolShortcuts,
     live_ink: LiveInkBridge,
     drag: Option<ViewportDrag>,
     zoom_wheel_remainder: i32,
@@ -1109,6 +1129,7 @@ impl WindowsViewportInput {
 
     fn new(live_ink: LiveInkBridge) -> Self {
         Self {
+            tool_shortcuts: ToolShortcuts::default(),
             live_ink,
             drag: None,
             zoom_wheel_remainder: 0,
@@ -1245,34 +1266,50 @@ impl WindowsViewportInput {
     #[allow(clippy::too_many_lines)]
     fn observe(&mut self, hwnd: HWND, message: &MSG, controls: Option<PenControls>) -> bool {
         match message.message {
+            WM_KEYUP => {
+                if let Ok(key) = u8::try_from(message.wParam.0) {
+                    self.tool_shortcuts.release(key);
+                }
+                false
+            }
             WM_KEYDOWN => {
-                let rub = message.wParam.0 == 0x52
-                    && !control_is_down()
-                    && !shift_is_down()
+                let repeat = message.lParam.0 & (1 << 30) != 0;
+                if !control_is_down()
                     && !alt_is_down()
-                    && !platform_key_is_down();
-                // Escape cancels only one stage; B and R cycle once per press.
-                if (matches!(message.wParam.0, 0x1b | 0x42) || rub)
-                    && message.lParam.0 & (1 << 30) != 0
+                    && !platform_key_is_down()
+                    && let Ok(key) = u8::try_from(message.wParam.0)
                 {
+                    match self.tool_shortcuts.press(key, shift_is_down(), repeat) {
+                        KeyAction::Pass => {}
+                        KeyAction::Consume => return true,
+                        KeyAction::Select(tool) => {
+                            let _ = self
+                                .live_ink
+                                .push_ui_editor_command(nyatidraw_api::EditorCommand::Tool(tool));
+                            return true;
+                        }
+                    }
+                }
+                if matches!(message.wParam.0, 0x1b | 0x0d | 0x5a) && repeat {
                     return true;
                 }
+                if matches!(message.wParam.0, 0x0d | 0x1b | 0x5a) {
+                    let edit = self.live_ink.protocol_snapshot().0.edit;
+                    if edit.has_preview() {
+                        let command = match message.wParam.0 {
+                            0x5a if !shift_is_down() => edit.cancel_preview(),
+                            0x0d | 0x1b => edit.commit_preview(),
+                            _ => None,
+                        };
+                        if let Some(command) = command {
+                            let _ = self.live_ink.push_ui_editor_command(
+                                nyatidraw_api::EditorCommand::Edit(command),
+                            );
+                        }
+                        return true;
+                    }
+                }
                 let command = match message.wParam.0 {
-                    0x0d if self.live_ink.protocol_snapshot().0.edit.transform.is_some() => self
-                        .live_ink
-                        .protocol_snapshot()
-                        .0
-                        .edit
-                        .transform
-                        .map(|transform| {
-                            nyatidraw_api::EditorCommand::Edit(
-                                nyatidraw_api::EditCommand::FreeTransform(
-                                    nyatidraw_api::TransformCommand::Commit {
-                                        generation: transform.generation,
-                                    },
-                                ),
-                            )
-                        }),
                     0x41 if control_is_down() => Some(nyatidraw_api::EditorCommand::Edit(
                         nyatidraw_api::EditCommand::SelectAll,
                     )),
@@ -1314,24 +1351,6 @@ impl WindowsViewportInput {
                     }
                     0x1b => Some(nyatidraw_api::EditorCommand::Tool(
                         nyatidraw_api::ToolCommand::CancelGesture,
-                    )),
-                    0x42 => Some(nyatidraw_api::EditorCommand::Tool(
-                        nyatidraw_api::ToolCommand::CycleBrushFamily,
-                    )),
-                    0x52 if rub => Some(nyatidraw_api::EditorCommand::Tool(
-                        nyatidraw_api::ToolCommand::CycleSmudgeFamily,
-                    )),
-                    0x47 => Some(nyatidraw_api::EditorCommand::Tool(
-                        nyatidraw_api::ToolCommand::CycleSelectionFamily,
-                    )),
-                    0x45 => Some(nyatidraw_api::EditorCommand::Tool(
-                        nyatidraw_api::ToolCommand::Select(nyatidraw_api::DrawingTool::Eraser),
-                    )),
-                    0x46 => Some(nyatidraw_api::EditorCommand::Tool(
-                        nyatidraw_api::ToolCommand::CycleFillFamily,
-                    )),
-                    0x43 if !control_is_down() => Some(nyatidraw_api::EditorCommand::Tool(
-                        nyatidraw_api::ToolCommand::Select(nyatidraw_api::DrawingTool::Eyedropper),
                     )),
                     0x58 => Some(nyatidraw_api::EditorCommand::Tool(
                         nyatidraw_api::ToolCommand::SwapColors,

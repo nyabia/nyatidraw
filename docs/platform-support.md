@@ -13,6 +13,8 @@
 따라서 현재 문서의 “platform-neutral”은 이후 adapter를 수용할 수 있는
 구조를 뜻할 뿐, Linux·macOS 네이티브 앱이나 웹의 정식 출시 지원을 뜻하지 않는다.
 웹 실험판의 브라우저 접근 가능성과 해당 OS의 네이티브 창·펜·파일 연결 지원은 별개다.
+
+Windows에서는 그리기 창에만 [SetWindowFeedbackSetting](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwindowfeedbacksetting)의 [FEEDBACK_PEN_PRESSANDHOLD](https://learn.microsoft.com/windows/win32/api/winuser/ne-winuser-feedback_type)를 끈다. 펜 옆 버튼, 터치 제스처, 브러시 커서나 시스템 전체 설정은 변경하지 않는다. 드라이버가 자체적으로 표시하는 효과와 웹 브라우저의 제스처는 이 설정의 대상이 아니다.
 배포본의 버전은 [변경 기록](releases/)에서 확인한다. 터치 에뮬레이션 결과는 실기기 검증과 구분한다.
 
 ## 그리기 입력

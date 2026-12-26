@@ -329,9 +329,7 @@ impl EditorView {
             }) {
                 return 0.;
             }
-            let editing =
-                kind == PanelKind::ToolProperties && self.projection.edit.transform.is_some();
-            if compact && (editing || self.panels.expanded_dock == Some(kind)) {
+            if compact && self.panels.expanded_dock == Some(kind) {
                 return match measure_axis {
                     DockAxis::Horizontal => 300.,
                     DockAxis::Vertical => 352.,

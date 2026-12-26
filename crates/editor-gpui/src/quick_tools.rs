@@ -4,43 +4,60 @@ use gpui_kit::{
     component::{Disableable, Selectable},
 };
 
-pub(super) const TOOLS: [(ToolCommand, &str, IconName, &str, &str); 5] = [
+pub(super) const TOOLS: [(ToolCommand, &str, IconName, &str); 5] = [
     (
         ToolCommand::Select(DrawingTool::Pen),
         "펜",
         IconName::PenTool,
-        "B",
-        "펜 (B) · 단단한 선 그리기",
+        "단단한 선 그리기",
     ),
     (
         ToolCommand::Select(DrawingTool::Brush),
         "브러시",
         IconName::Paintbrush,
-        "B",
-        "브러시 (B) · 채색 또는 부드러운 음영",
+        "채색 또는 부드러운 음영",
     ),
     (
         ToolCommand::Select(DrawingTool::Eraser),
         "지우개",
         IconName::Eraser,
-        "E",
-        "지우개 (E) · 현재 레이어 지우기",
+        "현재 레이어 지우기",
     ),
     (
         ToolCommand::Select(DrawingTool::Fill),
         "채우기",
         IconName::PaintBucket,
-        "F",
-        "채우기 (F) · 연결된 영역 채우기",
+        "연결된 영역 채우기",
     ),
     (
         ToolCommand::Select(DrawingTool::Eyedropper),
         "스포이트",
         IconName::Pipette,
-        "C",
-        "스포이트 (C) · 그림에서 색 채취",
+        "그림에서 색 채취",
     ),
 ];
+
+pub(super) fn shortcut(command: ToolCommand) -> (char, Option<usize>) {
+    use nyatidraw_editor_ui::tool_shortcuts::GROUPS;
+    for (key, group) in GROUPS {
+        if let Some(index) = group.members().iter().position(|&tool| tool == command) {
+            return (char::from(key), Some(index + 1));
+        }
+    }
+    match command {
+        ToolCommand::Select(DrawingTool::Eraser) => ('E', None),
+        ToolCommand::Select(DrawingTool::Eyedropper) => ('C', None),
+        _ => unreachable!("unknown tool button"),
+    }
+}
+
+pub(super) fn tool_hint(command: ToolCommand, label: &str, help: &str) -> String {
+    let (key, slot) = shortcut(command);
+    match slot {
+        Some(n) => format!("{label} ({key}+{n}) · {help} · {key} 순환 / Shift+{key} 역순"),
+        None => format!("{label} ({key}) · {help}"),
+    }
+}
 
 impl EditorView {
     pub(super) fn show_quick_tools(&self) -> bool {
@@ -86,9 +103,10 @@ impl EditorView {
             .min_h_0()
             .overflow_y_scroll();
         if self.quick_tools_open {
-            for (index, &(command, label, icon, _, help)) in TOOLS.iter().enumerate() {
+            for (index, &(command, label, icon, help)) in TOOLS.iter().enumerate() {
                 let selected =
                     matches!(command, ToolCommand::Select(tool) if p.drawing_tool == tool && !wet);
+                let help = tool_hint(command, label, help);
                 let command = EditorCommand::Tool(command);
                 let base = p.revision;
                 let button = controls::compact_ghost_button(("quick-tool", index))

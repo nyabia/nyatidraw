@@ -2717,13 +2717,10 @@ impl ActiveCanvas {
                 }
                 let result = (|| {
                     match command {
-                        ToolCommand::ApplyBrushPreset(index) => {
-                            let value = self
-                                .brush_presets
-                                .entries
-                                .get(usize::from(index))
-                                .ok_or(CommandRejectReason::UnsupportedCommand)?
-                                .values;
+                        ToolCommand::ApplyBrushPreset(value) => {
+                            if !value.valid() {
+                                return Err(CommandRejectReason::UnsupportedCommand);
+                            }
                             self.drawing.apply_brush_preset(value);
                             self.stroke.live_ink.set_navigation_tool(false);
                         }
@@ -2757,10 +2754,7 @@ impl ActiveCanvas {
                         ToolCommand::Select(_)
                         | ToolCommand::SelectSmudge
                         | ToolCommand::SelectPencilTemplate(_)
-                        | ToolCommand::CycleBrushFamily
-                        | ToolCommand::CycleSmudgeFamily
-                        | ToolCommand::CycleSelectionFamily
-                        | ToolCommand::CycleFillFamily => {
+                        | ToolCommand::Cycle { .. } => {
                             let tool =
                                 transform_runtime::selected_tool(&self.drawing, None, command)
                                     .expect("tool selection command");
@@ -2768,37 +2762,6 @@ impl ActiveCanvas {
                             self.stroke
                                 .live_ink
                                 .set_navigation_tool(self.drawing.tool == DrawingTool::Move);
-                        }
-                        ToolCommand::SelectBrushMode(mode)
-                            if self.drawing.tool == DrawingTool::Brush
-                                && self.drawing.is_smudge() == mode.is_wet() =>
-                        {
-                            self.drawing.brush_settings.mode = mode;
-                            if !mode.is_wet() {
-                                self.drawing.brush_settings.legacy_tip = false;
-                            }
-                        }
-                        ToolCommand::SelectInkPen if self.drawing.tool == DrawingTool::Pen => {
-                            let settings = &mut self.drawing.brush_settings;
-                            if settings.legacy_tip {
-                                settings.legacy_tip = false;
-                                settings.opacity_pressure = true;
-                                if settings.hardness_u16 == u16::MAX {
-                                    settings.hardness_u16 =
-                                        BrushSettings::for_tool(DrawingTool::Pen).hardness_u16;
-                                }
-                            }
-                        }
-                        ToolCommand::SelectEraserTip { soft }
-                            if self.drawing.tool == DrawingTool::Eraser =>
-                        {
-                            let settings = &mut self.drawing.brush_settings;
-                            settings.legacy_tip = false;
-                            if !soft {
-                                settings.hardness_u16 = u16::MAX;
-                            } else if settings.hardness_u16 == u16::MAX {
-                                settings.hardness_u16 = BrushSettings::SOFT_ERASER_HARDNESS_U16;
-                            }
                         }
                         ToolCommand::SetSizeTenths(size)
                             if (1..=self.drawing.tool.max_size_tenths()).contains(&size) =>
@@ -2886,9 +2849,6 @@ impl ActiveCanvas {
                             self.drawing.edit_settings.gradient_mode = mode;
                         }
                         ToolCommand::CancelGesture
-                        | ToolCommand::SelectBrushMode(_)
-                        | ToolCommand::SelectInkPen
-                        | ToolCommand::SelectEraserTip { .. }
                         | ToolCommand::SetSizeTenths(_)
                         | ToolCommand::AdjustSizeSteps { .. }
                         | ToolCommand::SetOpacityU16(_)
