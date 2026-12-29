@@ -420,7 +420,7 @@ fn filter_colors(
         } => (
             compact_button("map-colors")
                 .child(swatch(shadows))
-                .children(editor_icon(IconName::ArrowLeftRight))
+                .children(editor_icon(IconName::ArrowLeftRight).map(|icon| icon.size(px(14.))))
                 .child(swatch(lights)),
             "어두운 색과 밝은 색 맞바꾸기",
         ),

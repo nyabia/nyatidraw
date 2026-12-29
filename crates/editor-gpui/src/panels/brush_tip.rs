@@ -146,18 +146,30 @@ fn contents(ui: &mut PanelUi, p: &UiProjection) -> Div {
     body
 }
 
+fn with_shape(m: BrushMaterial, shape: TipShape) -> BrushMaterial {
+    let separate = |tip| {
+        matches!(
+            tip,
+            TipShape::Stamp | TipShape::Petal | TipShape::Spark | TipShape::Star
+        )
+    };
+    let spacing = match (separate(m.shape), separate(shape)) {
+        (false, true) if m.spacing < 60 => 110,
+        (true, false) if m.spacing >= 60 => 0,
+        _ => m.spacing,
+    };
+    BrushMaterial {
+        shape,
+        spacing,
+        ..m
+    }
+}
+
 fn shapes(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
     let m = values.settings.material;
     let mut buttons = row();
     for &(shape, name) in SHAPES {
-        let mut next = BrushMaterial { shape, ..m };
-        if matches!(
-            shape,
-            TipShape::Stamp | TipShape::Petal | TipShape::Spark | TipShape::Star
-        ) && m.spacing < 60
-        {
-            next.spacing = 110;
-        }
+        let next = with_shape(m, shape);
         buttons = buttons.child(ui.button(name, apply(values, next), m.shape == shape, true));
     }
     let mut directions = row();
@@ -354,17 +366,14 @@ fn dynamics(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
 fn stamp_editor(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
     let m = values.settings.material;
     let stamp = ui.view.panels.brush_tip.draft.unwrap_or(m.stamp);
-    let next = if m.shape == TipShape::Stamp {
-        BrushMaterial { stamp, ..m }
-    } else {
-        BrushMaterial {
-            shape: TipShape::Stamp,
-            stamp,
-            spacing: m.spacing.max(110),
-            ..m
-        }
-    };
+    let next = with_shape(BrushMaterial { stamp, ..m }, TipShape::Stamp);
     let pad = stamp_pad(ui, stamp);
+    let command = apply(values, next);
+    let revision = ui.revision;
+    let can_apply = next != m
+        && next.valid()
+        && !busy(&ui.view.projection)
+        && ui.view.host.supports_command(&command);
     column()
         .items_center()
         .child("칸을 드래그해 그리거나 지우세요.")
@@ -389,14 +398,27 @@ fn stamp_editor(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
                             cx.notify();
                         })),
                 )
-                .child(ui.button(
-                    "도장 적용",
-                    apply(values, next),
-                    next == m,
-                    next != m && next.valid(),
-                )),
+                .child(
+                    compact_button("stamp-apply")
+                        .child(icon(IconName::Check))
+                        .child("도장 적용")
+                        .disabled(!can_apply)
+                        .on_click(ui.cx.listener(move |v, _, window, cx| {
+                            window.focus(&v.focus, cx);
+                            v.send_at(revision, command.clone(), cx);
+                            if v.notice.is_none() {
+                                v.panels.brush_property_open = None;
+                                v.panels.brush_shelf = None;
+                                cx.notify();
+                            }
+                        })),
+                ),
         )
-        .child("세부 도구의 +로 프리셋을 저장하세요.")
+        .child(if ui.view.compact_workspace {
+            "프리셋의 +로 이 붓을 저장하세요."
+        } else {
+            "세부 도구의 +로 이 붓을 저장하세요."
+        })
 }
 
 fn stamp_cell(position: Point<Pixels>, bounds: Bounds<Pixels>) -> (u8, u8) {

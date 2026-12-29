@@ -36,7 +36,7 @@ impl Group {
         Self::Settings,
     ];
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::File => "파일",
             Self::Edit => "편집",
@@ -260,28 +260,7 @@ impl EditorView {
             }
             true
         } else {
-            let mut separator = false;
-            for section in group.items() {
-                let mut first = true;
-                for &cmd in *section {
-                    if !cmd.available_in(self) {
-                        continue;
-                    }
-                    if first && separator {
-                        list = list.child(
-                            div()
-                                .h(px(1.))
-                                .flex_shrink_0()
-                                .mx_1()
-                                .my_1()
-                                .bg(rgb(theme::PANEL)),
-                        );
-                    }
-                    list = list.child(self.command_row(cmd, cx));
-                    first = false;
-                    separator = true;
-                }
-            }
+            list = list.child(self.command_sections(group, cx));
             false
         };
         let viewport = window.viewport_size();
@@ -301,6 +280,27 @@ impl EditorView {
         self.measure_menu_surface(card)
     }
 
+    pub(super) fn command_sections(&self, group: Group, cx: &Context<Self>) -> Div {
+        let mut list = div().flex().flex_col().flex_shrink_0();
+        let mut populated = false;
+        for section in group.items() {
+            let mut rows = section
+                .iter()
+                .copied()
+                .filter(|cmd| cmd.available_in(self))
+                .peekable();
+            if rows.peek().is_none() {
+                continue;
+            }
+            if populated {
+                list = list.child(div().h(px(1.)).mx_1().my_1().bg(rgb(theme::PANEL)));
+            }
+            list = list.children(rows.map(|cmd| self.command_row(cmd, cx)));
+            populated = true;
+        }
+        list
+    }
+
     fn command_row(&self, cmd: Command, cx: &Context<Self>) -> Button {
         let item = cmd.resolve(self);
         let arrow = cmd == Command::Recent && !self.host.supports_recent_project_picker();
@@ -310,7 +310,7 @@ impl EditorView {
             .disabled(!item.enabled)
             .selected(item.selected)
             .w_full()
-            .h(px(31.))
+            .h(px(if self.compact_workspace { 44. } else { 31. }))
             .px_2()
             .flex_shrink_0()
             .child(

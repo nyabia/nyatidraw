@@ -1,5 +1,11 @@
 use super::*;
-use gpui_kit::component::Disableable;
+use crate::work_menu::Group;
+use gpui_kit::assets::IconName;
+
+const EFFECTS: [(Group, IconName); 2] = [
+    (Group::Adjustments, IconName::Palette),
+    (Group::Filters, IconName::Droplets),
+];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Page {
@@ -7,6 +13,7 @@ pub(super) enum Page {
     Canvas,
     Panel(PanelKind),
     More,
+    Effects(Group),
     Timeline,
 }
 
@@ -70,9 +77,14 @@ impl EditorView {
             || self.enabled_panel(PanelKind::Navigator);
         if show_more {
             bar = bar.child(
-                self.compact_tab("...", Page::More, self.compact_page == Page::More, cx)
-                    .accessibility_label("더 보기")
-                    .tooltip("더 보기"),
+                self.compact_tab(
+                    "...",
+                    Page::More,
+                    matches!(self.compact_page, Page::More | Page::Effects(_)),
+                    cx,
+                )
+                .accessibility_label("더 보기")
+                .tooltip("더 보기"),
             );
         }
         let body = match self.compact_page {
@@ -126,7 +138,11 @@ impl EditorView {
     }
 
     fn compact_sheet(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let back = self.compact_tab("← 그림으로", Page::Canvas, false, cx);
+        let back = if matches!(page, Page::Effects(_)) {
+            self.compact_tab("← 더 보기", Page::More, false, cx)
+        } else {
+            self.compact_tab("← 그림으로", Page::Canvas, false, cx)
+        };
         let back = match page {
             Page::Panel(kind) => self.protect_panel_touch(kind, back),
             _ => back.into_any_element(),
@@ -154,6 +170,16 @@ impl EditorView {
                 header = header.child(self.compact_tab(label, tab, page == tab, cx));
             }
         }
+        if let Page::Effects(active) = page {
+            let mut switch = controls::switch_track(div().flex().items_center());
+            for (group, glyph) in EFFECTS {
+                switch = switch.child(controls::segment(
+                    self.effect_group(group, glyph, cx),
+                    active == group,
+                ));
+            }
+            header = header.child(switch);
+        }
         let content = match page {
             Page::Panel(kind) => div()
                 .relative()
@@ -164,13 +190,20 @@ impl EditorView {
                 .child(panels::panel(kind, self, window, cx)),
             Page::Timeline => div().child(panels::animation(self, window, cx)),
             Page::More => self.compact_more(window, cx),
+            Page::Effects(group) => self.command_sections(group, cx).p_1(),
             Page::Canvas => unreachable!(),
         };
         let sheet = div().id("compact-sheet").flex_1().min_h_0().child(content);
         let sheet = if matches!(page, Page::Panel(_)) {
             sheet.into_any_element()
         } else {
-            let scroll = self.pen_scroll_target("compact-sheet");
+            let scroll_key = match page {
+                Page::Effects(Group::Adjustments) => "compact-adjustments",
+                Page::Effects(_) => "compact-filters",
+                Page::Timeline => "compact-timeline",
+                _ => "compact-sheet",
+            };
+            let scroll = self.pen_scroll_target(scroll_key);
             scroll.vertical(sheet.overflow_y_scroll().track_scroll(scroll.handle()))
         };
         div()
@@ -183,6 +216,16 @@ impl EditorView {
             .child(sheet)
     }
 
+    fn effect_group(&self, group: Group, glyph: IconName, cx: &Context<Self>) -> Button {
+        controls::labeled(controls::compact_button(group.name()), glyph, group.name())
+            .min_h(px(44.))
+            .on_click(cx.listener(move |v, _, window, cx| {
+                v.compact_page = Page::Effects(group);
+                window.focus(&v.focus, cx);
+                cx.notify();
+            }))
+    }
+
     fn compact_more(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut panels = div().flex().flex_wrap().gap_1();
         for kind in [PanelKind::History, PanelKind::Navigator] {
@@ -190,6 +233,12 @@ impl EditorView {
                 let tab = self.compact_tab(dock::title(kind), Page::Panel(kind), false, cx);
                 panels = panels.child(self.protect_panel_touch(kind, tab));
             }
+        }
+        if self.host.panel_visible("toolbar") {
+            panels = panels.child(
+                self.ribbon_command(commands::Command::Redo, cx)
+                    .min_h(px(44.)),
+            );
         }
         let mut menu = div().flex().flex_col().gap_2().p_2().child(panels);
         if !self.host.panel_visible("toolbar") {
@@ -199,7 +248,7 @@ impl EditorView {
         for (label, action) in [
             ("새 그림", FileAction::New(self.host.new_canvas_spec())),
             ("열기", FileAction::Open),
-            ("작업 파일", FileAction::Save),
+            ("작업 파일 저장", FileAction::Save),
             ("PNG 내보내기", FileAction::ExportPng),
             ("PNG 복사", FileAction::CopyPng),
             ("레이어로 가져오기", FileAction::ImportLayer),
@@ -235,36 +284,20 @@ impl EditorView {
         }
         menu = menu
             .child(self.toolbar(PanelKind::Viewport, false, false, window, cx))
-            .child(
-                div().child(
-                    self.ribbon_command(commands::Command::Redo, cx)
-                        .min_h(px(44.)),
-                ),
-            )
             .child(self.toolbar(PanelKind::CanvasActions, false, false, window, cx))
             .child(
-                div().flex().flex_wrap().gap_1().children(
-                    [
-                        crate::work_menu::Group::Adjustments,
-                        crate::work_menu::Group::Filters,
-                    ]
-                    .into_iter()
-                    .flat_map(|g| g.items().iter().flat_map(|section| section.iter().copied()))
-                    .map(|cmd| {
-                        let action = cmd.resolve(self);
-                        crate::controls::labeled(
-                            crate::controls::compact_button(SharedString::from(format!(
-                                "compact-effect-{cmd:?}"
-                            ))),
-                            action.icon,
-                            action.label,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(EFFECTS.into_iter().map(|(group, glyph)| {
+                        self.effect_group(group, glyph, cx).children(
+                            controls::editor_icon(IconName::ChevronRight)
+                                .map(|icon| icon.size(px(14.))),
                         )
-                        .disabled(!action.enabled)
-                        .min_h(px(44.))
-                        .on_click(cx.listener(move |v, _, w, cx| v.run_command(cmd, w, cx)))
-                    }),
-                ),
+                    })),
             )
+            .child(div().h(px(1.)).bg(rgb(theme::PANEL)))
             .child(files)
             .when(self.host.supports_outlink(), |menu| {
                 menu.child(self.start_outlink_button(cx))

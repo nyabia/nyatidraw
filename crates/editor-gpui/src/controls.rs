@@ -12,6 +12,15 @@ use gpui_kit::{
 gpui_kit::assets::icon_assets!(
     EditorIcons,
     [
+        Binary,
+        ChartColumn,
+        Dices,
+        DropletOff,
+        Grid3x3,
+        Rainbow,
+        SlidersVertical,
+        SunMoon,
+        SwatchBook,
         CircleAlert,
         Contrast,
         Crop,
@@ -163,7 +172,7 @@ pub(super) fn named_button(button: Button, label: impl Into<SharedString>) -> Bu
     let glyph = match label.as_ref() {
         "새 그림" | "빈 셀로 추가" => FilePlus,
         "열기" => FolderOpen,
-        "저장" => Save,
+        "저장" | "작업 파일 저장" => Save,
         "다른 이름으로 저장" => SaveAll,
         "레이어로 가져오기" => ImagePlus,
         "PNG 복사" | "선택 복사" | "셀 복제로 추가" => Copy,

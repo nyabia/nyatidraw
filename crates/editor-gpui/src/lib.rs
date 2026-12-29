@@ -823,6 +823,8 @@ impl Render for EditorView {
         let (projection, rejected) = self.host.view_update();
         if self.projection.drawing_tool != projection.drawing_tool {
             self.panels.brush_property_open = None;
+            self.panels.brush_shelf = None;
+            self.panels.preset_page = Default::default();
         }
         self.palette.observe(&projection.recent_colors);
         self.projection = Rc::new(projection);
