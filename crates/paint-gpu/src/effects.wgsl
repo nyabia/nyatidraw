@@ -54,7 +54,7 @@ fn selected(xy: vec2<u32>) -> f32 {
 fn brush_coverage(xy: vec2<u32>) -> f32 {
     let delta = vec2<f32>(xy) + vec2<f32>(0.5) - dab.center;
     if (dab.material.x >> 31u) != 0u {
-        return material_coverage(delta, dab.radius, dab.hardness, vec2<u32>(dab.origin) + xy, dab.material.xy, dab.stamp);
+        return material_coverage(delta, dab.radius, dab.hardness, xy, dab.material.xyz, dab.stamp);
     }
     let feather = dab.radius * (1.0 - dab.hardness);
     if dab.radius >= 3.0 {

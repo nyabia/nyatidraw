@@ -7,8 +7,18 @@ fn ink_noise(cell: vec2<u32>) -> f32 {
 }
 
 fn ink_paper(doc: vec2<u32>, grain: u32, scale: u32) -> f32 {
+    if grain == 3u {
+        let period = 6u * scale;
+        let t = f32((doc.x + doc.y) % period) / f32(period);
+        return smoothstep(0.28, 0.44, abs(t - 0.5));
+    }
+    if grain == 4u {
+        let period = 5u * scale;
+        let t = vec2<f32>(doc % vec2<u32>(period)) / f32(period);
+        return 1.0 - smoothstep(0.26, 0.38, distance(t, vec2<f32>(0.5)));
+    }
     let px = doc & vec2<u32>(65535u);
-    let count = 65536u / scale;
+    let count = select(65536u / scale, (16384u / scale) * 4u, grain == 2u);
     let pos = vec2<f32>(px) * (f32(count) / 65536.0);
     let cell = vec2<u32>(pos);
     let fiber = ink_noise(cell);
@@ -18,8 +28,6 @@ fn ink_paper(doc: vec2<u32>, grain: u32, scale: u32) -> f32 {
             let weave = 0.23 * cos(pos.x * 1.5707963) + 0.19 * sin(pos.y * 1.5707963);
             return clamp(0.48 + weave + 0.39 * (fiber - 0.5), 0., 1.);
         }
-        case 3u: { return smoothstep(0.28, 0.44, abs(fract((pos.x + pos.y) / 6.0) - 0.5)); }
-        case 4u: { return 1.0 - smoothstep(0.26, 0.38, distance(fract(pos / 5.0), vec2<f32>(0.5))); }
         case 5u: { return smoothstep(0.76, 0.96, fiber); }
         default: { return 1.; }
     }
@@ -90,7 +98,7 @@ fn stamp_coverage(stamp: Nib, p: vec2<f32>, softness: f32) -> f32 {
     return mix(rows.x, rows.y, t.y);
 }
 
-fn material_coverage(delta: vec2<f32>, radius: f32, hardness: f32, doc: vec2<u32>, spec: vec2<u32>, stamp: Nib) -> f32 {
+fn material_coverage(delta: vec2<f32>, radius: f32, hardness: f32, local: vec2<u32>, spec: vec3<u32>, stamp: Nib) -> f32 {
     let shape = spec.x & 15u;
     let grain = (spec.x >> 4u) & 15u;
     let depth = f32((spec.x >> 8u) & 255u) * 0.01;
@@ -113,7 +121,8 @@ fn material_coverage(delta: vec2<f32>, radius: f32, hardness: f32, doc: vec2<u32
         ink *= 0.62 + 0.38 * fiber;
     }
     if grain != 0u && depth > 0. {
-        ink *= mix(1., ink_paper(doc, grain, scale), depth);
+        let phase = vec2<u32>(spec.z & 65535u, spec.z >> 16u);
+        ink *= mix(1., ink_paper(phase + local, grain, scale), depth);
     }
     return ink * min(1., radius * radius * 3.14159 * aspect);
 }

@@ -24,6 +24,28 @@ pub struct Imprint {
     pub origin: [u16; 2],
 }
 
+impl Imprint {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(super) fn translate_paper(&mut self, delta: [i64; 2]) {
+        let repeat = match self.grain {
+            Grain::Smooth => return,
+            Grain::Hatch => 6,
+            Grain::Dots => 5,
+            Grain::Canvas | Grain::Paper | Grain::Speckle => {
+                for (base, shift) in self.origin.iter_mut().zip(delta) {
+                    *base = base.wrapping_add(shift as u16);
+                }
+                return;
+            }
+        };
+        // A 16-bit wrap would split periods such as 10 px at the document origin.
+        let period = repeat * i64::from(self.scale.max(1));
+        for (base, shift) in self.origin.iter_mut().zip(delta) {
+            *base = (i64::from(*base) + shift.rem_euclid(period)).rem_euclid(period) as u16;
+        }
+    }
+}
+
 impl BrushPreset {
     #[must_use]
     pub fn with_material(mut self, material: BrushMaterial) -> Self {

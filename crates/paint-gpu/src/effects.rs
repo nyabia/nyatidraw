@@ -183,17 +183,25 @@ impl Stroke {
             return Ok(None);
         }
         let dst = Region { origin, size };
-        let [material, dynamics, _] = crate::surface_words(dab.surface);
+        let local = dab.to_local(i64::from(origin[0]), i64::from(origin[1]));
+        let [material, dynamics, phase] = crate::surface_words(local.surface);
         let mut halo = 0;
         let mut fraction = [0; 2];
+        let mut previous_region = || {
+            let p = previous.filter(|p| *p != dab.center)?;
+            let (region, offset) = pickup_region(&dst, [p.x - center[0], p.y - center[1]]);
+            fraction = offset;
+            Some(region)
+        };
+        let (stamp, pickup) = match dab.surface {
+            nyatidraw_brush::DabSurface::Material(m) => (m.stamp.0, m.pickup > 0),
+            _ => ([0; 8], false),
+        };
         let (op, color, src) = match self.effect {
             BrushEffect::Smudge => {
-                let Some(p) = previous.filter(|p| *p != dab.center) else {
+                let Some(src) = previous_region() else {
                     return Ok(None);
                 };
-                let delta = [p.x - center[0], p.y - center[1]];
-                let (src, offset) = pickup_region(&dst, delta);
-                fraction = offset;
                 (0, 0, Some(src))
             }
             BrushEffect::Blur => {
@@ -205,25 +213,13 @@ impl Stroke {
                 (halo, 0, Some(src))
             }
             BrushEffect::Blend(mode, color) => {
-                let pickup = (dynamics >> 24) > 0 && (material >> 31) != 0;
-                let src = if let Some(p) = previous.filter(|p| pickup && *p != dab.center) {
-                    let delta = [p.x - center[0], p.y - center[1]];
-                    let (source, offset) = pickup_region(&dst, delta);
-                    fraction = offset;
-                    Some(source)
-                } else {
-                    None
-                };
+                let src = if pickup { previous_region() } else { None };
                 (64 + blend_code(mode), u32::from_le_bytes(color), src)
             }
         };
-        let [x, y] = [0, 1].map(|i| ((center[i] - f64::from(origin[i])) as f32).to_bits());
+        let [x, y] = [local.center.x, local.center.y].map(|v| (v as f32).to_bits());
         let [dst_first, dst_gap] = dst.columns();
         let [src_first, src_gap] = src.map_or([0; 2], Region::columns);
-        let stamp = match dab.surface {
-            nyatidraw_brush::DabSurface::Material(m) => m.stamp.0,
-            _ => [0; 8],
-        };
         let parameters = [
             size[0],
             size[1],
@@ -247,7 +243,7 @@ impl Stroke {
             src_gap,
             material,
             dynamics,
-            0,
+            phase,
             0,
             stamp[0],
             stamp[1],

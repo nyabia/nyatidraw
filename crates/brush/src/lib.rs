@@ -143,10 +143,7 @@ impl BrushDab {
                 grain.origin[0] = grain.origin[0].wrapping_add(origin_x as u32);
                 grain.origin[1] = grain.origin[1].wrapping_add(origin_y as u32);
             }
-            DabSurface::Material(mark) => {
-                mark.origin[0] = mark.origin[0].wrapping_add(origin_x as u16);
-                mark.origin[1] = mark.origin[1].wrapping_add(origin_y as u16);
-            }
+            DabSurface::Material(mark) => mark.translate_paper([origin_x, origin_y]),
             DabSurface::Smooth => {}
         }
         self

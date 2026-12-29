@@ -487,3 +487,51 @@ fn pencil_and_pattern_coverage_do_not_shift_across_tile_edges() {
         }
     }
 }
+
+#[test]
+fn periodic_ink_cannot_shift_at_signed_origins_or_when_blending() {
+    use nyatidraw_api::{Grain, LayerBlendMode, Stamp, TipShape};
+    use nyatidraw_brush::{DabSurface, Imprint};
+    let gpu = HeadlessInk::renderer().unwrap();
+    let mut painter = GpuRoundDabPainter::new(&gpu.device, &gpu.queue, [0., 0., 0., 1.]);
+    for (grain, pitch) in [(Grain::Hatch, 30), (Grain::Dots, 25)] {
+        let tip = BrushDab {
+            radius_px: 65.,
+            surface: DabSurface::Material(Imprint {
+                shape: TipShape::Round,
+                stamp: Stamp::HEART,
+                grain,
+                angle: 0,
+                aspect: 100,
+                variant: 0,
+                depth: 100,
+                scale: 5,
+                pickup: 0,
+                origin: [0; 2],
+            }),
+            ..dab(0.)
+        };
+        let tile = painter.create_working_tile(TILE_EDGE, TILE_EDGE);
+        painter.apply(&tile, &[tip.to_local(-128, -128)]);
+        let negative = tile.readback_rgba8(&gpu.device, &gpu.queue).unwrap().pixels;
+        let mut blended = Tiles::new();
+        paint(
+            &mut blended,
+            &[tip],
+            BrushEffect::Blend(LayerBlendMode::Multiply, [0, 0, 0, 255]),
+            false,
+            None,
+        );
+        let mut span = [255, 0];
+        for y in 0..pitch {
+            for x in 0..pitch {
+                let alpha = pixel(&blended, x, y)[3];
+                span = [span[0].min(alpha), span[1].max(alpha)];
+                assert_eq!(pixel(&blended, x - pitch, y)[3], alpha);
+                assert_eq!(pixel(&blended, x, y - pitch)[3], alpha);
+                assert_eq!(negative[tile_index(x - pitch, y - pitch) * 4 + 3], alpha);
+            }
+        }
+        assert_eq!(span, [0, 255]);
+    }
+}

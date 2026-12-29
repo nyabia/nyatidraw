@@ -130,9 +130,8 @@ fn shade_dab(input: VertexOutput) -> vec4<f32> {
         if selected == 0.0 { discard; }
     }
     if (input.grain.x & 0x80000000u) != 0u {
-        let origin = vec2<u32>(input.grain.z & 65535u, input.grain.z >> 16u);
         let amount = material_coverage(input.position.xy - input.center_px,
-            input.radius_px, input.hardness, origin + vec2<u32>(input.position.xy), input.grain.xy, brush.stamp);
+            input.radius_px, input.hardness, vec2<u32>(input.position.xy), input.grain, brush.stamp);
         if amount <= 0.0 { discard; }
         return vec4<f32>(brush.color.rgb, brush.color.a * input.opacity * selected * amount);
     }
