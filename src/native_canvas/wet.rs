@@ -1,27 +1,17 @@
 use super::{
-    ActiveCanvas, BrushMode, ClosedStrokeCompletion, ClosedStrokeRequest, DrawingConfig,
-    DrawingTool, HeadlessStrokeSession, HistoryNodeId, LayerTree, ProjectDb, SnapshotId,
-    ink::RenderedInk,
+    ActiveCanvas, ClosedStrokeCompletion, ClosedStrokeRequest, DrawingConfig,
+    HeadlessStrokeSession, HistoryNodeId, LayerTree, ProjectDb, SnapshotId, ink::RenderedInk,
 };
 pub(super) use nyatidraw_paint_gpu::BrushEffect as Mode;
 
 pub(super) fn mode(drawing: &DrawingConfig) -> Option<Mode> {
-    if drawing.tool != DrawingTool::Brush {
-        return None;
-    }
-    match drawing.brush_settings.mode {
-        BrushMode::Smudge => Some(Mode::Smudge),
-        BrushMode::Blur => Some(Mode::Blur),
-        _ if drawing.brush_settings.material.pickup > 0
-            || drawing.brush_blend_mode != nyatidraw_api::LayerBlendMode::Normal =>
-        {
-            Some(Mode::Blend(
-                drawing.brush_blend_mode,
-                drawing.stroke_color().0,
-            ))
-        }
-        _ => None,
-    }
+    let settings = drawing.brush_settings;
+    settings.mode.effect(
+        drawing.tool,
+        settings.blend_mode,
+        settings.material.pickup,
+        drawing.stroke_color().0,
+    )
 }
 
 impl ActiveCanvas {

@@ -93,6 +93,26 @@ nyatidraw mcp scene.ntdr --show --asset pose.png --asset fabric.png
 
 `size`는 반복하거나 자를 영역입니다. 큰 이미지를 원본 비율로 줄일 때는 배치한 레이어에 `transform`을 사용하세요.
 
+## 붓 설정을 유지하며 한 획 그리기
+
+`list_brushes`의 기본 견본 ID는 화면에서의 위치와 무관합니다. 사용자가 저장한 붓은 목록이 달라질 수 있으니 사용할 때 ID와 이름을 다시 확인하세요. `preset`을 `current`로 두면 현재 선택한 그리기 도구의 설정을 씁니다.
+
+예를 들어 다음은 `draw_stroke`로 현재 레이어에 지름 40px의 그림자를 그립니다. `revision`은 직전 응답에서 받은 값을 넣으세요.
+
+```json
+{
+  "revision": 17,
+  "preset": "brush.23",
+  "color": "#795173",
+  "points": [[104, 80], [156, 94], [190, 122]],
+  "size": 40,
+  "hardness": 50,
+  "blend": "multiply"
+}
+```
+
+`blend`와 `hardness`를 생략하면 선택한 붓의 설정을 사용합니다. 지정하면 그 획에만 적용합니다. 연필·펜·브러시의 합성 모드는 `normal`, `multiply`, `screen`, `add`, `overlay` 중에서 고릅니다. 경도는 0~100의 정수로, 원형에서는 최대 농도를 유지하는 중심의 반경 비율입니다. 연필은 목록에서 경도가 `null`이며 그릴 때는 해당 인수를 생략합니다.
+
 ## 레이어를 읽고 이름 한꺼번에 바꾸기
 
 `read_image`에 `{"layer":"r:1","max_edge":384}`를 보내면 그 레이어만 작은 PNG로 볼 수 있습니다. 캔버스 밖에 있는 그림은 `project_info`에서 해당 레이어의 `ink.origin`과 `ink.size`를 확인하고 그 범위를 `origin`과 `size`로 넘기세요. `ink`가 비어 있는 레이어는 내용을 추측할 필요가 없습니다.

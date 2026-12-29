@@ -1,4 +1,7 @@
-use crate::{BrushMaterial, BrushMode, BrushSettings, DrawingTool, PencilTemplate, ToolCommand};
+use crate::{
+    BrushMaterial, BrushMode, BrushSettings, DrawingTool, LayerBlendMode, PencilTemplate,
+    ToolCommand,
+};
 
 pub const BRUSH_PRESETS_MAX: usize = 64;
 pub const BRUSH_PRESETS_MAX_BYTES: usize = 9 + BRUSH_PRESETS_MAX * (110 + BrushMaterial::BYTES);
@@ -57,12 +60,7 @@ impl BrushPresetValues {
             DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush | DrawingTool::Eraser
         ) && (1..=self.tool.max_size_tenths()).contains(&self.size_tenths)
             && self.opacity_u16 > 0
-            && self.settings.smoothing <= 100
-            && self.settings.mode.is_valid_for(self.tool)
-            && self
-                .settings
-                .material
-                .valid_for(self.tool, self.settings.mode)
+            && self.settings.valid_for(self.tool)
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -129,7 +127,7 @@ pub fn encode_brush_presets(presets: &[NamedBrushPreset]) -> Vec<u8> {
     let textured = presets
         .iter()
         .any(|p| p.values.settings.material != BrushMaterial::PLAIN);
-    let mut bytes = if textured { *b"NYBRSH04" } else { *b"NYBRSH03" }.to_vec();
+    let mut bytes = if textured { *b"NYBRSH06" } else { *b"NYBRSH05" }.to_vec();
     bytes.push(u8::try_from(presets.len()).unwrap_or(u8::MAX));
     for preset in presets {
         bytes.extend_from_slice(&preset.name.0);
@@ -146,12 +144,7 @@ pub fn encode_brush_presets(presets: &[NamedBrushPreset]) -> Vec<u8> {
         let value = preset.values;
         bytes.extend_from_slice(&value.size_tenths.to_le_bytes());
         bytes.extend_from_slice(&value.opacity_u16.to_le_bytes());
-        bytes.push(
-            u8::from(value.settings.size_pressure)
-                | (u8::from(value.settings.opacity_pressure) << 1)
-                | (value.settings.mode.tag() << 2)
-                | (u8::from(value.settings.legacy_tip) << 4),
-        );
+        bytes.push(value.settings.flags());
         bytes.extend_from_slice(&value.settings.size_minimum_u16.to_le_bytes());
         bytes.extend_from_slice(&value.settings.opacity_minimum_u16.to_le_bytes());
         bytes.extend_from_slice(&value.settings.hardness_u16.to_le_bytes());
@@ -172,9 +165,10 @@ pub fn decode_brush_presets(bytes: &[u8]) -> Option<Vec<NamedBrushPreset>> {
         b"NYBRSH01" => 3,
         b"NYBRSH02" => 7,
         b"NYBRSH03" | b"NYBRSH04" => 31,
+        b"NYBRSH05" | b"NYBRSH06" => u8::MAX,
         _ => return None,
     };
-    let textured = bytes.starts_with(b"NYBRSH04");
+    let textured = matches!(&bytes[..8], b"NYBRSH04" | b"NYBRSH06");
     let stride = if textured {
         110 + BrushMaterial::BYTES
     } else {
@@ -209,13 +203,14 @@ pub fn decode_brush_presets(bytes: &[u8]) -> Option<Vec<NamedBrushPreset>> {
         if flags > max_flags {
             return None;
         }
-        let values = BrushPresetValues {
+        let mut values = BrushPresetValues {
             tool,
             pencil_template,
             size_tenths: number(98),
             opacity_u16: number(100),
             settings: BrushSettings {
                 mode: BrushMode::from_tag((flags >> 2) & 3)?,
+                blend_mode: LayerBlendMode::from_tag(flags >> 5)?,
                 legacy_tip: max_flags < 31 || flags & 16 != 0,
                 size_pressure: flags & 1 != 0,
                 opacity_pressure: flags & 2 != 0,
@@ -233,6 +228,9 @@ pub fn decode_brush_presets(bytes: &[u8]) -> Option<Vec<NamedBrushPreset>> {
         if !values.valid() {
             return None;
         }
+        if max_flags != u8::MAX {
+            values.settings.migrate_hardness(tool, values.size_tenths);
+        }
         presets.push(NamedBrushPreset { name, values });
     }
     Some(presets)
@@ -241,6 +239,47 @@ pub fn decode_brush_presets(bytes: &[u8]) -> Option<Vec<NamedBrushPreset>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_presets_retain_the_painted_core_after_resaving_with_a_blend_mode() {
+        for (tool, mode, old, expected) in [
+            (DrawingTool::Pen, BrushMode::Soft, 0, 61_603),
+            (DrawingTool::Brush, BrushMode::Soft, 7_864, 26_843),
+            (DrawingTool::Brush, BrushMode::Coloring, 0, 56_360),
+            (DrawingTool::Brush, BrushMode::Smudge, 32_000, 22_400),
+        ] {
+            let brush = NamedBrushPreset {
+                name: BrushPresetName::new("옛 붓").unwrap(),
+                values: BrushPresetValues {
+                    tool,
+                    pencil_template: PencilTemplate::Mechanical2H,
+                    size_tenths: 400,
+                    opacity_u16: u16::MAX,
+                    settings: BrushSettings {
+                        mode,
+                        hardness_u16: old,
+                        ..BrushSettings::for_tool(tool)
+                    },
+                },
+            };
+            let mut previous = encode_brush_presets(&[brush]);
+            previous[..8].copy_from_slice(b"NYBRSH03");
+            let mut migrated = decode_brush_presets(&previous).unwrap();
+            let settings = &mut migrated[0].values.settings;
+            assert_eq!(settings.hardness_u16, expected);
+            assert_eq!(settings.blend_mode, LayerBlendMode::Normal);
+            settings.blend_mode = LayerBlendMode::Screen;
+            let encoded = encode_brush_presets(&migrated);
+            let restored = decode_brush_presets(&encoded);
+            if mode.is_wet() {
+                assert!(restored.is_none());
+            } else {
+                assert_eq!(restored, Some(migrated));
+            }
+            previous[111] |= 1 << 5;
+            assert!(decode_brush_presets(&previous).is_none());
+        }
+    }
 
     #[test]
     fn preset_restoration_preserves_brush_determinism_and_rejects_corrupt_libraries() {
@@ -268,6 +307,7 @@ mod tests {
                         6 => BrushMode::Blur,
                         _ => BrushSettings::for_tool(tool).mode,
                     },
+                    blend_mode: LayerBlendMode::Normal,
                     legacy_tip: index < 5,
                     material: BrushMaterial::PLAIN,
                     size_pressure: true,
@@ -296,7 +336,9 @@ mod tests {
         for record in legacy[9..].as_chunks_mut::<110>().0 {
             record[102] &= 7;
         }
+        legacy_presets[3].values.settings.hardness_u16 = u16::MAX;
         assert_eq!(decode_brush_presets(&legacy), Some(legacy_presets.clone()));
+        legacy_presets[3].values.settings.hardness_u16 = 4321;
         legacy[..8].copy_from_slice(b"NYBRSH01");
         for (record, preset) in legacy[9..]
             .as_chunks_mut::<110>()

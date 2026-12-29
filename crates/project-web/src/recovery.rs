@@ -21,7 +21,8 @@ const MASK_MAGIC: &[u8; 8] = b"NYWORK08";
 const COLORING_MAGIC: &[u8; 8] = b"NYWORK09";
 const WET_MAGIC: &[u8; 8] = b"NYWORK10";
 const SMUDGE_MAGIC: &[u8; 8] = b"NYWORK11";
-const MAGIC: &[u8; 8] = b"NYWORK12";
+const MATERIAL_MAGIC: &[u8; 8] = b"NYWORK12";
+const MAGIC: &[u8; 8] = b"NYWORK13";
 const MAX_METADATA_BYTES: usize = 128 * 1024;
 const MAX_REQUEST_BYTES: usize = MAX_NTDR_BYTES
     + MAX_RESIDENT_TILE_KEYS * (TILE_BYTE_LEN + 25)
@@ -230,7 +231,8 @@ fn read_request(
         bytes if bytes == COLORING_MAGIC => 9,
         bytes if bytes == WET_MAGIC => 10,
         bytes if bytes == SMUDGE_MAGIC => 11,
-        bytes if bytes == MAGIC => 12,
+        bytes if bytes == MATERIAL_MAGIC => 12,
+        bytes if bytes == MAGIC => 13,
         _ => return Err("Unknown recovery protocol".into()),
     };
     let epoch = u64::from_le_bytes(reader.array()?);
@@ -469,9 +471,7 @@ fn put_preferences(
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.extend_from_slice(&[
-            u8::from(brush.size_pressure)
-                | (brush.mode.tag() << 1)
-                | (u8::from(brush.legacy_tip) << 3),
+            brush.flags(),
             u8::from(brush.opacity_pressure),
             brush.smoothing,
         ]);
@@ -501,6 +501,57 @@ fn read_materials(reader: &mut Reader<'_>, brushes: &mut [BrushSettings]) -> Res
             .ok_or("Invalid recovery material")?;
     }
     Ok(())
+}
+
+fn read_brushes(
+    reader: &mut Reader<'_>,
+    version: u8,
+    tool_count: usize,
+) -> Result<[BrushSettings; WebTool::ALL.len()], String> {
+    let mut brushes = WebTool::ALL.map(BrushSettings::for_tool);
+    for (web_tool, brush) in WebTool::ALL.into_iter().zip(&mut brushes[..tool_count]) {
+        let size_px = f32::from_le_bytes(reader.array()?);
+        let opacity = f32::from_le_bytes(reader.array()?);
+        let hardness = f32::from_le_bytes(reader.array()?);
+        let flags = reader.byte()?;
+        let max_flags = match version {
+            13.. => 0x7f,
+            10.. => 15,
+            9 => 3,
+            _ => 1,
+        };
+        let mode = BrushMode::from_tag((flags >> 1) & 3).ok_or("Invalid recovery brush mode")?;
+        if flags > max_flags || !mode.is_valid_for(web_tool.drawing_tool()) {
+            return Err("Invalid recovery brush flags".into());
+        }
+        *brush = BrushSettings {
+            mode,
+            blend_mode: nyatidraw_api::LayerBlendMode::from_tag(flags >> 4)
+                .ok_or("Invalid recovery brush blend mode")?,
+            legacy_tip: version < 10 || flags & 8 != 0,
+            material: nyatidraw_api::BrushMaterial::PLAIN,
+            size_px,
+            opacity,
+            hardness,
+            size_pressure: flags & 1 != 0,
+            opacity_pressure: reader.boolean()?,
+            smoothing: reader.byte()?,
+            size_minimum_u16: u16::from_le_bytes(reader.array()?),
+            opacity_minimum_u16: u16::from_le_bytes(reader.array()?),
+        };
+    }
+    if version >= 12 {
+        read_materials(reader, &mut brushes)?;
+    }
+    if version < 13 {
+        for (tool, brush) in WebTool::ALL.into_iter().zip(&mut brushes[..tool_count]) {
+            if !(0.0..=1.0).contains(&brush.hardness) {
+                return Err("Invalid recovery brush hardness".into());
+            }
+            brush.migrate_hardness(tool);
+        }
+    }
+    Ok(brushes)
 }
 
 fn read_preferences(
@@ -561,38 +612,7 @@ fn read_preferences(
         gradient_mode,
         fill,
     };
-    let mut brushes = WebTool::ALL.map(BrushSettings::for_tool);
-    for (web_tool, brush) in WebTool::ALL.into_iter().zip(&mut brushes[..tool_count]) {
-        let size_px = f32::from_le_bytes(reader.array()?);
-        let opacity = f32::from_le_bytes(reader.array()?);
-        let hardness = f32::from_le_bytes(reader.array()?);
-        let flags = reader.byte()?;
-        let max_flags = match version {
-            10.. => 15,
-            9 => 3,
-            _ => 1,
-        };
-        let mode = BrushMode::from_tag((flags >> 1) & 3).ok_or("Invalid recovery brush mode")?;
-        if flags > max_flags || !mode.is_valid_for(web_tool.drawing_tool()) {
-            return Err("Invalid recovery brush flags".into());
-        }
-        *brush = BrushSettings {
-            mode,
-            legacy_tip: version < 10 || flags & 8 != 0,
-            material: nyatidraw_api::BrushMaterial::PLAIN,
-            size_px,
-            opacity,
-            hardness,
-            size_pressure: flags & 1 != 0,
-            opacity_pressure: reader.boolean()?,
-            smoothing: reader.byte()?,
-            size_minimum_u16: u16::from_le_bytes(reader.array()?),
-            opacity_minimum_u16: u16::from_le_bytes(reader.array()?),
-        };
-    }
-    if version >= 12 {
-        read_materials(reader, &mut brushes)?;
-    }
+    let brushes = read_brushes(reader, version, tool_count)?;
     let mut preferences = WebPreferences {
         edit_settings,
         tool,
@@ -695,6 +715,7 @@ mod tests {
             preferences.tool = WebTool::SoftBrush;
             preferences.brushes[brush].mode = mode;
             preferences.brushes[brush].size_px = 2_000.0;
+            preferences.brushes[brush].hardness = 0.12;
             bytes.clear();
             put_preferences(&mut bytes, &preferences, Some(DrawingTool::Brush)).unwrap();
             bytes.truncate(bytes.len() - 19);
@@ -704,7 +725,10 @@ mod tests {
             assert_eq!(migrated.tool, WebTool::Smudge);
             assert_eq!(
                 migrated.brushes[WebTool::Smudge as usize],
-                preferences.brushes[brush]
+                BrushSettings {
+                    hardness: 0.12 * 0.70,
+                    ..preferences.brushes[brush]
+                }
             );
             assert_eq!(
                 migrated.brushes[brush],
@@ -713,7 +737,7 @@ mod tests {
 
             bytes.clear();
             put_preferences(&mut bytes, &migrated, drawing_tool).unwrap();
-            let (current, _) = read_preferences(&mut Reader(&bytes), 11).unwrap();
+            let (current, _) = read_preferences(&mut Reader(&bytes), 13).unwrap();
             assert_eq!(current, migrated);
         }
     }

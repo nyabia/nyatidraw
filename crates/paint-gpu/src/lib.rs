@@ -545,6 +545,7 @@ impl GpuRoundDabPainter {
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
                     include_str!("material.wgsl"),
+                    include_str!("coverage.wgsl"),
                     include_str!("round_dab.wgsl")
                 )
                 .into(),

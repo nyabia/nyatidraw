@@ -127,6 +127,7 @@ impl WebTool {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushSettings {
     pub mode: BrushMode,
+    pub blend_mode: LayerBlendMode,
     pub legacy_tip: bool,
     pub material: nyatidraw_api::BrushMaterial,
     pub size_px: f32,
@@ -166,6 +167,7 @@ impl BrushSettings {
     ) -> Self {
         Self {
             mode: settings.mode,
+            blend_mode: settings.blend_mode,
             legacy_tip: settings.legacy_tip,
             material: settings.material,
             size_px: f32::from(size_tenths) / 10.0,
@@ -179,6 +181,24 @@ impl BrushSettings {
         }
     }
 
+    #[must_use]
+    pub fn flags(self) -> u8 {
+        u8::from(self.size_pressure)
+            | (self.mode.tag() << 1)
+            | (u8::from(self.legacy_tip) << 3)
+            | (self.blend_mode.tag() << 4)
+    }
+
+    pub fn migrate_hardness(&mut self, tool: WebTool) {
+        self.hardness = self.mode.previous_hardness(
+            tool.drawing_tool(),
+            self.size_px,
+            self.hardness,
+            self.legacy_tip,
+            self.material,
+        );
+    }
+
     fn normalized_for(mut self, tool: WebTool) -> Self {
         if matches!(tool, WebTool::Pencil2H | WebTool::Pencil2B) {
             self.hardness = 1.0;
@@ -190,6 +210,8 @@ impl BrushSettings {
         let max_px = f32::from(tool.drawing_tool().max_size_tenths()) / 10.0;
         if !self.material.valid_for(tool.drawing_tool(), self.mode)
             || !self.mode.is_valid_for(tool.drawing_tool())
+            || (self.blend_mode != LayerBlendMode::Normal
+                && !self.mode.supports_blend(tool.drawing_tool()))
             || self.mode.is_wet() != (tool == WebTool::Smudge)
             || !(0.1..=max_px).contains(&self.size_px)
             || !self.opacity.is_finite()
@@ -284,7 +306,6 @@ pub struct WebDocument {
     redo: Vec<Artwork>,
     tool: WebTool,
     settings: [BrushSettings; WebTool::ALL.len()],
-    brush_blend_mode: LayerBlendMode,
     foreground: [u8; 4],
     background: [u8; 4],
     evaluator: RoundBrushEvaluator,
@@ -344,7 +365,6 @@ impl WebDocument {
             redo: Vec::new(),
             tool: WebTool::default(),
             settings: WebTool::ALL.map(BrushSettings::for_tool),
-            brush_blend_mode: LayerBlendMode::Normal,
             foreground: [0, 0, 0, 255],
             background: [255; 4],
             evaluator: RoundBrushEvaluator::default(),
@@ -445,23 +465,19 @@ impl WebDocument {
         self.redo.len()
     }
 
-    #[must_use]
-    pub const fn brush_blend_mode(&self) -> LayerBlendMode {
-        self.brush_blend_mode
-    }
-
-    /// Sets the transient image brush blend mode.
     /// # Errors
     /// Rejects changes while drawing or with a different tool or mask target.
     pub fn set_brush_blend_mode(&mut self, mode: LayerBlendMode) -> Result<(), WebError> {
         self.require_idle()?;
-        if self.tool != WebTool::SoftBrush
-            || self.brush_settings().mode.is_wet()
+        if !self
+            .brush_settings()
+            .mode
+            .supports_blend(self.tool.drawing_tool())
             || self.raster_target() != nyatidraw_api::RasterEditTarget::Image(self.active_layer())
         {
             return Err(WebError::InvalidBrush);
         }
-        self.brush_blend_mode = mode;
+        self.settings[self.tool as usize].blend_mode = mode;
         Ok(())
     }
 

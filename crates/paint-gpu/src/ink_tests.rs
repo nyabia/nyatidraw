@@ -489,6 +489,61 @@ fn pencil_and_pattern_coverage_do_not_shift_across_tile_edges() {
 }
 
 #[test]
+fn changing_blend_on_transparent_pixels_keeps_the_paper_grain_and_round_core_across_tiles() {
+    use nyatidraw_api::LayerBlendMode;
+    use nyatidraw_brush::{DabSurface, PencilGrain};
+    let gpu = HeadlessInk::renderer().unwrap();
+    let mut painter = GpuRoundDabPainter::new(&gpu.device, &gpu.queue, [0., 0., 0., 1.]);
+    let graphite = |continuous| {
+        DabSurface::Graphite(PencilGrain {
+            deposit: 188,
+            origin: [0; 2],
+            undercoat: true,
+            continuous,
+        })
+    };
+    for surface in [DabSurface::Smooth, graphite(true), graphite(false)] {
+        let tip = BrushDab {
+            radius_px: 32.,
+            hardness: 0.5,
+            surface,
+            ..dab(0.5)
+        };
+        let whole = painter.create_working_tile(96, 96);
+        painter.apply(&whole, &[tip.to_local(-48, -48)]);
+        let pixels = whole
+            .readback_rgba8(&gpu.device, &gpu.queue)
+            .unwrap()
+            .pixels;
+        let mut blended = Tiles::new();
+        paint(
+            &mut blended,
+            &[tip],
+            BrushEffect::Blend(LayerBlendMode::Multiply, [0, 0, 0, 255]),
+            false,
+            None,
+        );
+        for y in -33..=33 {
+            for x in -33..=33 {
+                let index = usize::try_from((y + 48) * 96 + x + 48).unwrap();
+                let alpha = pixel(&blended, x, y)[3];
+                assert!(
+                    alpha.abs_diff(pixels[index * 4 + 3]) <= 1,
+                    "{surface:?} at {x}, {y}"
+                );
+            }
+        }
+        if matches!(surface, DabSurface::Smooth) {
+            let alpha = |x| pixel(&blended, x, 0)[3];
+            assert_eq!(alpha(15), 255);
+            assert!((126..=129).contains(&alpha(24)));
+            assert_eq!(alpha(33), 0);
+            assert!((0..33).all(|x| alpha(x) >= alpha(x + 1)));
+        }
+    }
+}
+
+#[test]
 fn periodic_ink_cannot_shift_at_signed_origins_or_when_blending() {
     use nyatidraw_api::{Grain, LayerBlendMode, Stamp, TipShape};
     use nyatidraw_brush::{DabSurface, Imprint};

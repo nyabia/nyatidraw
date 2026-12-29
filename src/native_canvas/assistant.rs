@@ -54,7 +54,6 @@ pub(crate) struct Stroke {
     pub color: [u8; 4],
     pub points: Vec<[f64; 3]>,
     pub seed: u64,
-    pub blend: nyatidraw_api::LayerBlendMode,
 }
 
 impl ActiveCanvas {
@@ -116,7 +115,6 @@ impl ActiveCanvas {
                 let mut drawing = self.drawing;
                 drawing.apply_brush_preset(stroke.brush);
                 drawing.color = stroke.color;
-                drawing.brush_blend_mode = stroke.blend;
                 self.enqueue_artwork(
                     WorkerRequest::PaintPath {
                         stroke: Box::new(stroke),

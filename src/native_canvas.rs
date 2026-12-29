@@ -221,7 +221,6 @@ struct DrawingConfig {
     size_tenths: u16,
     opacity_u16: u16,
     brush_settings: BrushSettings,
-    brush_blend_mode: nyatidraw_api::LayerBlendMode,
     remembered: [RememberedBrush; 6],
     last_painting_slot: usize,
     color: [u8; 4],
@@ -258,7 +257,6 @@ impl DrawingConfig {
     fn stage_projection(&self, projection: &mut ProjectionState) {
         projection.stage_pencil_template(self.pencil_template);
         projection.stage_brush_settings(self.brush_settings);
-        projection.stage_brush_blend_mode(self.brush_blend_mode);
         projection.stage_drawing_controls(
             self.tool,
             self.size_tenths,
@@ -277,7 +275,6 @@ impl DrawingConfig {
             size_tenths: projection.brush_size_tenths,
             opacity_u16: projection.brush_opacity_u16,
             brush_settings: projection.brush_settings,
-            brush_blend_mode: projection.brush_blend_mode,
             remembered: [
                 RememberedBrush::for_tool(DrawingTool::Pencil),
                 RememberedBrush::for_tool(DrawingTool::Pen),
@@ -433,11 +430,7 @@ impl DrawingConfig {
             size_min_ratio: f32::from(self.brush_settings.size_minimum_u16) / f32::from(u16::MAX),
             opacity_min_ratio: f32::from(self.brush_settings.opacity_minimum_u16)
                 / f32::from(u16::MAX),
-            hardness: if coloring {
-                1.0
-            } else {
-                f32::from(self.brush_settings.hardness_u16) / f32::from(u16::MAX)
-            },
+            hardness: f32::from(self.brush_settings.hardness_u16) / f32::from(u16::MAX),
             ..LIVE_BRUSH
         }
         .with_wide_round_spacing();
@@ -2834,7 +2827,16 @@ impl ActiveCanvas {
                             self.drawing.brush_settings.hardness_u16 = hardness;
                         }
                         ToolCommand::SetBrushBlendMode(mode) => {
-                            self.drawing.brush_blend_mode = mode;
+                            if !self
+                                .drawing
+                                .brush_settings
+                                .mode
+                                .supports_blend(self.drawing.tool)
+                                || self.stroke.selected_mask.is_some()
+                            {
+                                return Err(CommandRejectReason::UnsupportedCommand);
+                            }
+                            self.drawing.brush_settings.blend_mode = mode;
                         }
                         ToolCommand::SetSmoothing(strength) => {
                             self.drawing.brush_settings.smoothing = strength.min(100);
@@ -8096,7 +8098,7 @@ mod tests {
                 drawing.select_tool(DrawingTool::Brush);
                 drawing.brush_settings.mode = mode;
                 if mode == BrushMode::Coloring {
-                    drawing.brush_blend_mode = nyatidraw_api::LayerBlendMode::Multiply;
+                    drawing.brush_settings.blend_mode = nyatidraw_api::LayerBlendMode::Multiply;
                 }
                 drawing.color = [0, 255, 0, 255];
                 drawing.size_tenths = 120;

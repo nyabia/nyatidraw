@@ -306,6 +306,7 @@ impl Pipelines {
                 concat!(
                     include_str!("blend.wgsl"),
                     include_str!("material.wgsl"),
+                    include_str!("coverage.wgsl"),
                     include_str!("effects.wgsl")
                 )
                 .into(),

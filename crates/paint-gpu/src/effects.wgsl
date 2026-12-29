@@ -56,20 +56,20 @@ fn brush_coverage(xy: vec2<u32>) -> f32 {
     if (dab.material.x >> 31u) != 0u {
         return material_coverage(delta, dab.radius, dab.hardness, xy, dab.material.xyz, dab.stamp);
     }
+    let point = vec2<f32>(xy) + vec2<f32>(0.5);
+    if dab.operation >= 64u || dab.radius < 3.0 {
+        return round_coverage(point, dab.center, dab.radius, dab.hardness);
+    }
     let feather = dab.radius * (1.0 - dab.hardness);
-    if dab.radius >= 3.0 {
-        let outer = dab.radius + max(0.0, 1.0 - feather) * 0.5;
-        return smoothstep(0.0, max(1.0, feather), outer - length(delta));
+    let outer = dab.radius + max(0.0, 1.0 - feather) * 0.5;
+    return smoothstep(0.0, max(1.0, feather), outer - length(delta));
+}
+
+fn brush_strength(xy: vec2<u32>) -> f32 {
+    if dab.material.x != 0u && (dab.material.x >> 31u) == 0u {
+        return pencil_strength(xy, dab.center, dab.radius, dab.material.xyz, dab.strength, selected(xy));
     }
-    var covered = 0.0;
-    for (var i = 0u; i < 16u; i++) {
-        let sample_at = delta + vec2<f32>(f32(i % 4u), f32(i / 4u)) * 0.25 - vec2<f32>(0.375);
-        let dist = length(sample_at);
-        if dist <= dab.radius {
-            covered += select(smoothstep(0.0, max(0.000001, feather), dab.radius - dist), 1.0, feather == 0.0);
-        }
-    }
-    return covered / 16.0;
+    return brush_coverage(xy) * dab.strength * selected(xy);
 }
 
 @compute @workgroup_size(8, 8)
@@ -114,7 +114,7 @@ fn sample_brush(xy: vec2<u32>) -> vec4<u32> {
 @compute @workgroup_size(8, 8)
 fn paint(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= dab.size) { return; }
-    let strength = brush_coverage(id.xy) * dab.strength * selected(id.xy);
+    let strength = brush_strength(id.xy);
     if strength <= 0.0 { return; }
     let index = id.y * dab.stride + buffer_x(id.x, dab.columns);
     let old = channels(output_pixels[index]);

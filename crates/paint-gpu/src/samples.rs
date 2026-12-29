@@ -15,7 +15,7 @@ pub struct BrushSamplePainter {
     brush: GpuRoundDabPainter,
     eraser: Option<GpuRoundDabPainter>,
     tile: GpuWorkingTile,
-    wet: Option<(GpuCompositeScene, Vec<u8>)>,
+    effects: Option<EffectSample>,
 }
 
 impl BrushSamplePainter {
@@ -27,7 +27,7 @@ impl BrushSamplePainter {
             brush,
             eraser: None,
             tile,
-            wet: None,
+            effects: None,
         }
     }
 
@@ -43,10 +43,16 @@ impl BrushSamplePainter {
         let device = &self.brush.device;
         let queue = &self.brush.queue;
         let texture = if let Some(effect) = effect {
-            if self.wet.is_none() {
-                self.wet = Some(wet_target(device, queue)?);
+            if self.effects.is_none() {
+                self.effects = Some(EffectSample::new(device, queue)?);
             }
-            let (scene, background) = self.wet.as_mut().ok_or("missing wet sample")?;
+            let sample = self.effects.as_mut().ok_or("missing effect sample")?;
+            let background = if uses_pickup(effect, dabs) {
+                &sample.paint
+            } else {
+                &sample.values
+            };
+            let scene = &mut sample.scene;
             scene
                 .upload_layer_rgba8(LAYER, background)
                 .map_err(|e| format!("{e:?}"))?;
@@ -102,25 +108,54 @@ impl BrushSamplePainter {
     }
 }
 
-fn wet_target(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> Result<(GpuCompositeScene, Vec<u8>), String> {
-    let tree = sample_tree(None)?;
-    let scene =
-        GpuCompositeScene::new(device, queue, [256, 128], tree).map_err(|e| format!("{e:?}"))?;
-    let cold = srgb8_to_linear_premultiplied([28, 85, 154, 255]);
-    let warm = srgb8_to_linear_premultiplied([249, 167, 73, 255]);
-    let row: Vec<_> = (0..256)
-        .flat_map(|x| {
-            if x < 72 || (80..88).contains(&x) {
-                cold
-            } else {
-                warm
-            }
+fn uses_pickup(effect: BrushEffect, dabs: &[BrushDab]) -> bool {
+    !matches!(effect, BrushEffect::Blend(..)) || dabs.iter().any(|dab| {
+        matches!(dab.surface, nyatidraw_brush::DabSurface::Material(mark) if mark.pickup > 0)
+    })
+}
+
+struct EffectSample {
+    scene: GpuCompositeScene,
+    paint: Vec<u8>,
+    values: Vec<u8>,
+}
+
+impl EffectSample {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, String> {
+        let scene = GpuCompositeScene::new(device, queue, [256, 128], sample_tree(None)?)
+            .map_err(|e| format!("{e:?}"))?;
+        let cold = srgb8_to_linear_premultiplied([28, 85, 154, 255]);
+        let warm = srgb8_to_linear_premultiplied([249, 167, 73, 255]);
+        let paint = (0..256)
+            .flat_map(|x| {
+                if x < 72 || (80..88).contains(&x) {
+                    cold
+                } else {
+                    warm
+                }
+            })
+            .collect::<Vec<_>>()
+            .repeat(128);
+        let dark = srgb8_to_linear_premultiplied([104, 104, 104, 255]);
+        let light = srgb8_to_linear_premultiplied([215, 215, 215, 255]);
+        let values = (0..256)
+            .flat_map(|x| {
+                if x < WIDTH / 3 {
+                    dark
+                } else if x < WIDTH * 2 / 3 {
+                    [0; 4]
+                } else {
+                    light
+                }
+            })
+            .collect::<Vec<_>>()
+            .repeat(128);
+        Ok(Self {
+            scene,
+            paint,
+            values,
         })
-        .collect();
-    Ok((scene, row.repeat(128)))
+    }
 }
 
 pub(super) fn sample_tree(

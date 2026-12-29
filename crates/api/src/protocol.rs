@@ -549,15 +549,71 @@ impl BrushMode {
     pub const fn is_valid_for(self, tool: DrawingTool) -> bool {
         matches!(tool, DrawingTool::Brush) || matches!(self, Self::Soft)
     }
+
+    #[must_use]
+    pub const fn supports_blend(self, tool: DrawingTool) -> bool {
+        !self.is_wet()
+            && matches!(
+                tool,
+                DrawingTool::Pencil | DrawingTool::Pen | DrawingTool::Brush
+            )
+    }
+
+    #[must_use]
+    pub fn effect(
+        self,
+        tool: DrawingTool,
+        blend: LayerBlendMode,
+        pickup: u8,
+        color: [u8; 4],
+    ) -> Option<crate::BrushEffect> {
+        use crate::BrushEffect;
+        match (tool, self) {
+            (DrawingTool::Brush, Self::Smudge) => Some(BrushEffect::Smudge),
+            (DrawingTool::Brush, Self::Blur) => Some(BrushEffect::Blur),
+            _ if self.supports_blend(tool) && (blend != LayerBlendMode::Normal || pickup > 0) => {
+                Some(BrushEffect::Blend(blend, color))
+            }
+            _ => None,
+        }
+    }
+
+    /// Recover the radius actually drawn by the old tip mappings, once on import.
+    #[must_use]
+    pub fn previous_hardness(
+        self,
+        tool: DrawingTool,
+        size_px: f32,
+        stored: f32,
+        legacy_tip: bool,
+        material: crate::BrushMaterial,
+    ) -> f32 {
+        match (tool, self) {
+            (DrawingTool::Brush, Self::Smudge | Self::Blur) => stored * 0.70,
+            (DrawingTool::Brush, Self::Coloring) => {
+                if legacy_tip {
+                    1.0
+                } else {
+                    0.86
+                }
+            }
+            (DrawingTool::Brush, Self::Soft) if !legacy_tip => 0.34 + 0.58 * stored,
+            (DrawingTool::Pen, _) if !legacy_tip && material == crate::BrushMaterial::PLAIN => {
+                stored.max(1.0 - 2.4 / size_px)
+            }
+            _ => stored,
+        }
+    }
 }
 
-/// Fixed-point, session-only controls for the current brush template.
+/// Fixed-point controls shared by the active brush and named presets.
 /// Ratios use the full `u16` range; no raw input or renderer state crosses UI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BrushSettings {
     pub material: crate::BrushMaterial,
     /// Applies to Brush; wet modes identify the independent Smudge tool in the UI.
     pub mode: BrushMode,
+    pub blend_mode: LayerBlendMode,
     /// Old tool state and named presets retain their original tip and pressure response.
     pub legacy_tip: bool,
     pub size_pressure: bool,
@@ -574,9 +630,40 @@ impl BrushSettings {
     pub const SOFT_ERASER_HARDNESS_U16: u16 = 16_384;
 
     #[must_use]
+    pub fn valid_for(self, tool: DrawingTool) -> bool {
+        self.smoothing <= 100
+            && self.mode.is_valid_for(tool)
+            && self.material.valid_for(tool, self.mode)
+            && (self.blend_mode == LayerBlendMode::Normal || self.mode.supports_blend(tool))
+    }
+
+    #[must_use]
+    pub fn flags(self) -> u8 {
+        u8::from(self.size_pressure)
+            | (u8::from(self.opacity_pressure) << 1)
+            | (self.mode.tag() << 2)
+            | (u8::from(self.legacy_tip) << 4)
+            | (self.blend_mode.tag() << 5)
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn migrate_hardness(&mut self, tool: DrawingTool, size_tenths: u16) {
+        let max = f32::from(u16::MAX);
+        let actual = self.mode.previous_hardness(
+            tool,
+            f32::from(size_tenths) / 10.0,
+            f32::from(self.hardness_u16) / max,
+            self.legacy_tip,
+            self.material,
+        );
+        self.hardness_u16 = (actual * max).round() as u16;
+    }
+
+    #[must_use]
     pub const fn for_smudge() -> Self {
         Self {
             mode: BrushMode::Smudge,
+            hardness_u16: 5_505,
             ..Self::for_tool(DrawingTool::Brush)
         }
     }
@@ -593,13 +680,14 @@ impl BrushSettings {
                 BrushMode::Soft
             },
             legacy_tip: false,
+            blend_mode: LayerBlendMode::Normal,
             material: crate::BrushMaterial::PLAIN,
             size_pressure: true,
             opacity_pressure: matches!(tool, DrawingTool::Pen | DrawingTool::Brush),
             size_minimum_u16: 0,
             opacity_minimum_u16: 0,
             hardness_u16: match tool {
-                DrawingTool::Brush => 7_864,
+                DrawingTool::Brush => 56_360,
                 DrawingTool::Pen => 60_292,
                 _ => u16::MAX,
             },
@@ -612,6 +700,7 @@ impl BrushSettings {
         Self {
             mode: BrushMode::Soft,
             legacy_tip: false,
+            blend_mode: LayerBlendMode::Normal,
             material: crate::BrushMaterial::PLAIN,
             size_pressure: true,
             opacity_pressure: true,
@@ -750,6 +839,31 @@ pub enum LayerBlendMode {
     Screen,
     Add,
     Overlay,
+}
+
+impl LayerBlendMode {
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Multiply => 1,
+            Self::Screen => 2,
+            Self::Add => 3,
+            Self::Overlay => 4,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Normal),
+            1 => Some(Self::Multiply),
+            2 => Some(Self::Screen),
+            3 => Some(Self::Add),
+            4 => Some(Self::Overlay),
+            _ => None,
+        }
+    }
 }
 
 /// Maps straight sRGB luminance between two display colors, preserving alpha.
@@ -1017,7 +1131,6 @@ pub struct UiProjection {
     pub recent_brush_sizes: Vec<u16>,
     pub brush_opacity_u16: u16,
     pub brush_settings: BrushSettings,
-    pub brush_blend_mode: LayerBlendMode,
     pub brush_presets: Vec<crate::NamedBrushPreset>,
     pub brush_presets_writable: bool,
     /// Straight sRGB8 UI color; alpha is linear. Convert before artwork commands.
@@ -1067,7 +1180,6 @@ impl UiProjection {
             recent_brush_sizes: Vec::new(),
             brush_opacity_u16: u16::MAX,
             brush_settings: BrushSettings::for_tool(DrawingTool::Pen),
-            brush_blend_mode: LayerBlendMode::Normal,
             brush_presets: Vec::new(),
             brush_presets_writable: true,
             brush_color: [0, 0, 0, 255],

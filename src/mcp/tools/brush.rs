@@ -19,7 +19,7 @@ pub(super) fn register(list: &mut Vec<Tool>) {
     ));
     list.push(Tool::new(
         "draw_stroke",
-        "Paint one document-space path on a visible unlocked raster with the editor GPU brush. Points are [x,y] or [x,y,pressure] in 0..1. A single point makes a contact. Use list_brushes to choose a preset. A custom 16x16 stamp uses # and . rows. User brush settings stay unchanged.",
+        "Paint one document-space path on a visible unlocked raster with the editor GPU brush. Points are [x,y] or [x,y,pressure] in 0..1. A single point makes a contact. Use list_brushes to choose a preset. A custom 16x16 stamp uses # and . rows. Blend and hardness default to the preset. Hardness is the 0–100% solid core radius on round tips, unavailable on graphite. User brush settings stay unchanged.",
         false,
         json!({
             "layer": text_field("r:ID, defaults to active layer"),
@@ -28,6 +28,7 @@ pub(super) fn register(list: &mut Vec<Tool>) {
             "size": {"type": "number","minimum": 0.1,"maximum": 512},
             "opacity": {"type": "number","exclusiveMinimum": 0,"maximum": 1},
             "seed": integer(0,u32::MAX.into()),
+            "hardness": integer(0,100),
             "blend": choices(&["normal","multiply","screen","add","overlay"]),
             "points": {"type": "array","items": {"type": "array","items": {"type": "number"},"minItems": 2,"maxItems": 3},"minItems": 1,"maxItems": 4096},
             "tip": choices(&["round","flat","bristle","leaf","grass","cloud","star","spark","petal","chalk","stamp"]),
@@ -68,18 +69,14 @@ fn presets(ui: &UiProjection) -> Vec<(String, &str, BrushPresetValues)> {
             },
         ));
     }
-    for (section, tool, mode) in [
-        ("pen", DrawingTool::Pen, BrushMode::Soft),
-        ("brush", DrawingTool::Brush, BrushMode::Soft),
-        ("wet", DrawingTool::Brush, BrushMode::Smudge),
-        ("eraser", DrawingTool::Eraser, BrushMode::Soft),
+    for (tool, mode) in [
+        (DrawingTool::Pen, BrushMode::Soft),
+        (DrawingTool::Brush, BrushMode::Soft),
+        (DrawingTool::Brush, BrushMode::Smudge),
+        (DrawingTool::Eraser, BrushMode::Soft),
     ] {
-        for (i, item) in choices(tool, mode).iter().enumerate() {
-            out.push((
-                format!("{section}.{}", i + 1),
-                item.name,
-                item.with_smoothing(0),
-            ));
+        for item in choices(tool, mode) {
+            out.push((item.id.to_owned(), item.name, item.with_smoothing(0)));
         }
     }
     for (i, item) in ui.brush_presets.iter().enumerate() {
@@ -94,7 +91,9 @@ fn list_brushes(_: &mut Endpoint, snapshot: &Snapshot, _: &Value) -> Result<Outp
         "id":id,"name":name,"size":f32::from(p.size_tenths)/10.,"opacity":f32::from(p.opacity_u16)/65535.,
         "tip":format!("{:?}",p.settings.material.shape),"grain":format!("{:?}",p.settings.material.grain),
         "mode":format!("{:?}",p.settings.mode),"pickup":p.settings.material.pickup,
-        "pressureSize":p.settings.size_pressure,"pressureOpacity":p.settings.opacity_pressure
+        "blend":format!("{:?}",p.settings.blend_mode).to_ascii_lowercase(),
+        "hardness":(p.tool != DrawingTool::Pencil).then_some((u32::from(p.settings.hardness_u16) * 100 + 32767) / 65535),
+        "pressureSize":p.settings.size_pressure,"pressureOpacity":p.settings.mode != BrushMode::Coloring && p.settings.opacity_pressure
     })).collect::<Vec<_>>();
     Ok(Output::data(
         json!({"revision":snapshot.ui.revision.0,"brushes":brushes}),
@@ -194,11 +193,19 @@ fn draw(endpoint: &mut Endpoint, snapshot: &Snapshot, args: &Value) -> Result<Ou
         brush.opacity_u16 = quantize(opacity, u16::MAX);
     }
     material(args, &mut brush.settings.material)?;
-    let blend = layers::blend(args["blend"].as_str().unwrap_or("normal"))?;
-    if blend != LayerBlendMode::Normal
-        && (brush.tool != DrawingTool::Brush || brush.settings.mode.is_wet())
+    if let Some(hardness) = args["hardness"].as_f64() {
+        if brush.tool == DrawingTool::Pencil {
+            return Err("Graphite uses its own grain instead of a hardness setting.".into());
+        }
+        brush.settings.hardness_u16 = quantize(hardness / 100.0, u16::MAX);
+    }
+    if let Some(name) = args["blend"].as_str() {
+        brush.settings.blend_mode = layers::blend(name)?;
+    }
+    if brush.settings.blend_mode != LayerBlendMode::Normal
+        && !brush.settings.mode.supports_blend(brush.tool)
     {
-        return Err("Non-normal blend requires a dry brush preset.".into());
+        return Err("Blend modes require a pencil, pen or dry brush.".into());
     }
     if !brush.valid() {
         return Err("Invalid size, opacity or material for this tool. Try a brush preset.".into());
@@ -233,7 +240,6 @@ fn draw(endpoint: &mut Endpoint, snapshot: &Snapshot, args: &Value) -> Result<Ou
         layer,
         brush,
         points,
-        blend,
         color: args
             .get("color")
             .map(color)

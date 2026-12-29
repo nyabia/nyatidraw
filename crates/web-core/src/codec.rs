@@ -9,7 +9,9 @@ use crate::{
     MAX_RESIDENT_TILE_KEYS, TILE_BYTE_LEN, TileKey, TileSnapshot, WebDocument, WebError, WebTool,
 };
 
-const MAGIC: &[u8; 8] = b"NYWEB005";
+const MAGIC: &[u8; 8] = b"NYWEB007";
+const TEXTURED_MAGIC: &[u8; 8] = b"NYWEB008";
+const SMUDGE_MAGIC: &[u8; 8] = b"NYWEB005";
 const MATERIAL_MAGIC: &[u8; 8] = b"NYWEB006";
 const WET_MAGIC: &[u8; 8] = b"NYWEB004";
 const COLORING_MAGIC: &[u8; 8] = b"NYWEB003";
@@ -23,6 +25,8 @@ impl WebDocument {
     #[must_use]
     pub fn has_portable_header(bytes: &[u8]) -> bool {
         bytes.starts_with(MAGIC)
+            || bytes.starts_with(TEXTURED_MAGIC)
+            || bytes.starts_with(SMUDGE_MAGIC)
             || bytes.starts_with(MATERIAL_MAGIC)
             || bytes.starts_with(WET_MAGIC)
             || bytes.starts_with(COLORING_MAGIC)
@@ -102,7 +106,7 @@ impl WebDocument {
             .iter()
             .any(|s| s.material != nyatidraw_api::BrushMaterial::PLAIN)
         {
-            bytes[..8].copy_from_slice(MATERIAL_MAGIC);
+            bytes[..8].copy_from_slice(TEXTURED_MAGIC);
             for brush in &self.settings {
                 bytes.extend_from_slice(&brush.material.encode());
             }
@@ -120,26 +124,12 @@ impl WebDocument {
     /// Bounds bytes, counts, names, coordinates and allocations before use; rejects
     /// unknown versions, damaged checksums, duplicate keys, invalid alpha and trailing bytes.
     pub fn decode_portable(bytes: &[u8]) -> Result<Self, WebError> {
-        if bytes.len() > MAX_PORTABLE_BYTES {
-            return Err(WebError::LimitExceeded);
-        }
-        if bytes.len() < MAGIC.len() + CHECKSUM_BYTES {
-            return Err(WebError::InvalidPortable);
-        }
-        if !Self::has_portable_header(bytes) {
-            return Err(WebError::UnsupportedVersion);
-        }
-        let separate_smudge = bytes.starts_with(MAGIC) || bytes.starts_with(MATERIAL_MAGIC);
+        let mut reader = checked_payload(bytes)?;
+        let has_blend = bytes.starts_with(MAGIC) || bytes.starts_with(TEXTURED_MAGIC);
+        let separate_smudge =
+            has_blend || bytes.starts_with(SMUDGE_MAGIC) || bytes.starts_with(MATERIAL_MAGIC);
         let max_flags = portable_settings_flags(bytes);
         let has_color_effect = !bytes.starts_with(LEGACY_MAGIC);
-        let (payload, checksum) = bytes.split_at(bytes.len() - CHECKSUM_BYTES);
-        if blake3::hash(payload).as_bytes() != checksum {
-            return Err(WebError::InvalidPortable);
-        }
-        let mut reader = Reader {
-            bytes: payload,
-            offset: MAGIC.len(),
-        };
         let mut document = Self::new(CanvasSpec {
             width_px: reader.u32()?,
             height_px: reader.u32()?,
@@ -204,8 +194,16 @@ impl WebDocument {
             decode_pressure_minima(&mut reader, &mut smudge)?;
             document.settings[WebTool::Smudge as usize] = smudge;
         }
-        if bytes.starts_with(MATERIAL_MAGIC) {
+        if bytes.starts_with(MATERIAL_MAGIC) || bytes.starts_with(TEXTURED_MAGIC) {
             decode_materials(&mut reader, &mut document.settings)?;
+        }
+        if !has_blend {
+            for (tool, brush) in WebTool::ALL
+                .into_iter()
+                .zip(&mut document.settings[..tool_count])
+            {
+                brush.migrate_hardness(tool);
+            }
         }
         if reader.offset != reader.bytes.len() {
             return Err(WebError::InvalidPortable);
@@ -220,8 +218,32 @@ impl WebDocument {
     }
 }
 
+fn checked_payload(bytes: &[u8]) -> Result<Reader<'_>, WebError> {
+    if bytes.len() > MAX_PORTABLE_BYTES {
+        return Err(WebError::LimitExceeded);
+    }
+    if bytes.len() < MAGIC.len() + CHECKSUM_BYTES {
+        return Err(WebError::InvalidPortable);
+    }
+    if !WebDocument::has_portable_header(bytes) {
+        return Err(WebError::UnsupportedVersion);
+    }
+    let (payload, checksum) = bytes.split_at(bytes.len() - CHECKSUM_BYTES);
+    if blake3::hash(payload).as_bytes() != checksum {
+        return Err(WebError::InvalidPortable);
+    }
+    Ok(Reader {
+        bytes: payload,
+        offset: MAGIC.len(),
+    })
+}
+
 fn portable_settings_flags(bytes: &[u8]) -> u8 {
-    if bytes.starts_with(MATERIAL_MAGIC) || bytes.starts_with(MAGIC) || bytes.starts_with(WET_MAGIC)
+    if bytes.starts_with(MAGIC) || bytes.starts_with(TEXTURED_MAGIC) {
+        0x7f
+    } else if bytes.starts_with(MATERIAL_MAGIC)
+        || bytes.starts_with(SMUDGE_MAGIC)
+        || bytes.starts_with(WET_MAGIC)
     {
         0b1111
     } else if bytes.starts_with(COLORING_MAGIC) {
@@ -235,11 +257,7 @@ fn encode_settings(bytes: &mut Vec<u8>, settings: BrushSettings) {
     for value in [settings.size_px, settings.opacity, settings.hardness] {
         put_u32(bytes, value.to_bits());
     }
-    bytes.push(
-        u8::from(settings.size_pressure)
-            | (settings.mode.tag() << 1)
-            | (u8::from(settings.legacy_tip) << 3),
-    );
+    bytes.push(settings.flags());
     bytes.push(u8::from(settings.opacity_pressure));
     bytes.push(settings.smoothing);
 }
@@ -278,6 +296,7 @@ fn decode_settings(
     };
     BrushSettings {
         mode,
+        blend_mode: LayerBlendMode::from_tag(flags >> 4).ok_or(WebError::InvalidPortable)?,
         legacy_tip: max_flags < 15 || flags & 8 != 0,
         size_px,
         opacity,

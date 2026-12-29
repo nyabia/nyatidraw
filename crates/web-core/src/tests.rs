@@ -336,6 +336,7 @@ fn artist_and_legacy_round_taps_keep_their_distinct_opacity_and_falloff() {
             .set_brush_settings(BrushSettings {
                 mode,
                 legacy_tip,
+                hardness: if legacy_tip { 0.12 } else { 0.41 },
                 opacity,
                 ..settings
             })
@@ -360,6 +361,7 @@ fn portable_round_trip_keeps_pixels_layers_preferences_and_rejects_damage_atomic
     document
         .set_brush_settings(BrushSettings {
             size_px: 12.0,
+            blend_mode: LayerBlendMode::Screen,
             size_minimum_u16: 3_000,
             opacity_minimum_u16: 5_000,
             smoothing: 15,

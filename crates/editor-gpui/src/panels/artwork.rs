@@ -455,10 +455,13 @@ fn painting_subtools(ui: &mut PanelUi, p: &UiProjection, custom_selected: bool) 
             (PencilTemplate::Mechanical2H, "2H 샤프펜슬"),
             (PencilTemplate::Graphite2B, "2B 연필"),
         ] {
-            let mut values = current;
-            values.pencil_template = template;
-            values.settings.legacy_tip = false;
-            values.size_tenths = 120;
+            let values = BrushPresetValues {
+                tool: DrawingTool::Pencil,
+                pencil_template: template,
+                size_tenths: 120,
+                opacity_u16: u16::MAX,
+                settings: nyatidraw_api::BrushSettings::for_pencil_template(template),
+            };
             tiles = tiles.child(preset_tile(
                 ui,
                 p,
@@ -861,8 +864,7 @@ fn save_preset(ui: &mut PanelUi, p: &UiProjection, mut panel: Div) -> Div {
 }
 
 fn can_select_brush_mode(p: &UiProjection) -> bool {
-    p.drawing_tool == DrawingTool::Brush
-        && !p.brush_settings.mode.is_wet()
+    p.brush_settings.mode.supports_blend(p.drawing_tool)
         && !matches!(p.raster_target, Some(RasterEditTarget::Mask { .. }))
 }
 
@@ -874,7 +876,7 @@ fn brush_mode_menu(ui: &PanelUi, p: &UiProjection) -> impl IntoElement {
         (LayerBlendMode::Add, "더하기"),
         (LayerBlendMode::Overlay, "오버레이"),
     ];
-    let selected = p.brush_blend_mode;
+    let selected = p.brush_settings.blend_mode;
     let name = choices
         .iter()
         .find(|(mode, _)| *mode == selected)
@@ -887,7 +889,7 @@ fn brush_mode_menu(ui: &PanelUi, p: &UiProjection) -> impl IntoElement {
         .min_h(px(if ui.view.compact_workspace { 44. } else { 30. }))
         .when(!is_panel_rail(ui), |b| {
             b.w_full()
-                .child(div().flex_1().text_left().child("브러시 모드"))
+                .child(div().flex_1().text_left().child("합성 모드"))
                 .child(name)
                 .child(icon(IconName::ChevronDown))
         })
@@ -901,8 +903,8 @@ fn brush_mode_menu(ui: &PanelUi, p: &UiProjection) -> impl IntoElement {
                     .child(name),
             )
         })
-        .tooltip(name)
-        .accessibility_label("브러시 모드")
+        .tooltip("현재 레이어에 붓 색을 합성하는 방식")
+        .accessibility_label("합성 모드")
         .disabled(busy(p))
         .dropdown_menu(move |mut menu, _, cx| {
             host.pen_scroll().block_stock_popup(cx);
@@ -1006,6 +1008,18 @@ fn property_strip(ui: &mut PanelUi, p: &UiProjection) -> Div {
             NumberScale::Percent { min: 1 },
             |n| EditorCommand::Tool(ToolCommand::SetOpacityU16(ratio(n))),
         ))
+        .when(tool != DrawingTool::Pencil, |d| {
+            let hardness = percent(p.brush_settings.hardness_u16);
+            d.child(brush_value_popover(
+                ui,
+                p,
+                "경도",
+                format!("{hardness}%"),
+                hardness,
+                NumberScale::Percent { min: 0 },
+                |n| EditorCommand::Tool(ToolCommand::SetHardnessU16(ratio(n))),
+            ))
+        })
         .when(brush_tip::available(p), |d| {
             d.child(brush_tip::button(ui, p, true))
         })
@@ -1238,11 +1252,7 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
     if wet {
         panel = panel.child("현재 레이어의 기존 색에만 작용합니다. 전경색은 사용하지 않습니다.");
     }
-    if coloring {
-        panel = panel.child(
-            "단단한 원형은 가장자리만 부드럽게 칠합니다. 필압은 농도에 영향을 주지 않습니다.",
-        );
-    } else if p.drawing_tool != DrawingTool::Pencil {
+    if p.drawing_tool != DrawingTool::Pencil {
         panel = panel.child(ui.number_slider(
             "경도",
             target,

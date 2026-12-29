@@ -1,4 +1,4 @@
-use nyatidraw_api::{BrushEffect, BrushMode, DrawingTool, UiProjection};
+use nyatidraw_api::{BrushEffect, DrawingTool, UiProjection};
 use nyatidraw_brush::{BrushDab, BrushEvaluator, RoundBrushEvaluator, begin_round_stroke};
 use nyatidraw_input::{PenButtons, Point, PointerPhase, PressurePreset, StylusSample};
 use nyatidraw_tiles::color::srgb8_to_linear_premultiplied;
@@ -52,17 +52,23 @@ pub fn prepare(
     let samples: Vec<_> = (1..=48).map(sample).collect();
     evaluator.push(&mut stroke, &samples, &mut dabs);
     evaluator.end(stroke, &mut dabs);
-    let effect = match (projection.drawing_tool, projection.brush_settings.mode) {
-        (DrawingTool::Brush, BrushMode::Smudge) => Some(BrushEffect::Smudge),
-        (DrawingTool::Brush, BrushMode::Blur) => Some(BrushEffect::Blur),
-        (DrawingTool::Brush, _) if preset.material.pickup > 0 => Some(BrushEffect::Blend(
-            projection.brush_blend_mode,
-            srgb8_to_linear_premultiplied(projection.brush_color),
-        )),
-        _ => None,
+    let color = srgb8_to_linear_premultiplied(projection.brush_color);
+    let settings = projection.brush_settings;
+    let effect = if matches!(
+        projection.raster_target,
+        Some(nyatidraw_api::RasterEditTarget::Mask { .. })
+    ) {
+        None
+    } else {
+        settings.mode.effect(
+            projection.drawing_tool,
+            settings.blend_mode,
+            preset.material.pickup,
+            color,
+        )
     };
     Sample {
-        color: srgb8_to_linear_premultiplied(projection.brush_color),
+        color,
         erase: projection.drawing_tool == DrawingTool::Eraser,
         effect,
         dabs,

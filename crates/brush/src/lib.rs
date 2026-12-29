@@ -89,23 +89,8 @@ impl ArtistTip {
             Self::HardRound | Self::Eraser => 0.18,
             Self::SoftRound | Self::Wet => 0.16,
         };
-        match self {
-            Self::InkPen => {
-                if preset.material == nyatidraw_api::BrushMaterial::PLAIN {
-                    preset.hardness = preset.hardness.max(1.0 - 2.4 / preset.size_px);
-                }
-            }
-            Self::HardRound => {
-                preset.hardness = 0.86;
-                preset.opacity_pressure = false;
-            }
-            Self::SoftRound => {
-                preset.hardness = 0.34 + 0.58 * preset.hardness;
-            }
-            Self::Wet => {
-                preset.hardness *= 0.70;
-            }
-            Self::Eraser => {}
+        if matches!(self, Self::HardRound) {
+            preset.opacity_pressure = false;
         }
         preset
     }

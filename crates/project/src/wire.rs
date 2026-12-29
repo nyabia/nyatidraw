@@ -569,7 +569,7 @@ fn encode_group_node(
     output.push(u8::from(group.visible));
     output.extend_from_slice(&group.opacity_u16.to_le_bytes());
     output.push(u8::from(group.clip_to_below));
-    output.push(encode_blend_mode(group.blend_mode));
+    output.push(group.blend_mode.tag());
     let child_count = u64::try_from(group.children.len())
         .map_err(|_| WireError::InvalidData("layer child count exceeds format"))?;
     output.extend_from_slice(&child_count.to_le_bytes());
@@ -601,7 +601,7 @@ fn encode_raster_node(
     output.extend_from_slice(&layer.content_root.0.to_le_bytes());
     output.push(u8::from(layer.alpha_locked));
     output.push(u8::from(layer.clip_to_below));
-    output.push(encode_blend_mode(layer.blend_mode));
+    output.push(layer.blend_mode.tag());
     if version >= 4 {
         output.push(u8::from(layer.color_effect.is_some()));
         if let Some(effect) = layer.color_effect {
@@ -631,25 +631,8 @@ fn count_layer_node(node_count: &mut usize) -> Result<(), WireError> {
     Ok(())
 }
 
-const fn encode_blend_mode(mode: LayerBlendMode) -> u8 {
-    match mode {
-        LayerBlendMode::Normal => 0,
-        LayerBlendMode::Multiply => 1,
-        LayerBlendMode::Screen => 2,
-        LayerBlendMode::Add => 3,
-        LayerBlendMode::Overlay => 4,
-    }
-}
-
 fn decode_blend_mode(decoder: &mut Decoder<'_>) -> Result<LayerBlendMode, WireError> {
-    match decoder.u8()? {
-        0 => Ok(LayerBlendMode::Normal),
-        1 => Ok(LayerBlendMode::Multiply),
-        2 => Ok(LayerBlendMode::Screen),
-        3 => Ok(LayerBlendMode::Add),
-        4 => Ok(LayerBlendMode::Overlay),
-        _ => Err(WireError::InvalidEnum),
-    }
+    LayerBlendMode::from_tag(decoder.u8()?).ok_or(WireError::InvalidEnum)
 }
 
 fn encode_layer_name(output: &mut Vec<u8>, name: &str) -> Result<(), WireError> {

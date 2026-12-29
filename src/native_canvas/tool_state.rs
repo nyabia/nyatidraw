@@ -340,7 +340,6 @@ pub(super) fn decode(bytes: &[u8]) -> Option<DrawingConfig> {
         size_tenths: active.size_tenths,
         opacity_u16: active.opacity_u16,
         brush_settings: active.settings,
-        brush_blend_mode: nyatidraw_api::LayerBlendMode::Normal,
         color: state.color,
         background_color: state.background_color,
     })

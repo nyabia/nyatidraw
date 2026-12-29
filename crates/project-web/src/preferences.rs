@@ -58,6 +58,7 @@ pub(super) fn to_native(
             opacity_u16: opacity,
             settings: NativeBrushSettings {
                 mode: brush.mode,
+                blend_mode: brush.blend_mode,
                 legacy_tip: brush.legacy_tip,
                 material: brush.material,
                 size_pressure: brush.size_pressure,

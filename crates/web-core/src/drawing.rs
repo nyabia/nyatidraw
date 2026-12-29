@@ -78,13 +78,12 @@ impl WebDocument {
         if settings.mode == crate::BrushMode::Coloring {
             preset.id = nyatidraw_brush::BrushPresetId(21);
             preset.flow = 1.0;
-            preset.hardness = 1.0;
             preset.opacity_pressure = false;
         } else {
-            preset.hardness = settings.hardness;
             preset.opacity_pressure = settings.opacity_pressure;
         }
         let mut preset = BrushPreset {
+            hardness: settings.hardness,
             material: settings.material,
             size_px: settings.size_px,
             opacity: settings.opacity,
@@ -128,30 +127,26 @@ impl WebDocument {
         }
         self.require_idle()?;
         let mut sample = make_sample(point, 1, PointerPhase::Begin)?;
-        let wet = match self.brush_settings().mode {
-            crate::BrushMode::Smudge => Some(BrushEffect::Smudge),
-            crate::BrushMode::Blur => Some(BrushEffect::Blur),
-            _ => None,
-        };
+        let settings = self.brush_settings();
         let mask_target = matches!(
             self.raster_target(),
             nyatidraw_api::RasterEditTarget::Mask { .. }
         );
-        if wet.is_some() && mask_target {
+        if settings.mode.is_wet() && mask_target {
             return Err(WebError::EditRejected(
                 "문지르기와 흐리기는 레이어의 이미지 대상을 선택한 뒤 사용하세요.".into(),
             ));
         }
         let color = srgb8_to_linear_premultiplied(self.foreground);
-        let effect = if self.tool == WebTool::SoftBrush
-            && !mask_target
-            && (self.brush_blend_mode() != nyatidraw_api::LayerBlendMode::Normal
-                || self.brush_settings().material.pickup > 0)
-            && wet.is_none()
-        {
-            Some(BrushEffect::Blend(self.brush_blend_mode(), color))
+        let effect = if mask_target {
+            None
         } else {
-            wet
+            settings.mode.effect(
+                self.tool.drawing_tool(),
+                settings.blend_mode,
+                settings.material.pickup,
+                color,
+            )
         };
         let layer = self
             .render_layers()

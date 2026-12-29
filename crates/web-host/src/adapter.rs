@@ -748,9 +748,9 @@ impl WebUiBackend {
             projection.drawing_tool = runtime.selected_tool;
             projection.brush_size_tenths = ratio_u16(settings.size_px * 10.0);
             projection.brush_opacity_u16 = ratio_u16(settings.opacity * 65535.0);
-            projection.brush_blend_mode = document.brush_blend_mode();
             projection.brush_settings = BrushSettings {
                 mode: settings.mode,
+                blend_mode: settings.blend_mode,
                 legacy_tip: settings.legacy_tip,
                 material: settings.material,
                 size_pressure: settings.size_pressure,

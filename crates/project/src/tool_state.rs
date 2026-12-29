@@ -1,6 +1,6 @@
 use nyatidraw_api::{
     BrushMaterial, BrushMode, BrushSettings, DrawingTool, EditSettings, EditSource, FillSettings,
-    GradientMode, PencilTemplate, SelectionMode,
+    GradientMode, LayerBlendMode, PencilTemplate, SelectionMode,
 };
 
 const LEGACY_MAGIC: &[u8; 8] = b"NYTOOL01";
@@ -8,12 +8,14 @@ const FILL_MAGIC: &[u8; 8] = b"NYTOOL02";
 const GRADIENT_MAGIC: &[u8; 8] = b"NYTOOL03";
 const COLORING_MAGIC: &[u8; 8] = b"NYTOOL04";
 const WET_MAGIC: &[u8; 8] = b"NYTOOL05";
-const MAGIC: &[u8; 8] = b"NYTOOL06";
+const SEPARATE_SMUDGE_MAGIC: &[u8; 8] = b"NYTOOL06";
+const MATERIAL_MAGIC: &[u8; 8] = b"NYTOOL07";
+const MAGIC: &[u8; 8] = b"NYTOOL08";
+const TEXTURED_MAGIC: &[u8; 8] = b"NYTOOL09";
 const LEGACY_EDITOR_TOOL_STATE_BYTES: usize = 85;
 const GRADIENT_EDITOR_TOOL_STATE_BYTES: usize = 88;
 pub const EDITOR_TOOL_STATE_BYTES: usize = 100;
 pub const MAX_EDITOR_TOOL_STATE_BYTES: usize = EDITOR_TOOL_STATE_BYTES + 6 * BrushMaterial::BYTES;
-const MATERIAL_MAGIC: &[u8; 8] = b"NYTOOL07";
 const TOOLS: [DrawingTool; 13] = [
     DrawingTool::Move,
     DrawingTool::MoveSelection,
@@ -112,7 +114,7 @@ pub fn encode_editor_tool_state(state: &ProjectToolState) -> Vec<u8> {
         .iter()
         .any(|b| b.settings.material != BrushMaterial::PLAIN)
     {
-        bytes[..8].copy_from_slice(MATERIAL_MAGIC);
+        bytes[..8].copy_from_slice(TEXTURED_MAGIC);
         for brush in &state.remembered {
             bytes.extend_from_slice(&brush.settings.material.encode());
         }
@@ -123,12 +125,7 @@ pub fn encode_editor_tool_state(state: &ProjectToolState) -> Vec<u8> {
 fn encode_brush(bytes: &mut Vec<u8>, brush: ProjectBrushState) {
     bytes.extend_from_slice(&brush.size_tenths.to_le_bytes());
     bytes.extend_from_slice(&brush.opacity_u16.to_le_bytes());
-    bytes.push(
-        u8::from(brush.settings.size_pressure)
-            | (u8::from(brush.settings.opacity_pressure) << 1)
-            | (brush.settings.mode.tag() << 2)
-            | (u8::from(brush.settings.legacy_tip) << 4),
-    );
+    bytes.push(brush.settings.flags());
     bytes.extend_from_slice(&brush.settings.size_minimum_u16.to_le_bytes());
     bytes.extend_from_slice(&brush.settings.opacity_minimum_u16.to_le_bytes());
     bytes.extend_from_slice(&brush.settings.hardness_u16.to_le_bytes());
@@ -142,14 +139,18 @@ pub fn decode_editor_tool_state(bytes: &[u8]) -> Option<ProjectToolState> {
     let fill_version = bytes.len() == 87 && bytes.starts_with(FILL_MAGIC);
     let gradient_version =
         bytes.len() == GRADIENT_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(GRADIENT_MAGIC);
-    let textured = bytes.len() == MAX_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(MATERIAL_MAGIC);
-    let separate_smudge =
-        textured || (bytes.len() == EDITOR_TOOL_STATE_BYTES && bytes.starts_with(MAGIC));
+    let has_blend = (bytes.len() == EDITOR_TOOL_STATE_BYTES && bytes.starts_with(MAGIC))
+        || (bytes.len() == MAX_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(TEXTURED_MAGIC));
+    let separate_smudge = has_blend
+        || (bytes.len() == EDITOR_TOOL_STATE_BYTES && bytes.starts_with(SEPARATE_SMUDGE_MAGIC))
+        || (bytes.len() == MAX_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(MATERIAL_MAGIC));
     let wet_version =
         bytes.len() == GRADIENT_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(WET_MAGIC);
     let coloring_version =
         bytes.len() == GRADIENT_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(COLORING_MAGIC);
-    let max_flags = if separate_smudge || wet_version {
+    let max_flags = if has_blend {
+        u8::MAX
+    } else if separate_smudge || wet_version {
         31
     } else if coloring_version {
         7
@@ -294,10 +295,7 @@ fn decode_brushes(
     {
         let flags = encoded[4];
         let mode = BrushMode::from_tag((flags >> 2) & 3)?;
-        if flags > max_flags
-            || !mode.is_valid_for(tool)
-            || (separate_smudge && mode.is_wet() != (index == 5))
-        {
+        if flags > max_flags || (separate_smudge && mode.is_wet() != (index == 5)) {
             return None;
         }
         let number = |index| u16::from_le_bytes([encoded[index], encoded[index + 1]]);
@@ -306,6 +304,7 @@ fn decode_brushes(
             opacity_u16: number(2),
             settings: BrushSettings {
                 mode,
+                blend_mode: LayerBlendMode::from_tag(flags >> 5)?,
                 legacy_tip: max_flags < 31 || flags & 16 != 0,
                 size_pressure: flags & 1 != 0,
                 opacity_pressure: flags & 2 != 0,
@@ -313,7 +312,7 @@ fn decode_brushes(
                 opacity_minimum_u16: number(7),
                 hardness_u16: number(9),
                 smoothing: encoded[11],
-                material: if bytes.starts_with(MATERIAL_MAGIC) {
+                material: if bytes.len() == MAX_EDITOR_TOOL_STATE_BYTES {
                     let offset = EDITOR_TOOL_STATE_BYTES + index * BrushMaterial::BYTES;
                     BrushMaterial::decode(bytes.get(offset..offset + BrushMaterial::BYTES)?)?
                 } else {
@@ -323,10 +322,12 @@ fn decode_brushes(
         };
         if !(1..=tool.max_size_tenths()).contains(&slot.size_tenths)
             || slot.opacity_u16 == 0
-            || slot.settings.smoothing > 100
-            || !slot.settings.material.valid_for(tool, mode)
+            || !slot.settings.valid_for(tool)
         {
             return None;
+        }
+        if max_flags != u8::MAX {
+            slot.settings.migrate_hardness(tool, slot.size_tenths);
         }
     }
     Some(remembered)
@@ -372,6 +373,7 @@ mod tests {
                     opacity_u16: 40_000 + u16::try_from(index).unwrap(),
                     settings: BrushSettings {
                         mode: BrushMode::Soft,
+                        blend_mode: LayerBlendMode::Normal,
                         legacy_tip: true,
                         size_pressure: true,
                         opacity_pressure: true,
@@ -423,6 +425,7 @@ mod tests {
         coloring_version.truncate(GRADIENT_EDITOR_TOOL_STATE_BYTES);
         coloring_version[..8].copy_from_slice(COLORING_MAGIC);
         downgrade(&mut coloring_version);
+        independent.remembered[2].settings.hardness_u16 = u16::MAX;
         assert_eq!(
             decode_editor_tool_state(&coloring_version),
             Some(independent)
@@ -456,6 +459,7 @@ mod tests {
                     last_painting_slot
                 };
                 assert_eq!(migrated.last_painting_slot, slot);
+                old.remembered[2].settings.hardness_u16 = 22_400;
                 assert_eq!(migrated.remembered[5], old.remembered[2]);
                 assert_eq!(migrated.remembered[2].settings, BrushSettings::default());
                 assert_eq!(

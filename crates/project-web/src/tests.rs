@@ -92,10 +92,14 @@ fn file_first_tool_fallback_and_worker_save_preserve_brush_state_without_changin
     let mut settings = recent.brush_settings();
     settings.size_px = 17.0;
     settings.opacity = 0.63;
+    settings.blend_mode = nyatidraw_api::LayerBlendMode::Overlay;
     recent.set_brush_settings(settings).unwrap();
     recent.set_foreground([12, 34, 56, 255]);
     recent.select_tool(WebTool::Pen).unwrap();
     recent.set_project_tool(DrawingTool::Pen);
+    recent
+        .set_brush_blend_mode(nyatidraw_api::LayerBlendMode::Multiply)
+        .unwrap();
     let fallback = recent.encode_tool_preferences().unwrap();
     let mut existing = WebProject::decode_ntdr(&original).unwrap();
     let file_settings = existing.encode_tool_preferences().unwrap();
@@ -114,6 +118,15 @@ fn file_first_tool_fallback_and_worker_save_preserve_brush_state_without_changin
     let reopened = WebProject::decode_ntdr(&bytes).unwrap();
     assert_eq!(reopened.encode_tool_preferences().unwrap(), fallback);
     assert_eq!(reopened.pencil_template(), PencilTemplate::Graphite2B);
+    let brushes = reopened.preferences().brushes;
+    assert_eq!(
+        brushes[WebTool::Pencil2B as usize].blend_mode,
+        nyatidraw_api::LayerBlendMode::Overlay
+    );
+    assert_eq!(
+        brushes[WebTool::Pen as usize].blend_mode,
+        nyatidraw_api::LayerBlendMode::Multiply
+    );
     let native = MemoryProjectDb::open(&bytes, MAX_NTDR_BYTES).unwrap();
     assert_eq!(
         native.db().load_editor_tool_state().unwrap().unwrap(),
