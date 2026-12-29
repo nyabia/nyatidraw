@@ -185,7 +185,7 @@ impl Draft {
         tiles: Option<Vec<(TileKey, Vec<u8>)>>,
     ) -> Result<(TileSnapshot, Vec<TileKey>), TransformError> {
         let adjustment = self.projection.adjustment;
-        if adjustment == ColorAdjustment::default() {
+        if adjustment.is_identity() {
             return if tiles.is_none_or(|readback| readback.is_empty()) {
                 Ok((self.original.clone(), Vec::new()))
             } else {
@@ -226,7 +226,7 @@ impl Draft {
                 *key,
                 bytes,
                 selection,
-                layer.alpha_locked || adjustment.blur_radius_px == 0,
+                layer.alpha_locked || adjustment.output_radius() == 0,
                 false,
             )
             .map_err(rejected)?;

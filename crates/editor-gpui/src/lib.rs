@@ -423,9 +423,11 @@ impl EditorView {
                 .child(self.ribbon_command(ResetAngle, cx))
                 .child(self.ribbon_command(Mirror, cx)),
             PanelKind::Adjustments => bar
-                .child(self.ribbon_command(Hue, cx))
+                .child(self.ribbon_command(Adjust(panels::AdjustmentMode::Hue), cx))
                 .child(self.menu_trigger(Group::MoreAdjustments, window, cx)),
-            PanelKind::Filters => bar.child(self.ribbon_command(Blur, cx)),
+            PanelKind::Filters => bar
+                .child(self.ribbon_command(Adjust(panels::AdjustmentMode::Blur), cx))
+                .child(self.menu_trigger(Group::MoreFilters, window, cx)),
             PanelKind::Timeline => bar.child(self.ribbon_command(Timeline, cx)),
             _ => return panels::panel(kind, self, window, cx),
         };

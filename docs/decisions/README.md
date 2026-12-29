@@ -93,3 +93,4 @@ Windows와 웹 편집 UI의 구현과 검증은 [ADR-0066](ADR-0066-gpui-editor.
 - [0079 · Linux 캔버스와 편집 UI를 한 창에서 합성](ADR-0079-linux-gpui-canvas.md) · 0073의 Linux 자식 창을 GPUI와 같은 장치에서 그리는 GPU 텍스처로 교체한다.
 - [0080 · 축소 화면에서 페이지 밖 그림 다시 그리기](ADR-0080-workspace-projection.md) · 뷰가 고정된 동안 변경된 화면 영역만 다시 합성한다.
 - [0081 · 붓끝과 질감](ADR-0081-brush-material.md) · 붓끝, 문서에 고정되는 질감, 획마다 달라지는 표현과 밑색 읽기를 분리한다.
+- [0082 · 선택 범위를 보존하는 GPU 필터](ADR-0082-gpu-filter-controls.md) · 0075의 적용 경로에 색 보정과 공간 필터를 추가한다.

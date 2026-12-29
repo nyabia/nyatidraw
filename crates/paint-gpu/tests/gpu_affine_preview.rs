@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use nyatidraw_api::{
-    AffineTransform, ColorAdjustment, ContentRootId, GroupId, LayerBlendMode, LayerId, MaskId,
-    TileCoordinate, TransformProjection,
+    AffineTransform, ColorAdjustment, ContentRootId, GroupId, ImageFilter, LayerBlendMode, LayerId,
+    MaskId, TileCoordinate, TransformProjection,
 };
 use nyatidraw_document::{GroupNode, LayerMask, LayerNode, LayerTree, LayerTreeNode};
 use nyatidraw_input::{Point, ViewportTransform};
@@ -278,8 +278,11 @@ fn adjustments_keep_signed_halos_partial_coverage_and_committed_composites_in_sy
     );
     scene.end_adjustment_preview();
     tree.set_alpha_locked(INK, true).unwrap();
-    let mut scene = build(&tree, &source);
+    let mut locked = build(&tree, &source);
+    check_outline(&mut scene, &mut locked, &source, key, diagonal, transfer);
+    let mut scene = locked;
     check_locked_adjustments(&mut scene, &source, key);
+    check_filter_selection(&mut scene, key);
     let (tree, original, _) = fixture();
     let mut scene = build(&tree, &original);
     for layer in [OVER, CLIP] {
@@ -298,6 +301,110 @@ fn adjustments_keep_signed_halos_partial_coverage_and_committed_composites_in_sy
         scene.end_adjustment_preview();
     }
     check_batch_boundary(&mut scene);
+}
+
+fn check_outline(
+    scene: &mut GpuCompositeScene,
+    locked: &mut GpuCompositeScene,
+    source: &TileSnapshot,
+    key: TileKey,
+    diagonal: TileKey,
+    transfer: impl Fn(&GpuCompositeScene) -> TileSnapshot,
+) {
+    let outline = ColorAdjustment {
+        filter: ImageFilter::PixelOutline {
+            width: 2,
+            color: [0, 255, 0],
+            amount: 100,
+        },
+        ..Default::default()
+    };
+    scene
+        .stage_adjustment_preview(source, INK, None, outline)
+        .unwrap();
+    let bordered = transfer(scene);
+    assert_eq!(
+        &bordered.get(diagonal).unwrap().pixels()[TILE_BYTE_LEN - 4..],
+        &[0, 255, 0, 255]
+    );
+    assert_eq!(&bordered.get(key).unwrap().pixels()[..4], &[255, 0, 0, 255]);
+    scene.end_adjustment_preview();
+    assert!(
+        locked
+            .stage_adjustment_preview(source, INK, None, outline)
+            .is_err()
+    );
+}
+
+fn check_filter_selection(scene: &mut GpuCompositeScene, key: TileKey) {
+    use ImageFilter as F;
+    let mut bytes = vec![0; TILE_BYTE_LEN];
+    bytes[..12].copy_from_slice(&[76, 39, 11, 137, 176, 200, 93, 255, 0, 0, 255, 0]);
+    let source = TileSnapshot::from_tiles([(key, bytes)]).unwrap();
+    let original = source.get(key).unwrap().pixels();
+    for filter in [
+        F::Levels {
+            black: 25,
+            white: 232,
+            gamma_percent: 130,
+        },
+        F::Balance {
+            red: -36,
+            green: 30,
+            blue: 20,
+        },
+        F::Grayscale { amount: 100 },
+        F::Invert { amount: 100 },
+        F::GradientMap {
+            shadows: [198, 76, 18],
+            lights: [255, 255, 0],
+            amount: 100,
+        },
+        F::Threshold {
+            cutoff: 128,
+            amount: 80,
+        },
+        F::Posterize {
+            steps: 4,
+            amount: 100,
+        },
+        F::Noise {
+            amount: 100,
+            scale: 3,
+        },
+        F::Mosaic {
+            block: 64,
+            amount: 100,
+        },
+        F::Sharpen {
+            radius: 3,
+            amount: 150,
+        },
+    ] {
+        let value = ColorAdjustment {
+            filter,
+            ..Default::default()
+        };
+        let mut changed = None;
+        for selection in [None, Some(([-1, 0], [3, 1], &[0, 255, 0][..]))] {
+            scene
+                .stage_adjustment_preview(&source, INK, selection, value)
+                .unwrap();
+            let result = source
+                .with_replacements(scene.read_adjustment_async().unwrap().resolve().unwrap())
+                .unwrap();
+            let pixels = result.get(key).unwrap().pixels();
+            assert_ne!(&pixels[..3], &original[..3], "{filter:?}");
+            assert_eq!(pixels[3], original[3], "{filter:?}");
+            assert_eq!(&pixels[8..], &original[8..], "{filter:?}");
+            if let Some(color) = changed {
+                assert_eq!(&pixels[..4], color, "{filter:?}");
+                assert_eq!(&pixels[4..8], &original[4..8], "{filter:?}");
+            }
+            changed = Some(pixels[..4].to_vec());
+            scene.end_adjustment_preview();
+        }
+    }
 }
 
 fn check_locked_adjustments(scene: &mut GpuCompositeScene, source: &TileSnapshot, key: TileKey) {

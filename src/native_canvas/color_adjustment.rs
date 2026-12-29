@@ -213,7 +213,7 @@ impl ActiveCanvas {
             _ => projection.map_or(self.active_layer, |p| p.target),
         };
         let readback = (matches!(command, ColorAdjustmentCommand::Commit { .. })
-            && projection.is_some_and(|p| p.adjustment != ColorAdjustment::default()))
+            && projection.is_some_and(|p| !p.adjustment.is_identity()))
         .then(|| self.scene.read_adjustment_async());
         let (reply, received) = sync_channel(1);
         let result = self.enqueue_artwork(

@@ -33,13 +33,21 @@ pub fn adjustment_tiles(
     } else {
         None
     };
-    if adjustment == ColorAdjustment::default() {
+    if adjustment.is_identity() {
         return Ok(Vec::new());
+    }
+    if alpha_locked
+        && matches!(
+            adjustment.filter,
+            nyatidraw_api::ImageFilter::PixelOutline { .. }
+        )
+    {
+        return Err("알파 잠금을 해제한 뒤 픽셀 외곽선을 적용하세요.".into());
     }
     let radius = if alpha_locked {
         0
     } else {
-        i64::from(adjustment.blur_radius_px)
+        i64::from(adjustment.output_radius())
     };
     let mut keys = BTreeSet::new();
     for (key, tile) in source.iter().filter(|(key, _)| key.layer == target) {

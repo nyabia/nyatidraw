@@ -32,9 +32,7 @@ pub(super) enum Command {
     DuplicateLayer,
     NewGroup,
     White,
-    Hue,
-    Brightness,
-    Blur,
+    Adjust(AdjustmentMode),
     Fit,
     Actual,
     ZoomOut,
@@ -101,9 +99,7 @@ impl Command {
             DuplicateLayer => ("레이어 복제", IconName::Copy, ""),
             NewGroup => ("새 그룹", IconName::FolderPlus, ""),
             White => ("흰 배경 추가", IconName::SquarePlus, ""),
-            Hue => ("색조·채도·명도", IconName::Palette, ""),
-            Brightness => ("밝기·대비", IconName::Contrast, ""),
-            Blur => ("블러", IconName::Droplets, ""),
+            Adjust(mode) => (mode.title(), mode.icon(), ""),
             Fit => ("화면 맞춤", IconName::Maximize, ""),
             Actual => ("실제 픽셀 (1:1)", IconName::Focus, ""),
             ZoomOut => ("축소", IconName::Minus, ""),
@@ -199,15 +195,17 @@ impl Command {
             ),
             NewGroup => (Dispatch(Layer(LayerCommand::AddGroup)), idle),
             White => (Dispatch(Layer(LayerCommand::AddWhiteBackground)), idle),
-            Hue => (Target::Adjustment(active?, AdjustmentMode::Hue), editable()),
-            Brightness => (
-                Target::Adjustment(active?, AdjustmentMode::Brightness),
-                editable(),
-            ),
-            Blur => (
-                Target::Adjustment(active?, AdjustmentMode::Blur),
-                editable(),
-            ),
+            Adjust(mode) => {
+                let layer = active?;
+                let locked_outline = mode == AdjustmentMode::PixelOutline
+                    && p.layers
+                        .iter()
+                        .any(|l| l.id == LayerTreeNodeId::Raster(layer) && l.alpha_locked);
+                (
+                    Target::Adjustment(layer, mode),
+                    editable() && !locked_outline,
+                )
+            }
             Fit => (Dispatch(Viewport(ViewportCommand::FitDocument)), true),
             Actual => (Dispatch(Viewport(ViewportCommand::ActualPixels)), true),
             ZoomOut => (Dispatch(Viewport(ViewportCommand::ZoomSteps(-1))), true),
@@ -268,9 +266,7 @@ impl Command {
         let selected = match self {
             Mirror => p.viewport.mirrored_horizontal,
             Timeline => view.timeline_visible(),
-            Hue => view.adjusting(AdjustmentMode::Hue),
-            Brightness => view.adjusting(AdjustmentMode::Brightness),
-            Blur => view.adjusting(AdjustmentMode::Blur),
+            Adjust(mode) => view.adjusting(mode),
             _ => false,
         };
         Action {

@@ -251,7 +251,7 @@ pub struct TransformProjection {
     pub can_commit: bool,
 }
 
-/// A straight-sRGB correction or a linear-light blur. Zero is an exact identity.
+/// A straight-sRGB correction, a linear-light blur or a standalone image filter.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ColorAdjustment {
     pub hue_degrees: i16,
@@ -261,13 +261,41 @@ pub struct ColorAdjustment {
     pub contrast_percent: i16,
     /// Gaussian support in pixels (sigma = radius / 2). Use with neutral color values.
     pub blur_radius_px: u16,
+    pub filter: crate::ImageFilter,
 }
 
 impl ColorAdjustment {
     pub const MAX_BLUR_RADIUS_PX: u16 = 32;
 
     #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.filter.is_identity()
+            && self
+                == Self {
+                    filter: self.filter,
+                    ..Self::default()
+                }
+    }
+
+    /// Additional artwork tiles needed beyond the existing alpha bounds.
+    #[must_use]
+    pub fn output_radius(self) -> u16 {
+        match self.filter {
+            crate::ImageFilter::PixelOutline { width, .. } => u16::from(width),
+            _ => self.blur_radius_px,
+        }
+    }
+
+    #[must_use]
     pub fn is_valid(self) -> bool {
+        if self.filter != crate::ImageFilter::None {
+            return self.filter.is_valid()
+                && self
+                    == Self {
+                        filter: self.filter,
+                        ..Self::default()
+                    };
+        }
         if self.blur_radius_px != 0 {
             return self.blur_radius_px <= Self::MAX_BLUR_RADIUS_PX
                 && self

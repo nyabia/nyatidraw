@@ -20,6 +20,7 @@ pub(super) enum Group {
     MoreFiles,
     MoreEdit,
     MoreAdjustments,
+    MoreFilters,
 }
 
 impl Group {
@@ -49,11 +50,16 @@ impl Group {
             Self::MoreFiles => "파일 더 보기",
             Self::MoreEdit => "레이어·편집 더 보기",
             Self::MoreAdjustments => "색상 보정 더 보기",
+            Self::MoreFilters => "필터 더 보기",
         }
     }
 
-    fn items(self) -> &'static [&'static [Command]] {
+    pub(super) fn items(self) -> &'static [&'static [Command]] {
+        use crate::panels::AdjustmentMode::*;
         use Command::*;
+        const TONE: &[Command] = &[Adjust(Grayscale), Adjust(Negative), Adjust(GradientMap)];
+        const STEPS: &[Command] = &[Adjust(Threshold), Adjust(Posterize)];
+        const SURFACE: &[Command] = &[Adjust(Noise), Adjust(Mosaic), Adjust(PixelOutline)];
         match self {
             Self::File => &[
                 &[New, Open, Recent, Save, SaveAs],
@@ -70,14 +76,28 @@ impl Group {
                 &[DeletePixels, Crop],
             ],
             Self::Layer => &[&[NewLayer, DuplicateLayer, NewGroup, White]],
-            Self::Adjustments => &[&[Hue, Brightness]],
-            Self::Filters => &[&[Blur]],
+            Self::Adjustments => &[
+                &[
+                    Adjust(Hue),
+                    Adjust(Brightness),
+                    Adjust(Levels),
+                    Adjust(Balance),
+                ],
+                TONE,
+                STEPS,
+            ],
+            Self::Filters => &[&[Adjust(Blur), Adjust(Sharpen)], SURFACE],
             Self::View => &[&[Fit, Actual, ZoomOut, ZoomIn], &[ResetAngle, Mirror]],
             Self::Animation => &[&[Timeline, EnableAnimation, Playback], &[Sheet]],
             Self::Settings => &[&[Settings, ResetDock]],
             Self::MoreFiles => &[&[CopyPng]],
             Self::MoreEdit => &[&[Canvas]],
-            Self::MoreAdjustments => &[&[Brightness]],
+            Self::MoreAdjustments => &[
+                &[Adjust(Brightness), Adjust(Levels), Adjust(Balance)],
+                TONE,
+                STEPS,
+            ],
+            Self::MoreFilters => &[&[Adjust(Sharpen)], SURFACE],
         }
     }
 }
@@ -285,7 +305,7 @@ impl EditorView {
         let item = cmd.resolve(self);
         let arrow = cmd == Command::Recent && !self.host.supports_recent_project_picker();
         let text = if arrow { "›" } else { item.shortcut };
-        controls::compact_button(("menu-action", cmd as usize))
+        controls::compact_button(SharedString::from(format!("menu-action-{cmd:?}")))
             .accessibility_label(item.label)
             .disabled(!item.enabled)
             .selected(item.selected)
@@ -313,7 +333,7 @@ impl EditorView {
     pub(super) fn ribbon_command(&self, cmd: Command, cx: &Context<Self>) -> Button {
         let item = cmd.resolve(self);
         controls::ribbon_button(
-            ("ribbon-command", cmd as usize),
+            SharedString::from(format!("ribbon-command-{cmd:?}")),
             item.label,
             item.icon,
             item.shortcut,

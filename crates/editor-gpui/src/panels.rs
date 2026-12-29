@@ -186,6 +186,27 @@ pub(crate) fn reconcile_preview(view: &mut EditorView, cx: &mut Context<EditorVi
         view.panels.pending_preview = None;
         view.panels.failed_preview = false;
         view.panels.fields.retain(|_, field| !field.preview);
+        view.panels.initial_filter = ImageFilter::None;
+        if let Some(a) = &p.edit.color_adjustment
+            && let Some((expected, layer, filter)) = view.panels.next_filter.take()
+            && expected == epoch
+            && a.target == layer
+            && a.adjustment == ColorAdjustment::default()
+        {
+            view.panels.initial_filter = filter;
+            adjustment::submit_correction(
+                view,
+                p.revision,
+                a,
+                ColorAdjustment {
+                    filter,
+                    ..Default::default()
+                },
+                CorrectionIntent::Preview,
+                cx,
+            );
+            return;
+        }
     }
     let Some(pending) = view.panels.pending_preview else {
         return;
@@ -373,6 +394,8 @@ pub(crate) struct PanelState {
     managed_preset: Option<BrushPresetName>,
     selected_brush_preset: Option<BrushPresetName>,
     pub(crate) adjustment_mode: AdjustmentMode,
+    initial_filter: ImageFilter,
+    next_filter: Option<(u64, LayerId, ImageFilter)>,
     overlay: edit_overlay::EditOverlay,
     pending_preview: Option<PendingPreview>,
     preview_session: Option<PreviewSession>,

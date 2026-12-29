@@ -1,6 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
-use nyatidraw_api::{ColorAdjustment, ColorAdjustmentCommand as Adjustment, EditCommand};
+use nyatidraw_api::{ColorAdjustmentCommand as Adjustment, EditCommand};
 use wasm_bindgen_futures::spawn_local;
 
 use super::{Editor, Runtime};
@@ -23,7 +23,7 @@ impl Editor {
                     .color_adjustment_projection()
                     .filter(|draft| draft.can_commit && draft.generation == generation)
                     .ok_or("미리보기를 다시 갱신한 뒤 확정하세요.")?;
-                if draft.adjustment != ColorAdjustment::default() {
+                if !draft.adjustment.is_identity() {
                     let readback = runtime.renderer.read_adjustment().inspect_err(|_| {
                         runtime.document.invalidate_adjustment_preview();
                     })?;

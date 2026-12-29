@@ -245,14 +245,17 @@ impl EditorView {
             .child(
                 div().flex().flex_wrap().gap_1().children(
                     [
-                        crate::commands::Command::Hue,
-                        crate::commands::Command::Brightness,
-                        crate::commands::Command::Blur,
+                        crate::work_menu::Group::Adjustments,
+                        crate::work_menu::Group::Filters,
                     ]
+                    .into_iter()
+                    .flat_map(|g| g.items().iter().flat_map(|section| section.iter().copied()))
                     .map(|cmd| {
                         let action = cmd.resolve(self);
                         crate::controls::labeled(
-                            crate::controls::compact_button(("compact-effect", cmd as usize)),
+                            crate::controls::compact_button(SharedString::from(format!(
+                                "compact-effect-{cmd:?}"
+                            ))),
                             action.icon,
                             action.label,
                         )

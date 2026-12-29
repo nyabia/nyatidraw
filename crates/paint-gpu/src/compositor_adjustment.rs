@@ -1,6 +1,6 @@
 //! Pinned source and raw-layer results for the ordinary clipping/mask stack.
 use super::{CompositeSurface, GpuCompositeScene, create_document_texture, storage_buffer_limit};
-use nyatidraw_api::{ColorAdjustment, LayerId, LayerTreeNodeId, TileCoordinate};
+use nyatidraw_api::{ColorAdjustment, ImageFilter, LayerId, LayerTreeNodeId, TileCoordinate};
 use nyatidraw_tiles::{
     ContentRoot, TILE_BYTE_LEN, TILE_EDGE, TileKey, TileSnapshot, adjustment_tiles,
 };
@@ -10,7 +10,7 @@ use wgpu::BufferUsages as Usage;
 type Selection<'a> = Option<([i32; 2], [u32; 2], &'a [u8])>;
 type Plane = Option<([i32; 2], [u32; 2])>;
 const BATCH: usize = 64;
-const UNIFORM_BYTES: usize = 192;
+const UNIFORM_BYTES: usize = 224;
 // Two selection offsets and nine sparse source slots per output tile.
 const MASK_OFFSET: u64 = 11 * 1024 * 4;
 const MAX_COORDINATE: i64 = 1 << 22;
@@ -114,6 +114,48 @@ fn uniform_stride(device: &wgpu::Device) -> u32 {
         .next_multiple_of(device.limits().min_uniform_buffer_offset_alignment)
 }
 
+fn kernel_radius(value: ColorAdjustment) -> u16 {
+    match value.filter {
+        ImageFilter::Sharpen { radius, .. } => radius.into(),
+        _ => value.output_radius(),
+    }
+}
+
+fn needs_rows(value: ColorAdjustment) -> bool {
+    kernel_radius(value) != 0 || matches!(value.filter, ImageFilter::Mosaic { .. })
+}
+
+fn filter_words(value: ImageFilter) -> [u32; 4] {
+    let rgb = |[r, g, b]: [u8; 3]| u32::from_le_bytes([r, g, b, 255]);
+    match value {
+        ImageFilter::None => [0; 4],
+        ImageFilter::Levels {
+            black,
+            white,
+            gamma_percent,
+        } => [1, black.into(), white.into(), gamma_percent.into()],
+        ImageFilter::Balance { red, green, blue } => [
+            2,
+            i32::from(red).cast_unsigned(),
+            i32::from(green).cast_unsigned(),
+            i32::from(blue).cast_unsigned(),
+        ],
+        ImageFilter::Grayscale { amount } => [3, amount.into(), 0, 0],
+        ImageFilter::Invert { amount } => [4, amount.into(), 0, 0],
+        ImageFilter::GradientMap {
+            shadows,
+            lights,
+            amount,
+        } => [5, amount.into(), rgb(shadows), rgb(lights)],
+        ImageFilter::Threshold { cutoff, amount } => [6, amount.into(), cutoff.into(), 0],
+        ImageFilter::Posterize { steps, amount } => [7, amount.into(), steps.into(), 0],
+        ImageFilter::Noise { amount, scale } => [8, amount.into(), scale.into(), 0],
+        ImageFilter::Mosaic { block, amount } => [9, amount.into(), block.into(), 0],
+        ImageFilter::Sharpen { amount, .. } => [10, amount.into(), 0, 0],
+        ImageFilter::PixelOutline { color, amount, .. } => [11, amount.into(), rgb(color), 0],
+    }
+}
+
 fn source_slots(
     source: &TileSnapshot,
     layer: LayerId,
@@ -151,7 +193,7 @@ impl Preview {
         locked: bool,
         selection: Selection<'_>,
         capacity: usize,
-        blur: bool,
+        rows: bool,
     ) -> Result<Self, String> {
         let plane = selection.map(|(origin, size, _)| (origin, size));
         let device = &scene.device;
@@ -161,7 +203,7 @@ impl Preview {
         let table_bytes = MASK_OFFSET
             + selection.map_or(0, |(_, _, bytes)| (bytes.len() as u64).next_multiple_of(4));
         let output_bytes = (count * (TILE_BYTE_LEN + 4)) as u64;
-        let scratch_bytes = if blur {
+        let scratch_bytes = if rows {
             count.min(BATCH) as u64 * 128 * 192 * 16
         } else {
             16
@@ -297,8 +339,8 @@ impl Preview {
             .ok_or("Adjustment generation exhausted")?;
         let pipeline = scene.adjustment_pipeline.as_ref().expect("lazy pipeline");
         let stride = uniform_stride(&scene.device);
-        let (_, [width, height]) = self.plane.unwrap_or_default();
-        let radius = u32::from(value.blur_radius_px);
+        let ([ox, oy], [width, height]) = self.plane.unwrap_or_default();
+        let radius = u32::from(kernel_radius(value));
         let mut params = [0; UNIFORM_BYTES];
         let words = [
             0,
@@ -317,9 +359,15 @@ impl Preview {
         for (dst, word) in params.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             *dst = word.to_le_bytes();
         }
-        if radius > 0 {
-            let sigma = f32::from(value.blur_radius_px) / 2.;
-            let weights: Vec<_> = (0..=value.blur_radius_px)
+        let layout = filter_words(value.filter)
+            .into_iter()
+            .chain([ox.cast_unsigned(), oy.cast_unsigned()]);
+        for (dst, word) in params[192..].as_chunks_mut::<4>().0.iter_mut().zip(layout) {
+            *dst = word.to_le_bytes();
+        }
+        if radius > 0 && !matches!(value.filter, ImageFilter::PixelOutline { .. }) {
+            let sigma = f32::from(kernel_radius(value)) / 2.;
+            let weights: Vec<_> = (0..=kernel_radius(value))
                 .map(|i| (-0.5 * (f32::from(i) / sigma).powi(2)).exp())
                 .collect();
             let total = weights[0] + 2. * weights[1..].iter().sum::<f32>();
@@ -344,9 +392,13 @@ impl Preview {
                     .write_buffer(&self.params, u64::from(offset), &params);
                 pass.set_bind_group(0, &self.group, &[offset]);
                 let count = u32::try_from(chunk.len()).expect("bounded batch");
-                if radius > 0 {
+                if needs_rows(value) {
+                    let rows = match value.filter {
+                        ImageFilter::Mosaic { block, .. } => 128 / u32::from(block),
+                        _ => 128 + radius * 2,
+                    };
                     pass.set_pipeline(&pipeline.rows);
-                    pass.dispatch_workgroups(1, 128 + radius * 2, count);
+                    pass.dispatch_workgroups(1, rows, count);
                 }
                 pass.set_pipeline(&pipeline.adjust);
                 pass.dispatch_workgroups(16, 16, count);
@@ -388,7 +440,7 @@ impl GpuCompositeScene {
         if let Some(preview) = &old {
             self.invalidate_adjustment(preview);
         }
-        if adjustment == ColorAdjustment::default() {
+        if adjustment.is_identity() {
             return Ok(());
         }
         let layer = self.tree.raster(target).ok_or("Unknown adjustment layer")?;
@@ -422,7 +474,7 @@ impl GpuCompositeScene {
         if self.adjustment_pipeline.is_none() {
             self.adjustment_pipeline = Some(Pipeline::new(self));
         }
-        let blur = adjustment.blur_radius_px > 0;
+        let rows = needs_rows(adjustment);
         let mut preview = match old {
             Some(old)
                 if old.root != source.root()
@@ -432,9 +484,9 @@ impl GpuCompositeScene {
             {
                 return Err("Adjustment source changed".into());
             }
-            Some(old) if old.capacity >= keys.len() && (!blur || old.scratch.size() > 16) => old,
+            Some(old) if old.capacity >= keys.len() && (!rows || old.scratch.size() > 16) => old,
             _ => {
-                let capacity = if blur && !locked {
+                let capacity = if adjustment.output_radius() != 0 && !locked {
                     let max = ColorAdjustment {
                         blur_radius_px: ColorAdjustment::MAX_BLUR_RADIUS_PX,
                         ..ColorAdjustment::default()
@@ -444,7 +496,7 @@ impl GpuCompositeScene {
                 } else {
                     keys.len()
                 };
-                Preview::pin(self, source, target, locked, selection, capacity, blur)?
+                Preview::pin(self, source, target, locked, selection, capacity, rows)?
             }
         };
         preview.set_keys(&self.queue, keys);
