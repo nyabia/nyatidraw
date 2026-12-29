@@ -15,6 +15,12 @@ use super::{
 use crate::GpuReadbackError;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "placement.rs"]
+mod placement;
+#[cfg(not(target_arch = "wasm32"))]
+pub use placement::PatternRenderer;
+
+#[cfg(not(target_arch = "wasm32"))]
 static TRANSPARENT: [u8; TILE_BYTE_LEN] = [0; TILE_BYTE_LEN];
 const ROW_BYTES: u32 = TILE_EDGE * RGBA8_BYTES_PER_PIXEL;
 const _: () = assert!(ROW_BYTES.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
@@ -61,7 +67,7 @@ impl Drop for TransferReservation {
 /// One submitted copy of a stroke's dirty base-mip tiles, independent of the
 /// scene's lifetime. No texture access is needed once the copy is queued.
 pub struct GpuInkReadback {
-    adjustment_generation: Option<u32>,
+    completion_marker: Option<u32>,
     mask: bool,
     buffer: Option<wgpu::Buffer>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -74,7 +80,7 @@ pub struct GpuInkReadback {
 impl GpuInkReadback {
     fn empty() -> Self {
         Self {
-            adjustment_generation: None,
+            completion_marker: None,
             mask: false,
             buffer: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -120,7 +126,7 @@ impl GpuInkReadback {
         };
         // WebGPU may reject a compute submission asynchronously. A mapped copy
         // alone cannot distinguish a skipped dispatch from transparent artwork.
-        if let Some(generation) = self.adjustment_generation {
+        if let Some(generation) = self.completion_marker {
             let offset = (self.keys.len() * TILE_BYTE_LEN) as u64;
             let markers = buffer
                 .slice(offset..)
@@ -236,7 +242,7 @@ impl GpuCompositeScene {
         #[cfg(target_arch = "wasm32")]
         let _ = submission;
         Ok(GpuInkReadback {
-            adjustment_generation: Some(preview.generation),
+            completion_marker: Some(preview.generation),
             mask: false,
             buffer: Some(buffer),
             #[cfg(not(target_arch = "wasm32"))]
@@ -396,7 +402,7 @@ impl GpuCompositeScene {
         #[cfg(target_arch = "wasm32")]
         let _ = submission;
         Ok(GpuInkReadback {
-            adjustment_generation: None,
+            completion_marker: None,
             mask: active.mask.is_some(),
             buffer: Some(buffer),
             #[cfg(not(target_arch = "wasm32"))]
@@ -592,7 +598,7 @@ impl TileRenderer {
             }
             let submission = self.queue.submit([encoder.finish()]);
             let packed = GpuInkReadback {
-                adjustment_generation: None,
+                completion_marker: None,
                 mask: false,
                 buffer: Some(buffer),
                 keys,

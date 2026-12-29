@@ -31,6 +31,7 @@ pub(crate) fn dispatch() -> Option<Result<(), String>> {
     args.next()?;
     let command = args.next()?;
     let run: fn(env::ArgsOs) -> Result<(), String> = match command.to_str()? {
+        "mcp" => return Some(crate::mcp::run(args)),
         "outlink" => crate::outlink::cli,
         "-h" | "--help" | "help" => |_| {
             println!("{}", usage());
@@ -326,6 +327,7 @@ fn usage() -> &'static str {
     "NyatiDraw\n\
     Usage: nyatidraw [file.ntdr | file.png]\n\
     Commands: \n\
+      mcp <file.ntdr | file.png> [--show | --read-only] [--asset <file.png>]...\n\
       outlink <file.png | file.ntdr> [--no-project] [--port <number>]\n\
       validate <project.ntdr>\n\
       export-png <project.ntdr> <new.png> <width-px> <height-px>\n\

@@ -50,6 +50,7 @@ pub(crate) fn launch() -> Result<(), String> {
         #[cfg(not(target_os = "linux"))]
         nyatidraw_editor_gpui::install_overlay_surfaces(cx);
         let live_ink = LiveInkBridge::with_capacity(512, LayerId(1));
+        crate::mcp::start_visible_session(&live_ink);
         #[cfg(windows)]
         crate::updates::initialize(live_ink.clone());
         let legacy_heights = live_ink.enable_layout_persistence();

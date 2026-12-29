@@ -230,6 +230,7 @@ pub(crate) fn flatten_group(
     snapshot: &TileSnapshot,
     group: &GroupNode,
     canvas: CanvasSpec,
+    [ox, oy]: [i64; 2],
     output: &mut [u8],
 ) -> Result<(), CpuCompositeError> {
     let mut rasters = BTreeSet::new();
@@ -245,10 +246,10 @@ pub(crate) fn flatten_group(
             }));
         }
         let (x, y) = key.pixel_origin();
-        if x < i64::from(canvas.width_px)
-            && x + i64::from(TILE_EDGE) > 0
-            && y < i64::from(canvas.height_px)
-            && y + i64::from(TILE_EDGE) > 0
+        if x < ox + i64::from(canvas.width_px)
+            && x + i64::from(TILE_EDGE) > ox
+            && y < oy + i64::from(canvas.height_px)
+            && y + i64::from(TILE_EDGE) > oy
         {
             coordinates.insert(TileCoordinate {
                 mip: 0,
@@ -263,14 +264,16 @@ pub(crate) fn flatten_group(
         let Some(pixels) = group_tile(snapshot, group, coordinate) else {
             continue;
         };
-        let left = u32::try_from(i64::from(coordinate.x) * i64::from(TILE_EDGE))
-            .map_err(|_| CpuCompositeError::InvalidCanvas)?;
-        let top = u32::try_from(i64::from(coordinate.y) * i64::from(TILE_EDGE))
-            .map_err(|_| CpuCompositeError::InvalidCanvas)?;
-        let width = TILE_EDGE.min(canvas.width_px - left);
-        let height = TILE_EDGE.min(canvas.height_px - top);
+        let axis = |cell: i32, origin: i64, extent: u32| {
+            let delta = i64::from(cell) * i64::from(TILE_EDGE) - origin;
+            let start = u32::try_from(delta.max(0)).expect("overlapping tile inside export");
+            let skip = u32::try_from((-delta).max(0)).expect("partial tile");
+            (start, skip, (TILE_EDGE - skip).min(extent - start))
+        };
+        let (left, sx, width) = axis(coordinate.x, ox, canvas.width_px);
+        let (top, sy, height) = axis(coordinate.y, oy, canvas.height_px);
         for row in 0..height {
-            let source = (row * TILE_EDGE * 4) as usize;
+            let source = (((row + sy) * TILE_EDGE + sx) * 4) as usize;
             let destination = usize::try_from(
                 (u64::from(top + row) * u64::from(canvas.width_px) + u64::from(left)) * 4,
             )

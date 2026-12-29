@@ -4579,6 +4579,7 @@ name = "nyatidraw"
 version = "0.1.43"
 dependencies = [
  "async-channel",
+ "base64 0.22.1",
  "embed-resource",
  "gpui-fast-wgpu",
  "gpui-kit",
@@ -4609,6 +4610,7 @@ dependencies = [
  "pollster 1.0.3",
  "raw-window-handle",
  "rfd",
+ "serde_json",
  "tempfile",
  "velopack",
  "wgpu",

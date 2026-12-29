@@ -74,9 +74,27 @@ pub fn flatten_layer_tree_rgba8(
     tree: &LayerTree,
     canvas: nyatidraw_api::CanvasSpec,
 ) -> Result<FlattenedRgba8, CpuCompositeError> {
+    flatten_layer_region_rgba8(snapshot, tree, canvas, [0, 0])
+}
+
+/// Composes an export region in signed document coordinates. Origin does not
+/// move layers, masks or their tile grids.
+/// # Errors
+/// Rejects invalid bounds, unsupported mips and excessive export allocations.
+pub fn flatten_layer_region_rgba8(
+    snapshot: &TileSnapshot,
+    tree: &LayerTree,
+    canvas: nyatidraw_api::CanvasSpec,
+    origin: [i32; 2],
+) -> Result<FlattenedRgba8, CpuCompositeError> {
     canvas
         .validate()
         .map_err(|_| CpuCompositeError::InvalidCanvas)?;
+    for (start, len) in origin.into_iter().zip([canvas.width_px, canvas.height_px]) {
+        start
+            .checked_add_unsigned(len - 1)
+            .ok_or(CpuCompositeError::InvalidCanvas)?;
+    }
     let pixel_count = u64::from(canvas.width_px)
         .checked_mul(u64::from(canvas.height_px))
         .filter(|count| *count <= MAX_FLATTENED_PIXELS)
@@ -86,10 +104,16 @@ pub fn flatten_layer_tree_rgba8(
         .and_then(|bytes| usize::try_from(bytes).ok())
         .ok_or(CpuCompositeError::InvalidCanvas)?;
     let mut pixels = vec![0; byte_len];
-    composite_group(snapshot, tree.root(), canvas, &mut pixels)?;
+    compositing::flatten_group(
+        snapshot,
+        tree.root(),
+        canvas,
+        origin.map(i64::from),
+        &mut pixels,
+    )?;
     Ok(FlattenedRgba8 {
-        origin_x: 0,
-        origin_y: 0,
+        origin_x: origin[0].into(),
+        origin_y: origin[1].into(),
         width: canvas.width_px,
         height: canvas.height_px,
         pixels,
@@ -194,15 +218,6 @@ fn composite_preview_group(
         _ => [0; 4],
     };
     destination.copy_from_slice(&pixel);
-}
-
-fn composite_group(
-    snapshot: &TileSnapshot,
-    group: &GroupNode,
-    canvas: nyatidraw_api::CanvasSpec,
-    destination: &mut [u8],
-) -> Result<(), CpuCompositeError> {
-    compositing::flatten_group(snapshot, group, canvas, destination)
 }
 
 fn composite_surface(destination: &mut [u8], source: &[u8], opacity_u16: u16) {

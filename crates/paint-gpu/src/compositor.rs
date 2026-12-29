@@ -42,7 +42,7 @@ use workspace::Scissor;
 
 pub use ink::{GpuInkReadback, GpuInkReadbackError};
 #[cfg(not(target_arch = "wasm32"))]
-pub use ink::{PendingInkReadback, TileRenderer};
+pub use ink::{PatternRenderer, PendingInkReadback, TileRenderer};
 
 use crate::presentation::{self, AreaReducer};
 use crate::{

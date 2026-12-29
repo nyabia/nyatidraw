@@ -112,6 +112,9 @@ impl Pending {
 
 #[cfg(not(test))]
 fn global_settings_path() -> Option<PathBuf> {
+    if crate::mcp::enabled() {
+        return None;
+    }
     crate::layout_store::settings_path().map(|path| path.with_extension("tools"))
 }
 

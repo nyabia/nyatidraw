@@ -10,6 +10,7 @@ use std::{
     time::Instant,
 };
 
+pub(crate) mod assistant;
 mod ink;
 
 #[cfg(test)]
@@ -506,6 +507,12 @@ pub(crate) enum ProjectLocation {
 
 impl ProjectLocation {
     fn from_environment_or_args() -> (Self, bool) {
+        if let Some(path) = crate::mcp::project_path() {
+            return (
+                Self::from_positional_path(path.to_owned()).expect("validated desktop project"),
+                false,
+            );
+        }
         if let Some(location) = std::env::args_os()
             .nth(1)
             .and_then(|path| Self::from_positional_path(path.into()))
@@ -1141,6 +1148,7 @@ struct ActiveCanvas {
     transform_tree: Option<LayerTree>,
     stroke: StrokePipeline,
     commands: Vec<crate::live_ink::CanvasCommand>,
+    command_origin: nyatidraw_api::HistoryOrigin,
     view: RendererView,
     active_layer: LayerId,
     next_layer_node_id: u128,
@@ -1363,6 +1371,7 @@ impl ActiveCanvas {
             pending_save: None,
             retirement: CanvasRetirement::Recreate,
             artwork_job: None,
+            command_origin: nyatidraw_api::HistoryOrigin::Editor,
             artwork_move: artwork_move::State::default(),
             frame_preview_job: None,
             selection: None,
@@ -2166,6 +2175,30 @@ impl ActiveCanvas {
         for command in commands {
             let envelope = match command {
                 crate::live_ink::CanvasCommand::Ui(envelope) => envelope,
+                crate::live_ink::CanvasCommand::Document(request) => {
+                    self.command_origin = nyatidraw_api::HistoryOrigin::Assistant;
+                    self.access_document(*request);
+                    self.command_origin = nyatidraw_api::HistoryOrigin::Editor;
+                    continue;
+                }
+                crate::live_ink::CanvasCommand::Assisted { epoch, envelope } => {
+                    if epoch != self.stroke.live_ink.project_epoch()
+                        || envelope.based_on != self.projection.current().revision
+                    {
+                        self.reject_command(
+                            envelope.id,
+                            CommandRejectReason::StaleProjection {
+                                based_on: envelope.based_on,
+                                current: self.projection.current().revision,
+                            },
+                        );
+                        continue;
+                    }
+                    self.command_origin = nyatidraw_api::HistoryOrigin::Assistant;
+                    self.apply_command(envelope, width, height, scale);
+                    self.command_origin = nyatidraw_api::HistoryOrigin::Editor;
+                    continue;
+                }
                 crate::live_ink::CanvasCommand::NativeViewport { id, command } => CommandEnvelope {
                     id,
                     based_on: self.projection.current().revision,
@@ -2911,6 +2944,14 @@ impl ActiveCanvas {
             self.next_layer_node_id,
             command,
         )?;
+        self.commit_layer_edit(prepared, None)
+    }
+
+    fn commit_layer_edit(
+        &mut self,
+        prepared: nyatidraw_editor::layer_edit::PreparedLayerEdit,
+        replacement: Option<TileSnapshot>,
+    ) -> Result<bool, CommandRejectReason> {
         let tree = nyatidraw_editor::animation::merge_active_edit_tree(
             &self.authoritative_tree,
             self.animation.state.timeline.as_ref(),
@@ -2920,7 +2961,7 @@ impl ActiveCanvas {
         .map_err(|_| CommandRejectReason::InvalidLayerMove)?;
         let active = prepared.active;
         let pixel_change = prepared.pixels;
-        if tree == self.authoritative_tree && pixel_change.is_none() {
+        if tree == self.authoritative_tree && pixel_change.is_none() && replacement.is_none() {
             return Ok(false);
         }
         self.scene
@@ -2936,6 +2977,7 @@ impl ActiveCanvas {
             WorkerRequest::CommitLayerTree {
                 tree,
                 pixel_change,
+                replacement,
                 reply,
             },
             received,
@@ -3191,7 +3233,7 @@ impl ActiveCanvas {
         active_layer: Option<LayerId>,
     ) -> Result<bool, CommandRejectReason> {
         let kind = match &request {
-            WorkerRequest::Edit { .. } => "edit",
+            WorkerRequest::Edit { .. } | WorkerRequest::PaintPath { .. } => "edit",
             WorkerRequest::ColorAdjustment { .. } => "adjustment",
             WorkerRequest::TransformPose { .. } => "transform-pose",
             WorkerRequest::MoveHistory { .. } => "history",
@@ -3232,6 +3274,11 @@ impl ActiveCanvas {
             self.stroke.live_ink.resume_after_edit();
             return Err(error);
         }
+        let request = if self.command_origin == nyatidraw_api::HistoryOrigin::Assistant {
+            WorkerRequest::Assisted(Box::new(request))
+        } else {
+            request
+        };
         let queued = self
             .stroke
             .materializer
@@ -5730,6 +5777,13 @@ use nyatidraw_editor::layer_edit::LayerPixelChange;
     reason = "Keep closed strokes inline in the bounded writer queue"
 )]
 enum WorkerRequest {
+    Assisted(Box<WorkerRequest>),
+    PaintPath {
+        stroke: Box<assistant::Stroke>,
+        renderer: nyatidraw_paint_gpu::TileRenderer,
+        drawing: DrawingConfig,
+        reply: SyncSender<Result<ArtworkOutcome, EditFailure>>,
+    },
     FrameThumbnail {
         request: nyatidraw_editor_ui::preview::FrameThumbnailRequest,
         reply: SyncSender<frame_previews::Result>,
@@ -5772,6 +5826,7 @@ enum WorkerRequest {
     CommitLayerTree {
         tree: LayerTree,
         pixel_change: Option<LayerPixelChange>,
+        replacement: Option<TileSnapshot>,
         reply: SyncSender<Result<ArtworkOutcome, EditFailure>>,
     },
     ExportPng {
@@ -6460,6 +6515,11 @@ fn materialization_loop(
         ProjectSink::UntitledRecovery { db, .. } | ProjectSink::ExplicitProject { db, .. } => db,
     };
     while let Ok(work) = receiver.recv() {
+        let (work, origin) = match work {
+            WorkerRequest::Assisted(inner) => (*inner, nyatidraw_api::HistoryOrigin::Assistant),
+            other => (other, nyatidraw_api::HistoryOrigin::Editor),
+        };
+        session.set_history_origin(origin);
         tool_state.flush(tool_preferences, db, live_ink);
         // Dequeue freed a bounded writer slot. Wake a Save retained by the
         // canvas even when this work only changes metadata or exports a PNG.
@@ -6504,6 +6564,46 @@ fn materialization_loop(
         }
         let edit_tree = animation_state.edit_tree(&preview_tree);
         let mut request = match work {
+            WorkerRequest::Assisted(_) => unreachable!("origin unwrapped before dispatch"),
+            WorkerRequest::PaintPath {
+                stroke,
+                renderer,
+                drawing,
+                reply,
+            } => {
+                let result = stroke.commit(
+                    renderer,
+                    &drawing,
+                    &mut session,
+                    &edit_tree,
+                    selection.as_ref(),
+                    db,
+                    &mut next_id,
+                );
+                if result.is_ok() {
+                    live_ink.invalidate_navigator();
+                    thumbnail_generation = thumbnail_generation.saturating_add(1);
+                    publish_layer_thumbnail_frames(
+                        live_ink,
+                        thumbnail_generation,
+                        session.tiles(),
+                        &preview_tree,
+                        raster_layer_ids(&edit_tree),
+                        preview_canvas,
+                    );
+                }
+                if let Err(EditFailure::Fatal(message)) = &result {
+                    live_ink.publish_workspace_error(message.clone());
+                    exit = WorkerExit::FailStop;
+                }
+                let fatal = matches!(result, Err(EditFailure::Fatal(_)));
+                let _ = reply.send(result.map(ArtworkOutcome::Edit));
+                live_ink.request_redraw();
+                if fatal {
+                    break;
+                }
+                continue;
+            }
             WorkerRequest::TransformPose { .. } => {
                 unreachable!("handled before frame tree projection")
             }
@@ -6579,7 +6679,9 @@ fn materialization_loop(
             }
             WorkerRequest::FlushToolState => continue,
             WorkerRequest::RememberProject(path) => {
-                if let Err(error) = crate::recent_projects::record_opened(path) {
+                if !crate::mcp::enabled()
+                    && let Err(error) = crate::recent_projects::record_opened(path)
+                {
                     live_ink
                         .publish_activation_notice(format!("최근 그림 목록 저장 실패: {error}"));
                 }
@@ -7073,6 +7175,7 @@ fn materialization_loop(
             WorkerRequest::CommitLayerTree {
                 tree,
                 pixel_change,
+                replacement,
                 reply,
             } => {
                 if color_worker.active() {
@@ -7086,8 +7189,9 @@ fn materialization_loop(
                     let next = next_id
                         .checked_add(1)
                         .ok_or("project identifier space exhausted")?;
-                    let mut after =
-                        nyatidraw_editor::layer_edit::retain_layer_tiles(session.tiles(), &tree);
+                    let mut after = replacement.unwrap_or_else(|| {
+                        nyatidraw_editor::layer_edit::retain_layer_tiles(session.tiles(), &tree)
+                    });
                     if let Some(change) = pixel_change {
                         after =
                             change.apply_to_tree(&after, preview_canvas, &preview_tree, &tree)?;

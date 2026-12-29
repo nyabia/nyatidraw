@@ -1,5 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// MCP reserves stdout for framed JSON-RPC. Existing diagnostic CLI probes use stdout.
+macro_rules! println {
+    ($($arg:tt)*)=>{{
+        if !crate::mcp::enabled() { ::std::println!($($arg)*); }
+    }};
+}
+
 mod artwork_clipboard;
 mod cli;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -16,6 +23,7 @@ mod image_import;
 mod input_preferences;
 mod layout_store;
 mod live_ink;
+mod mcp;
 mod native_canvas;
 mod outlink;
 mod palette_preferences;

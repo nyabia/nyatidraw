@@ -49,6 +49,11 @@ pub(crate) struct CanvasCommandQueueFull;
 #[derive(Debug)]
 pub(crate) enum CanvasCommand {
     Ui(CommandEnvelope),
+    Assisted {
+        epoch: u64,
+        envelope: CommandEnvelope,
+    },
+    Document(Box<crate::native_canvas::assistant::Request>),
     NativeViewport {
         id: CommandId,
         command: nyatidraw_api::ViewportCommand,
@@ -720,7 +725,7 @@ impl LiveInkBridge {
         based_on: Revision,
         command: EditorCommand,
     ) -> Result<CommandId, CanvasCommandQueueFull> {
-        self.push_editor_command_inner(based_on, command, false)
+        self.push_editor_command_inner(based_on, command, false, None)
     }
 
     pub(crate) fn push_tracked_command(
@@ -728,7 +733,41 @@ impl LiveInkBridge {
         based_on: Revision,
         command: EditorCommand,
     ) -> Result<CommandId, CanvasCommandQueueFull> {
-        self.push_editor_command_inner(based_on, command, true)
+        self.push_editor_command_inner(based_on, command, true, None)
+    }
+
+    pub(crate) fn push_assisted_command(
+        &self,
+        epoch: u64,
+        based_on: Revision,
+        command: EditorCommand,
+    ) -> Result<CommandId, CanvasCommandQueueFull> {
+        if self.project_epoch() != epoch {
+            return Err(CanvasCommandQueueFull);
+        }
+        self.push_editor_command_inner(based_on, command, true, Some(epoch))
+    }
+
+    pub(crate) fn request_document(
+        &self,
+        request: crate::native_canvas::assistant::Request,
+    ) -> Result<(), String> {
+        let mut commands = self
+            .inner
+            .editor_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.workspace_failed()
+            || self.is_closing()
+            || self.inner.saving_as.load(Ordering::Acquire)
+            || commands.len() >= self.inner.command_capacity
+        {
+            return Err("The editor cannot accept another request right now.".into());
+        }
+        commands.push_back(CanvasCommand::Document(Box::new(request)));
+        drop(commands);
+        self.request_redraw();
+        Ok(())
     }
 
     fn push_editor_command_inner(
@@ -736,6 +775,7 @@ impl LiveInkBridge {
         based_on: Revision,
         command: EditorCommand,
         track: bool,
+        assisted_epoch: Option<u64>,
     ) -> Result<CommandId, CanvasCommandQueueFull> {
         if matches!(&command, EditorCommand::Edit(nyatidraw_api::EditCommand::SelectLasso { vertices } | nyatidraw_api::EditCommand::CombineLasso { vertices, .. }) if !(3..=4096).contains(&vertices.len()))
         {
@@ -794,11 +834,15 @@ impl LiveInkBridge {
             }
             protocol.tracked_receipt = Some((id, None));
         }
-        commands.push_back(CanvasCommand::Ui(CommandEnvelope {
+        let envelope = CommandEnvelope {
             id,
             based_on,
             command,
-        }));
+        };
+        commands.push_back(match assisted_epoch {
+            Some(epoch) => CanvasCommand::Assisted { epoch, envelope },
+            None => CanvasCommand::Ui(envelope),
+        });
         drop(commands);
         self.request_redraw();
         Ok(id)

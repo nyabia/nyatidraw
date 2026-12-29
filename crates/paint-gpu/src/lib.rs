@@ -18,7 +18,7 @@ pub use compositor::{
     LiveStrokeOutcome, LiveStrokeReplacement, LiveStrokeToken, MAX_PERSISTENT_SCENE_BYTES,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use compositor::{PendingInkReadback, TileRenderer};
+pub use compositor::{PatternRenderer, PendingInkReadback, TileRenderer};
 
 use std::sync::mpsc;
 
