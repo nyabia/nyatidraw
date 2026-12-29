@@ -112,6 +112,7 @@ fn node(
     after_root: ContentRootId,
 ) -> HistoryNode {
     HistoryNode {
+        origin: nyatidraw_api::HistoryOrigin::Editor,
         id: HistoryNodeId(id),
         parent: parent.map(HistoryNodeId),
         timestamp_ns: u64::try_from(id).unwrap_or(u64::MAX),

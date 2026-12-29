@@ -392,6 +392,7 @@ fn prepared_child_batch(
         sequence,
     )?;
     let history_node = HistoryNode {
+        origin: nyatidraw_api::HistoryOrigin::Editor,
         parent: Some(parent.history_node.id),
         ..prepared.history_node.clone()
     };

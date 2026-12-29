@@ -374,7 +374,9 @@ pub const fn brush_replay_schema_flags(engine: u32) -> u64 {
 }
 /// The authenticated stroke tiles can differ from a software brush replay.
 pub const RENDERED_INK_SCHEMA_FLAG: u64 = 0x100_0000;
+pub const ASSISTED_HISTORY_SCHEMA_FLAG: u64 = 0x400_0000;
 pub const SCHEMA_CAPABILITY_FLAGS: u64 = RENDERED_INK_SCHEMA_FLAG
+    | ASSISTED_HISTORY_SCHEMA_FLAG
     | MATERIAL_BRUSH_SCHEMA_FLAG
     | COMPRESSED_TILE_SCHEMA_FLAG
     | CONFIGURABLE_BRUSH_SCHEMA_FLAG

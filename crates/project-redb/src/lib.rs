@@ -555,7 +555,7 @@ impl ProjectDb {
                     .map_err(|error| self.io(error))?;
             }
         }
-        self.finish_commit(transaction, control)
+        self.finish_commit(transaction, control, batch.history_node.origin)
     }
 
     /// Commits a scratch fixture but pauses at one transaction boundary for an
@@ -768,13 +768,14 @@ impl ProjectDb {
             }
         }
 
-        self.finish_commit(transaction, control)
+        self.finish_commit(transaction, control, batch.history_node.origin)
     }
 
     fn finish_commit(
         &self,
         transaction: redb::WriteTransaction,
         control: &CommitControl,
+        origin: nyatidraw_api::HistoryOrigin,
     ) -> Result<(), ProjectOpenError> {
         self.retain_history(&transaction)?;
         {
@@ -787,7 +788,14 @@ impl ProjectDb {
             metadata
                 .insert(
                     "schema_version",
-                    version | COMPRESSED_TILE_SCHEMA_FLAG | root_codec::SCHEMA_FLAG,
+                    version
+                        | COMPRESSED_TILE_SCHEMA_FLAG
+                        | root_codec::SCHEMA_FLAG
+                        | if origin == nyatidraw_api::HistoryOrigin::Assistant {
+                            nyatidraw_project::ASSISTED_HISTORY_SCHEMA_FLAG
+                        } else {
+                            0
+                        },
                 )
                 .map_err(|e| self.io(e))?;
         }
@@ -1040,6 +1048,9 @@ impl ProjectDb {
             .map_err(|message| self.corrupt(format!("history node corrupt: {message}")))?;
         let history_node =
             decode_history_node(&history_envelope.payload).map_err(|error| self.corrupt(error))?;
+        if history_node.origin == nyatidraw_api::HistoryOrigin::Assistant {
+            self.require_history_marker(&transaction)?;
+        }
 
         let materialized = MaterializedStroke::from_snapshot(&stroke, &before, after)
             .map_err(|error| self.corrupt(format!("invalid stroke pixels: {error:?}")))?;
@@ -1456,6 +1467,21 @@ impl ProjectDb {
             .map_err(|error| self.corrupt(format!("initial cursor corrupt: {error}")))
     }
 
+    fn require_history_marker(
+        &self,
+        transaction: &redb::ReadTransaction,
+    ) -> Result<(), ProjectOpenError> {
+        let metadata = transaction.open_table(META).map_err(|e| self.corrupt(e))?;
+        let flags = metadata
+            .get("schema_version")
+            .map_err(|e| self.corrupt(e))?
+            .map_or(0, |v| v.value());
+        if flags & nyatidraw_project::ASSISTED_HISTORY_SCHEMA_FLAG == 0 {
+            return Err(self.corrupt("assisted history lacks required reader capability"));
+        }
+        Ok(())
+    }
+
     fn load_persisted_history_nodes(&self) -> Result<Vec<HistoryNode>, ProjectOpenError> {
         let transaction = self.db.begin_read().map_err(|error| self.io(error))?;
         let history = match transaction.open_table(HISTORY) {
@@ -1481,6 +1507,12 @@ impl ProjectDb {
                 return Err(self.corrupt("history node key/content mismatch"));
             }
             nodes.push(node);
+        }
+        if nodes
+            .iter()
+            .any(|n| n.origin == nyatidraw_api::HistoryOrigin::Assistant)
+        {
+            self.require_history_marker(&transaction)?;
         }
         Ok(nodes)
     }
@@ -2075,7 +2107,8 @@ mod tests {
     #[test]
     fn memory_project_native_roundtrip_preserves_artwork_metadata_and_history() {
         let path = temp("memory-native-roundtrip");
-        let batch = prepared_batch();
+        let mut batch = prepared_batch();
+        batch.history_node.origin = nyatidraw_api::HistoryOrigin::Assistant;
         let tree = LayerTree::new(GroupNode {
             id: GroupId(1),
             name: "Root".into(),
@@ -2124,6 +2157,14 @@ mod tests {
         let reopened = memory.db().load_reopened().unwrap().unwrap();
         assert_eq!(reopened.current_tiles(), &batch.materialized.after);
         assert_eq!(reopened.history().head(), Some(batch.history_node.id));
+        assert_eq!(
+            reopened
+                .history()
+                .node(batch.history_node.id)
+                .unwrap()
+                .origin,
+            nyatidraw_api::HistoryOrigin::Assistant
+        );
         assert_eq!(memory.db().load_layer_tree().unwrap(), Some(tree));
         assert_eq!(memory.db().load_canvas_spec().unwrap(), canvas);
         assert_eq!(
@@ -2180,6 +2221,7 @@ mod tests {
         .unwrap();
         let before = TileSnapshot::empty();
         let node = HistoryNode {
+            origin: nyatidraw_api::HistoryOrigin::Editor,
             id: HistoryNodeId(1),
             parent: None,
             timestamp_ns: 0,
@@ -3094,6 +3136,7 @@ mod tests {
             prepared.stroke,
             prepared.materialized,
             HistoryNode {
+                origin: nyatidraw_api::HistoryOrigin::Editor,
                 parent: session.history().head(),
                 ..prepared.history_node
             },
@@ -3130,6 +3173,7 @@ mod tests {
             sequence,
         );
         let history_node = HistoryNode {
+            origin: nyatidraw_api::HistoryOrigin::Editor,
             parent: Some(parent.history_node.id),
             ..prepared.history_node.clone()
         };
@@ -3378,6 +3422,7 @@ mod tests {
             prepared.stroke.clone(),
             prepared.materialized.clone(),
             HistoryNode {
+                origin: nyatidraw_api::HistoryOrigin::Editor,
                 parent: after.history_head,
                 ..prepared.history_node.clone()
             },
@@ -4165,6 +4210,7 @@ mod tests {
             ink.materialized.after.clone(),
             after.clone(),
             HistoryNode {
+                origin: nyatidraw_api::HistoryOrigin::Editor,
                 id: HistoryNodeId(4),
                 parent: Some(ink.history_node.id),
                 timestamp_ns: 13_000,

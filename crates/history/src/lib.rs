@@ -24,6 +24,7 @@ pub struct HistoryNode {
     pub parent: Option<HistoryNodeId>,
     pub timestamp_ns: u64,
     pub operation: OperationRecord,
+    pub origin: nyatidraw_api::HistoryOrigin,
     pub before_root: ContentRootId,
     pub after_root: ContentRootId,
 }
@@ -357,6 +358,7 @@ mod tests {
 
     fn node(id: u128, parent: Option<u128>, before: u128, after: u128) -> HistoryNode {
         HistoryNode {
+            origin: nyatidraw_api::HistoryOrigin::Editor,
             id: HistoryNodeId(id),
             parent: parent.map(HistoryNodeId),
             timestamp_ns: u64::try_from(id).unwrap_or(u64::MAX),

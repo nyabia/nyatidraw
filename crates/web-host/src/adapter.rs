@@ -793,9 +793,11 @@ impl WebUiBackend {
             nyatidraw_editor::project_children(layer_root, 1, &mut projection.layers);
             projection.history.entries = (0..document.undo_len())
                 .map(|_| HistoryEntryProjection {
+                    origin: nyatidraw_api::HistoryOrigin::Editor,
                     operation: HistoryOperationLabel::Structural,
                 })
                 .chain(std::iter::once(HistoryEntryProjection {
+                    origin: nyatidraw_api::HistoryOrigin::Editor,
                     operation: HistoryOperationLabel::Initial,
                 }))
                 .collect();

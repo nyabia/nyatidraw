@@ -935,6 +935,7 @@ pub enum HistoryOperationLabel {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HistoryEntryProjection {
     pub operation: HistoryOperationLabel,
+    pub origin: crate::HistoryOrigin,
 }
 
 /// A direct child of the current cursor, eligible for explicit redo.
@@ -942,6 +943,7 @@ pub struct HistoryEntryProjection {
 pub struct HistoryBranchProjection {
     pub node: HistoryNodeId,
     pub operation: HistoryOperationLabel,
+    pub origin: crate::HistoryOrigin,
     pub timestamp_ns: u64,
 }
 
@@ -967,6 +969,7 @@ impl HistoryProjection {
         Self {
             entries: vec![HistoryEntryProjection {
                 operation: HistoryOperationLabel::Initial,
+                origin: crate::HistoryOrigin::Editor,
             }],
             current: 0,
             has_older_entries: false,

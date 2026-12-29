@@ -1252,16 +1252,21 @@ pub fn encode_history_node(node: &HistoryNode) -> Vec<u8> {
     output.extend_from_slice(&node.id.0.to_le_bytes());
     encode_optional_u128(&mut output, node.parent.map(|id| id.0));
     output.extend_from_slice(&node.timestamp_ns.to_le_bytes());
+    let origin = if node.origin == nyatidraw_api::HistoryOrigin::Assistant {
+        0x80
+    } else {
+        0
+    };
     match &node.operation {
         OperationRecord::Stroke {
             commit_id,
             recorded,
         } => {
-            output.push(1);
+            output.push(1 | origin);
             output.extend_from_slice(&(commit_id.0).0);
             encode_recorded_stroke(&mut output, recorded);
         }
-        OperationRecord::StructuralChange => output.push(2),
+        OperationRecord::StructuralChange => output.push(2 | origin),
     }
     output.extend_from_slice(&node.before_root.0.to_le_bytes());
     output.extend_from_slice(&node.after_root.0.to_le_bytes());
@@ -1276,7 +1281,13 @@ pub fn decode_history_node(bytes: &[u8]) -> Result<HistoryNode, WireError> {
     let id = HistoryNodeId(decoder.u128()?);
     let parent = decode_optional_u128(&mut decoder)?.map(HistoryNodeId);
     let timestamp_ns = decoder.u64()?;
-    let operation = match decoder.u8()? {
+    let tag = decoder.u8()?;
+    let origin = if tag & 0x80 != 0 {
+        nyatidraw_api::HistoryOrigin::Assistant
+    } else {
+        nyatidraw_api::HistoryOrigin::Editor
+    };
+    let operation = match tag & 0x7f {
         1 => OperationRecord::Stroke {
             commit_id: StrokeCommitId(ObjectHash(decoder.array()?)),
             recorded: decode_recorded_stroke(&mut decoder)?,
@@ -1288,6 +1299,7 @@ pub fn decode_history_node(bytes: &[u8]) -> Result<HistoryNode, WireError> {
     let after_root = ContentRootId(decoder.u128()?);
     decoder.finish()?;
     Ok(HistoryNode {
+        origin,
         id,
         parent,
         timestamp_ns,

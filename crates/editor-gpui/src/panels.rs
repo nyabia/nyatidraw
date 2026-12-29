@@ -1168,14 +1168,22 @@ fn history(ui: &PanelUi, p: &UiProjection) -> Div {
             .bg(rgb(theme::ACTION_SEPARATOR)),
     );
     let touch_target = |b: Button| b.when(ui.view.compact_workspace, |b| b.min_h(px(36.)));
-    let name = |op| match op {
-        HistoryOperationLabel::Initial => "보관 시작점",
-        HistoryOperationLabel::Stroke => "스트로크",
-        HistoryOperationLabel::Structural => "구조 변경",
+    let name = |op, origin| match (op, origin) {
+        (HistoryOperationLabel::Stroke, HistoryOrigin::Assistant) => "AI · 스트로크",
+        (HistoryOperationLabel::Structural, HistoryOrigin::Assistant) => "AI · 구조 변경",
+        (op, _) => match op {
+            HistoryOperationLabel::Initial => "보관 시작점",
+            HistoryOperationLabel::Stroke => "스트로크",
+            HistoryOperationLabel::Structural => "구조 변경",
+        },
     };
     for branch in &h.redo_branches {
         panel = panel.child(touch_target(ui.button(
-            format!("{} · 분기 {}", name(branch.operation), branch.node.0),
+            format!(
+                "{} · 분기 {}",
+                name(branch.operation, branch.origin),
+                branch.node.0
+            ),
             EditorCommand::History(HistoryCommand::RedoTo(branch.node)),
             false,
             !busy(p),
@@ -1211,7 +1219,7 @@ fn history(ui: &PanelUi, p: &UiProjection) -> Div {
             .py_1()
             .gap(px(6.))
             .child(icon(glyph))
-            .child(name(entry.operation))
+            .child(name(entry.operation, entry.origin))
             .when(index == h.current, |d| {
                 d.bg(rgb(theme::ACTIVE_PANEL)).child(ui.heading("현재"))
             });

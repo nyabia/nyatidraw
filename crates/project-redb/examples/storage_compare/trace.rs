@@ -49,6 +49,7 @@ pub fn capture(path: &Path, noisy: bool) -> Result<Trace> {
         }))
         .expect("valid scratch tiles");
         let node = HistoryNode {
+            origin: nyatidraw_api::HistoryOrigin::Editor,
             id: HistoryNodeId(u128::from(index)),
             parent: (index > 1).then(|| HistoryNodeId(u128::from(index - 1))),
             before_root: before.root().id,

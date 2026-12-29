@@ -50,6 +50,14 @@ id_type!(TrackId);
 id_type!(ContentRootId);
 id_type!(SnapshotId);
 id_type!(HistoryNodeId);
+
+/// How an edit entered the document. Legacy records have no assistant marker.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HistoryOrigin {
+    #[default]
+    Editor,
+    Assistant,
+}
 id_type!(CommandId);
 
 /// Finite document extent in top-left-origin document pixels.

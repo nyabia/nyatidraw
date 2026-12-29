@@ -32,6 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             TileSnapshot::from_tiles([(TileKey::from_pixel(LayerId(1), 128, -128, 0), pixels)])
                 .expect("valid scratch pixels");
         let node = HistoryNode {
+            origin: nyatidraw_api::HistoryOrigin::Editor,
             id: HistoryNodeId(u128::from(index)),
             parent: (index > 1).then(|| HistoryNodeId(u128::from(index - 1))),
             before_root: before.root().id,

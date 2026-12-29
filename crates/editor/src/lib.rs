@@ -103,6 +103,7 @@ pub struct HeadlessStrokeSession {
     current_snapshot: SnapshotId,
     tiles: TileSnapshot,
     history: History,
+    history_origin: nyatidraw_api::HistoryOrigin,
     current_cursor: ProjectHistoryCursor,
     cursors: BTreeMap<Option<HistoryNodeId>, ProjectHistoryCursor>,
 }
@@ -118,6 +119,7 @@ impl HeadlessStrokeSession {
         Self {
             current_snapshot,
             history: History::new(tiles.root().id),
+            history_origin: nyatidraw_api::HistoryOrigin::Editor,
             tiles,
             current_cursor,
             cursors: BTreeMap::from([(None, current_cursor)]),
@@ -135,9 +137,14 @@ impl HeadlessStrokeSession {
             current_snapshot: reopened.current_snapshot,
             tiles: reopened.current_tiles,
             history: reopened.history,
+            history_origin: nyatidraw_api::HistoryOrigin::Editor,
             current_cursor: reopened.current_cursor,
             cursors: reopened.cursors,
         }
+    }
+
+    pub fn set_history_origin(&mut self, origin: nyatidraw_api::HistoryOrigin) {
+        self.history_origin = origin;
     }
 
     /// Seals and renders a round brush stroke for headless document operations.
@@ -281,6 +288,7 @@ impl HeadlessStrokeSession {
         materialized: MaterializedStroke,
     ) -> Result<ProjectCommitBatch, HeadlessStrokeError> {
         let node = HistoryNode {
+            origin: self.history_origin,
             id: history_node,
             parent: self.history.head(),
             timestamp_ns,
@@ -330,6 +338,7 @@ impl HeadlessStrokeSession {
         after: TileSnapshot,
     ) -> Result<ProjectStructuralBatch, HeadlessStrokeError> {
         let node = HistoryNode {
+            origin: self.history_origin,
             id: history_node,
             parent: self.history.head(),
             timestamp_ns,
@@ -564,6 +573,7 @@ impl HeadlessStrokeSession {
                 break;
             };
             entries.push(HistoryEntryProjection {
+                origin: node.origin,
                 operation: match node.operation {
                     OperationRecord::Stroke { .. } => HistoryOperationLabel::Stroke,
                     OperationRecord::StructuralChange => HistoryOperationLabel::Structural,
@@ -575,6 +585,7 @@ impl HeadlessStrokeSession {
         let has_older_entries = cursor.is_some();
         if !has_older_entries {
             entries.push(HistoryEntryProjection {
+                origin: nyatidraw_api::HistoryOrigin::Editor,
                 operation: HistoryOperationLabel::Initial,
             });
         }
@@ -585,6 +596,7 @@ impl HeadlessStrokeSession {
             .filter_map(|id| self.history.node(id))
             .map(|node| HistoryBranchProjection {
                 node: node.id,
+                origin: node.origin,
                 operation: match node.operation {
                     OperationRecord::Stroke { .. } => HistoryOperationLabel::Stroke,
                     OperationRecord::StructuralChange => HistoryOperationLabel::Structural,
