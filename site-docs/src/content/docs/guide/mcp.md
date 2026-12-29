@@ -92,3 +92,38 @@ nyatidraw mcp scene.ntdr --show --asset pose.png --asset fabric.png
 ```
 
 `size`는 반복하거나 자를 영역입니다. 큰 이미지를 원본 비율로 줄일 때는 배치한 레이어에 `transform`을 사용하세요.
+
+## 레이어를 읽고 이름 한꺼번에 바꾸기
+
+`read_image`에 `{"layer":"r:1","max_edge":384}`를 보내면 그 레이어만 작은 PNG로 볼 수 있습니다. 캔버스 밖에 있는 그림은 `project_info`에서 해당 레이어의 `ink.origin`과 `ink.size`를 확인하고 그 범위를 `origin`과 `size`로 넘기세요. `ink`가 비어 있는 레이어는 내용을 추측할 필요가 없습니다.
+
+그림을 확인하고 이름을 정한 뒤 `rename_layers`에 변경할 이름을 모아 보냅니다. 다음 예에서 숫자는 예시이므로 문서에서 읽은 버전과 ID를 사용하세요.
+
+```json
+{
+  "revision": 15,
+  "names": { "r:1": "선화", "r:2": "밑색" }
+}
+```
+
+이름은 한 번에 적용되어 실행 취소 한 번으로 되돌릴 수 있습니다.
+
+## 새 레이어에 무늬 넣기
+
+`place_pattern`의 각 줄은 한 줄의 픽셀입니다. `0`부터 `F`까지는 팔레트의 색, `.`은 투명한 칸입니다. 아래 예에서는 한 칸을 4px로 키워 가로세로 16px인 무늬를 만들고 256 × 128px 영역을 채웁니다.
+
+```json
+{
+  "revision": 16,
+  "name": "십자 무늬",
+  "anchor": "r:2",
+  "position": "above",
+  "origin": [0, 0],
+  "size": [256, 128],
+  "scale": 4,
+  "palette": ["#E85842", "#FFD586"],
+  "rows": [".0..", "010.", ".0..", "...."]
+}
+```
+
+밑색에만 보이게 하려면 `layer`에 `{"revision":17,"action":"clip","target":"r:3","enabled":true}`를 보냅니다. 이때 `target`에는 방금 받은 `inserted.layer`, `revision`에는 같은 응답의 버전을 씁니다. 결과는 `layer` 인수 없이 `read_image`로 확인하세요.
