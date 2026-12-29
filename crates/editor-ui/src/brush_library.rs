@@ -193,6 +193,11 @@ const PENS: &[BrushChoice] = &[
         BrushSettings {
             size_pressure: false,
             opacity_pressure: false,
+            hardness_u16: percent(56),
+            material: BrushMaterial {
+                spacing: 10,
+                ..PLAIN
+            },
             ..PEN
         },
     ),
@@ -280,11 +285,11 @@ const PAINT: &[BrushChoice] = &[
         "겹칠 붓",
         "색을 반투명하게 쌓고 필압으로 폭을 조절합니다",
         32,
-        16,
+        18,
         BrushSettings {
             opacity_pressure: false,
             size_minimum_u16: percent(25),
-            hardness_u16: percent(76),
+            hardness_u16: percent(39),
             ..SOFT
         },
     ),
@@ -338,7 +343,7 @@ const PAINT: &[BrushChoice] = &[
         "넓고 각진 면을 한 방향으로 쌓습니다",
         48,
         88,
-        98,
+        54,
         BrushMaterial {
             shape: TipShape::Flat,
             angle: 235,

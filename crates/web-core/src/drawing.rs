@@ -85,6 +85,7 @@ impl WebDocument {
             preset.opacity_pressure = settings.opacity_pressure;
         }
         let mut preset = BrushPreset {
+            material: settings.material,
             size_px: settings.size_px,
             opacity: settings.opacity,
             size_pressure: settings.size_pressure,

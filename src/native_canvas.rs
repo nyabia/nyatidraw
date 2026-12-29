@@ -423,6 +423,7 @@ impl DrawingConfig {
         };
         let preset = BrushPreset {
             id,
+            material: self.brush_settings.material,
             size_px: f32::from(self.size_tenths) / 10.0,
             opacity: f32::from(self.opacity_u16) / f32::from(u16::MAX),
             flow,

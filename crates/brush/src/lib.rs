@@ -91,8 +91,9 @@ impl ArtistTip {
         };
         match self {
             Self::InkPen => {
-                // Never scale a fine ink edge into a broad airbrush fringe.
-                preset.hardness = preset.hardness.max(1.0 - 2.4 / preset.size_px);
+                if preset.material == nyatidraw_api::BrushMaterial::PLAIN {
+                    preset.hardness = preset.hardness.max(1.0 - 2.4 / preset.size_px);
+                }
             }
             Self::HardRound => {
                 preset.hardness = 0.86;
