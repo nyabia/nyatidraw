@@ -39,6 +39,7 @@ fn white_canvas_checkpoint_keeps_paint_separate_and_active_on_reopen() {
 
     project
         .begin_stroke(StrokePoint {
+            tilt: None,
             x: 24.0,
             y: 25.0,
             pressure: 1.0,
@@ -47,6 +48,7 @@ fn white_canvas_checkpoint_keeps_paint_separate_and_active_on_reopen() {
         .unwrap();
     project
         .end_stroke(StrokePoint {
+            tilt: None,
             x: 60.0,
             y: 50.0,
             pressure: 1.0,
@@ -488,7 +490,7 @@ fn fixture() -> (Vec<u8>, TileSnapshot, LayerTree, ProjectToolState) {
     .unwrap();
     db.persist_canvas_spec(canvas).unwrap();
     db.persist_layer_tree(&layers).unwrap();
-    let state = preferences::to_native(WebDocument::default().preferences(), None, None).unwrap();
+    let state = preferences::to_native(&WebDocument::default().preferences(), None, None).unwrap();
     db.persist_editor_tool_state(&encode_editor_tool_state(&state))
         .unwrap();
     let mut session = HeadlessStrokeSession::new(SnapshotId(0), TileSnapshot::empty());
@@ -573,6 +575,7 @@ fn editing_an_undone_native_project_preserves_redo_branch_and_exact_new_pixels()
     web.select_tool(WebTool::Pen).unwrap();
     web.set_foreground([30, 60, 90, 255]);
     let point = StrokePoint {
+        tilt: None,
         x: 20.0,
         y: 20.0,
         pressure: 1.0,
@@ -931,6 +934,7 @@ fn legacy_browser_import_saves_native_format_and_unknown_tool_records_are_not_ov
     imported.set_foreground([200, 100, 50, 255]);
     imported.set_project_tool(DrawingTool::Pen);
     let point = StrokePoint {
+        tilt: None,
         x: 4.0,
         y: 4.0,
         pressure: 1.0,
@@ -990,6 +994,7 @@ fn batched_recovery_preserves_every_stroke_pixel_and_session_undo() {
         for index in 0..count {
             before_last = web.snapshot().clone();
             let point = StrokePoint {
+                tilt: None,
                 x: 8.0,
                 y: 8.0 + f64::from(index) * 6.0,
                 pressure: 1.0,
@@ -1078,6 +1083,7 @@ fn worker_deltas_keep_cumulative_pixels_deletions_and_native_history() {
     web.select_tool(WebTool::Pen).unwrap();
     for (revision, x) in [(2, 20.0), (3, 280.0)] {
         let point = StrokePoint {
+            tilt: None,
             x,
             y: 20.0,
             pressure: 1.0,

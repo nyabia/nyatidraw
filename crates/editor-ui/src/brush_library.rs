@@ -1,4 +1,38 @@
-use nyatidraw_api::{BrushMode, BrushPresetValues, BrushSettings, DrawingTool, PencilTemplate};
+use nyatidraw_api::{
+    BrushMaterial, BrushMode, BrushPresetValues, BrushSettings, DrawingTool, Grain, PencilTemplate,
+    TipDirection, TipShape,
+};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BrushShelf {
+    #[default]
+    Basic,
+    Media,
+    Motifs,
+}
+
+impl BrushShelf {
+    #[must_use]
+    pub fn for_material(m: BrushMaterial) -> Self {
+        if matches!(
+            m.shape,
+            TipShape::Leaf
+                | TipShape::Grass
+                | TipShape::Cloud
+                | TipShape::Petal
+                | TipShape::Star
+                | TipShape::Spark
+                | TipShape::Stamp
+        ) || matches!(m.grain, Grain::Hatch | Grain::Dots)
+        {
+            Self::Motifs
+        } else if m == BrushMaterial::PLAIN {
+            Self::Basic
+        } else {
+            Self::Media
+        }
+    }
+}
 
 pub struct BrushChoice {
     pub name: &'static str,
@@ -58,6 +92,64 @@ const fn brush(
     }
 }
 
+const PLAIN: BrushMaterial = BrushMaterial::PLAIN;
+
+const fn media(
+    name: &'static str,
+    description: &'static str,
+    diameter: u16,
+    strength: u16,
+    hardness: u16,
+    material: BrushMaterial,
+) -> BrushChoice {
+    brush(
+        DrawingTool::Brush,
+        name,
+        description,
+        diameter,
+        strength,
+        BrushSettings {
+            opacity_pressure: true,
+            size_minimum_u16: percent(50),
+            opacity_minimum_u16: percent(15),
+            hardness_u16: percent(hardness),
+            material,
+            ..SOFT
+        },
+    )
+}
+
+const fn motif(
+    name: &'static str,
+    description: &'static str,
+    diameter: u16,
+    shape: TipShape,
+    spacing: u8,
+    scatter: u8,
+    direction: TipDirection,
+) -> BrushChoice {
+    brush(
+        DrawingTool::Brush,
+        name,
+        description,
+        diameter,
+        100,
+        BrushSettings {
+            size_pressure: false,
+            opacity_pressure: false,
+            material: BrushMaterial {
+                shape,
+                direction,
+                spacing,
+                scatter,
+                size_jitter: if scatter > 0 { 42 } else { 0 },
+                ..PLAIN
+            },
+            ..HARD
+        },
+    )
+}
+
 const PENS: &[BrushChoice] = &[
     brush(
         DrawingTool::Pen,
@@ -101,6 +193,42 @@ const PENS: &[BrushChoice] = &[
         BrushSettings {
             size_pressure: false,
             opacity_pressure: false,
+            ..PEN
+        },
+    ),
+    brush(
+        DrawingTool::Pen,
+        "드라이 잉크",
+        "종이 결이 드러나는 잉크 선",
+        12,
+        100,
+        BrushSettings {
+            opacity_pressure: false,
+            material: BrushMaterial {
+                grain: Grain::Paper,
+                depth: 94,
+                flow: 70,
+                ..PLAIN
+            },
+            ..PEN
+        },
+    ),
+    brush(
+        DrawingTool::Pen,
+        "넓은 펜촉",
+        "사선으로 깎인 펜촉으로 방향에 따라 굵기를 바꿉니다",
+        24,
+        100,
+        BrushSettings {
+            opacity_pressure: false,
+            size_pressure: false,
+            material: BrushMaterial {
+                shape: TipShape::Flat,
+                angle: 224,
+                aspect: 27,
+                spacing: 6,
+                ..PLAIN
+            },
             ..PEN
         },
     ),
@@ -171,6 +299,207 @@ const PAINT: &[BrushChoice] = &[
             hardness_u16: percent(34),
             ..SOFT
         },
+    ),
+    media(
+        "혼색 붓",
+        "살짝 누르면 밑색을 끌고 강하게 누르면 전경색을 얹습니다",
+        44,
+        100,
+        67,
+        BrushMaterial {
+            direction: TipDirection::Path,
+            aspect: 80,
+            pickup: 96,
+            flow: 68,
+            spacing: 14,
+            ..PLAIN
+        },
+    ),
+    media(
+        "거친 유채",
+        "붓털과 캔버스 결을 남기면서 현재 레이어의 색을 섞습니다",
+        62,
+        96,
+        94,
+        BrushMaterial {
+            shape: TipShape::Bristle,
+            direction: TipDirection::Path,
+            aspect: 65,
+            grain: Grain::Canvas,
+            depth: 92,
+            pickup: 53,
+            flow: 67,
+            spacing: 12,
+            ..PLAIN
+        },
+    ),
+    media(
+        "납작 붓",
+        "넓고 각진 면을 한 방향으로 쌓습니다",
+        48,
+        88,
+        98,
+        BrushMaterial {
+            shape: TipShape::Flat,
+            angle: 235,
+            aspect: 52,
+            spacing: 11,
+            flow: 62,
+            ..PLAIN
+        },
+    ),
+    media(
+        "목탄",
+        "펜을 기울여 종이 위에 넓은 명암을 쌓습니다",
+        38,
+        88,
+        82,
+        BrushMaterial {
+            shape: TipShape::Chalk,
+            direction: TipDirection::Tilt,
+            aspect: 74,
+            grain: Grain::Paper,
+            flow: 48,
+            depth: 97,
+            scale: 2,
+            spacing: 13,
+            ..PLAIN
+        },
+    ),
+    media(
+        "마른 붓",
+        "평행한 붓털 자국을 획 방향으로 남깁니다",
+        45,
+        93,
+        80,
+        BrushMaterial {
+            shape: TipShape::Bristle,
+            direction: TipDirection::Path,
+            grain: Grain::Paper,
+            depth: 88,
+            flow: 58,
+            spacing: 17,
+            ..PLAIN
+        },
+    ),
+    media(
+        "옅은 번짐",
+        "흐린 가장자리로 밑색을 가볍게 끌어 덧칠합니다",
+        80,
+        45,
+        8,
+        BrushMaterial {
+            grain: Grain::Paper,
+            depth: 43,
+            scale: 2,
+            pickup: 80,
+            flow: 22,
+            spacing: 15,
+            ..PLAIN
+        },
+    ),
+    media(
+        "모래",
+        "고운 입자를 흩뿌립니다",
+        64,
+        96,
+        66,
+        BrushMaterial {
+            grain: Grain::Speckle,
+            depth: 100,
+            flow: 65,
+            spacing: 26,
+            ..PLAIN
+        },
+    ),
+    media(
+        "망점",
+        "문서에 고정된 망점으로 채웁니다",
+        55,
+        100,
+        100,
+        BrushMaterial {
+            grain: Grain::Dots,
+            depth: 100,
+            scale: 2,
+            ..PLAIN
+        },
+    ),
+    media(
+        "사선",
+        "일정한 사선으로 명암을 넣습니다",
+        52,
+        100,
+        100,
+        BrushMaterial {
+            grain: Grain::Hatch,
+            depth: 100,
+            scale: 2,
+            ..PLAIN
+        },
+    ),
+    motif(
+        "풀숲",
+        "높이가 다른 풀을 심습니다",
+        64,
+        TipShape::Grass,
+        27,
+        28,
+        TipDirection::Fixed,
+    ),
+    motif(
+        "잎사귀",
+        "방향이 다른 잎을 흩뿌립니다",
+        38,
+        TipShape::Leaf,
+        42,
+        90,
+        TipDirection::Random,
+    ),
+    motif(
+        "구름",
+        "뭉게구름의 외곽을 만듭니다",
+        110,
+        TipShape::Cloud,
+        36,
+        32,
+        TipDirection::Fixed,
+    ),
+    motif(
+        "별",
+        "크기와 각도가 다른 별을 찍습니다",
+        38,
+        TipShape::Star,
+        108,
+        78,
+        TipDirection::Random,
+    ),
+    motif(
+        "반짝임",
+        "가느다란 빛을 흩뿌립니다",
+        52,
+        TipShape::Spark,
+        90,
+        98,
+        TipDirection::Fixed,
+    ),
+    motif(
+        "꽃잎",
+        "꽃 모양을 무작위로 돌려 찍습니다",
+        40,
+        TipShape::Petal,
+        92,
+        64,
+        TipDirection::Random,
+    ),
+    motif(
+        "내 도장",
+        "붓끝에서 16 × 16 도안을 편집하고 프리셋으로 저장하세요",
+        32,
+        TipShape::Stamp,
+        115,
+        0,
+        TipDirection::Fixed,
     ),
 ];
 
@@ -258,6 +587,23 @@ const ERASERS: &[BrushChoice] = &[
             opacity_pressure: true,
             size_minimum_u16: percent(55),
             hardness_u16: percent(45),
+            ..ERASER
+        },
+    ),
+    brush(
+        DrawingTool::Eraser,
+        "목탄 지우개",
+        "종이 결을 남겨가며 옅게 지웁니다",
+        36,
+        54,
+        BrushSettings {
+            material: BrushMaterial {
+                grain: Grain::Paper,
+                depth: 91,
+                scale: 2,
+                flow: 56,
+                ..PLAIN
+            },
             ..ERASER
         },
     ),

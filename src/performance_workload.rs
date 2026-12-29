@@ -13,6 +13,7 @@ pub const INTERVAL_NS: u64 = 4_166_667;
 pub const LAST_SAMPLE: u32 = 120;
 pub const COLOR: [u8; 4] = [26, 199, 232, 255];
 pub const BRUSH: BrushPreset = BrushPreset {
+    material: nyatidraw_brush::BrushMaterial::PLAIN,
     id: BrushPresetId(1),
     schema_version: 1,
     // Keep this historical diagnostic workload pixel/hash compatible.

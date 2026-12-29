@@ -912,7 +912,7 @@ export function bindCanvas(canvas, callback) {
     event.clientX - rect.left,
     event.clientY - rect.top,
   ];
-  // Last CanvasInput argument; view-only callbacks omit it.
+  // Optional inputs. Each tilt axis occupies one byte, offset by 90 degrees.
   const shiftFlag = 2;
   const send = (phase, event, rect = canvas.getBoundingClientRect()) => {
     const [x, y] = local(event, rect);
@@ -926,6 +926,9 @@ export function bindCanvas(canvas, callback) {
       event.timeStamp,
       pen,
       event.shiftKey ? shiftFlag : 0,
+      pen && Number.isFinite(event.tiltX) && Number.isFinite(event.tiltY)
+        ? ((event.tiltX + 90) | ((event.tiltY + 90) << 8))
+        : undefined,
     );
   };
   const releaseActivePointer = (

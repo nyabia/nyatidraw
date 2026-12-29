@@ -18,8 +18,8 @@ use nyatidraw_history::{History, HistoryError};
 use nyatidraw_tiles::{ContentRoot, TileSnapshot};
 
 pub use tool_state::{
-    EDITOR_TOOL_STATE_BYTES, ProjectBrushState, ProjectToolState, decode_editor_tool_state,
-    encode_editor_tool_state,
+    EDITOR_TOOL_STATE_BYTES, MAX_EDITOR_TOOL_STATE_BYTES, ProjectBrushState, ProjectToolState,
+    decode_editor_tool_state, encode_editor_tool_state,
 };
 pub use wire::*;
 
@@ -333,6 +333,7 @@ pub const CONTACT_BRUSH_SCHEMA_FLAG: u64 = 0x10_0000;
 pub const ANIMATION_TRACKS_SCHEMA_FLAG: u64 = 0x20_0000;
 /// Engine v8 pencil and v9 wide round tips require their own pressure/spacing replay.
 pub const ARTIST_BRUSH_SCHEMA_FLAG: u64 = 0x80_0000;
+pub const MATERIAL_BRUSH_SCHEMA_FLAG: u64 = 0x200_0000;
 
 #[must_use]
 pub const fn brush_replay_schema_flags(engine: u32) -> u64 {
@@ -364,11 +365,17 @@ pub const fn brush_replay_schema_flags(engine: u32) -> u64 {
     } else {
         0
     };
-    configurable | pencil | onset | contact | artist_brush
+    let material = if engine == nyatidraw_brush::MATERIAL_ENGINE_VERSION {
+        MATERIAL_BRUSH_SCHEMA_FLAG
+    } else {
+        0
+    };
+    configurable | pencil | onset | contact | artist_brush | material
 }
 /// The authenticated stroke tiles can differ from a software brush replay.
 pub const RENDERED_INK_SCHEMA_FLAG: u64 = 0x100_0000;
 pub const SCHEMA_CAPABILITY_FLAGS: u64 = RENDERED_INK_SCHEMA_FLAG
+    | MATERIAL_BRUSH_SCHEMA_FLAG
     | COMPRESSED_TILE_SCHEMA_FLAG
     | CONFIGURABLE_BRUSH_SCHEMA_FLAG
     | SIGNED_SELECTION_SCHEMA_FLAG

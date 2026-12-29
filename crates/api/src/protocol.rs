@@ -518,6 +518,7 @@ impl BrushMode {
 /// Ratios use the full `u16` range; no raw input or renderer state crosses UI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BrushSettings {
+    pub material: crate::BrushMaterial,
     /// Applies to Brush; wet modes identify the independent Smudge tool in the UI.
     pub mode: BrushMode,
     /// Old tool state and named presets retain their original tip and pressure response.
@@ -555,6 +556,7 @@ impl BrushSettings {
                 BrushMode::Soft
             },
             legacy_tip: false,
+            material: crate::BrushMaterial::PLAIN,
             size_pressure: true,
             opacity_pressure: matches!(tool, DrawingTool::Pen | DrawingTool::Brush),
             size_minimum_u16: 0,
@@ -573,6 +575,7 @@ impl BrushSettings {
         Self {
             mode: BrushMode::Soft,
             legacy_tip: false,
+            material: crate::BrushMaterial::PLAIN,
             size_pressure: true,
             opacity_pressure: true,
             size_minimum_u16: 0,

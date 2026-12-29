@@ -2,6 +2,7 @@ use super::*;
 
 fn point(x: f64, y: f64, pressure: f32, time_ms: f64) -> StrokePoint {
     StrokePoint {
+        tilt: None,
         x,
         y,
         pressure,
@@ -1367,6 +1368,7 @@ fn brush_cannot_change_pixels_outside_the_selection() {
     })
     .unwrap();
     let point = StrokePoint {
+        tilt: None,
         x: 4.0,
         y: 4.0,
         pressure: 1.0,

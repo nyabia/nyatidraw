@@ -171,7 +171,7 @@ impl WebProject {
         };
         if let Some(state) = decoded {
             document
-                .restore_preferences(preferences::to_web(state))
+                .restore_preferences(preferences::to_web(&state))
                 .map_err(message)?;
         }
         let selected_tool = decoded.map(|state| state.tool);
@@ -222,7 +222,7 @@ impl WebProject {
     /// # Errors
     /// Rejects settings that cannot be represented by the shared tool record.
     pub fn encode_tool_preferences(&self) -> Result<Vec<u8>, String> {
-        let mut state = preferences::to_native(self.preferences(), self.selected_tool, None)?;
+        let mut state = preferences::to_native(&self.preferences(), self.selected_tool, None)?;
         if state.tool != DrawingTool::Pencil {
             state.pencil_template = self.pencil_template;
         }
@@ -240,7 +240,7 @@ impl WebProject {
         let state = decode_editor_tool_state(bytes).ok_or("Invalid app tool preferences")?;
         if self.selected_tool.is_none() && self.tool_state_readable {
             self.document
-                .restore_preferences(preferences::to_web(state))
+                .restore_preferences(preferences::to_web(&state))
                 .map_err(message)?;
             self.selected_tool = Some(state.tool);
             self.pencil_template = state.pencil_template;
@@ -318,8 +318,11 @@ impl WebProject {
                 || self.pencil_template != self.saved_pencil_template
             {
                 let decoded = original.as_deref().and_then(decode_editor_tool_state);
-                let mut state =
-                    preferences::to_native(current_preferences, self.selected_tool, decoded)?;
+                let mut state = preferences::to_native(
+                    &current_preferences,
+                    self.selected_tool,
+                    decoded.as_ref(),
+                )?;
                 if state.tool != DrawingTool::Pencil {
                     state.pencil_template = self.pencil_template;
                 }

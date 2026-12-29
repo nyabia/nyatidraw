@@ -102,6 +102,7 @@ fn remaining_live_dab_limits(emitted: u64) -> LiveDabLimits {
 }
 
 const LIVE_BRUSH: BrushPreset = BrushPreset {
+    material: nyatidraw_brush::BrushMaterial::PLAIN,
     id: BrushPresetId(1),
     schema_version: ROUND_BRUSH_PRESET_SCHEMA_VERSION,
     engine_version: ROUND_BRUSH_ENGINE_VERSION,
@@ -381,6 +382,11 @@ impl DrawingConfig {
     }
 
     fn preset(self) -> BrushPreset {
+        self.base_preset()
+            .with_material(self.brush_settings.material)
+    }
+
+    fn base_preset(self) -> BrushPreset {
         if self.tool == DrawingTool::Pencil {
             let kind = match self.pencil_template {
                 nyatidraw_api::PencilTemplate::Mechanical2H => {
@@ -866,7 +872,7 @@ impl SharedGpuCanvas {
         canvas
             .stroke
             .materializer
-            .persist_tool_state(canvas.drawing);
+            .persist_tool_state(&canvas.drawing);
         let state = std::mem::replace(&mut self.state, CanvasState::Suspended);
         self.performance_probe.take();
         let source = Arc::clone(
@@ -1935,7 +1941,7 @@ impl ActiveCanvas {
             .is_some_and(|layer| layer.alpha_locked)
             && self.stroke.selected_mask.is_none();
         self.stroke.picker_solo = self.projection.current().solo_node;
-        let drained = self.stroke.drain(self.active_layer, self.drawing);
+        let drained = self.stroke.drain(self.active_layer, &self.drawing);
         if drained.samples != 0 {
             self.initial_layout_fit = None;
         }
@@ -2864,7 +2870,7 @@ impl ActiveCanvas {
                         self.brush_presets.writable,
                     );
                     if self.drawing != previous_drawing {
-                        self.stroke.materializer.persist_tool_state(self.drawing);
+                        self.stroke.materializer.persist_tool_state(&self.drawing);
                     }
                     Ok(false)
                 })();
@@ -3487,7 +3493,7 @@ impl ActiveCanvas {
                 }
                 if let Some(color) = outcome.sampled_color {
                     self.drawing.color = color;
-                    self.stroke.materializer.persist_tool_state(self.drawing);
+                    self.stroke.materializer.persist_tool_state(&self.drawing);
                     self.projection.stage_drawing_controls(
                         self.drawing.tool,
                         self.drawing.size_tenths,
@@ -3660,7 +3666,7 @@ impl ActiveCanvas {
         let Some(path) = self.project_export_path.clone() else {
             return;
         };
-        self.stroke.materializer.persist_tool_state(self.drawing);
+        self.stroke.materializer.persist_tool_state(&self.drawing);
         match self
             .stroke
             .materializer
@@ -4574,9 +4580,9 @@ impl StrokePipeline {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn drain(&mut self, active_layer: LayerId, drawing: DrawingConfig) -> StrokeDrain {
+    fn drain(&mut self, active_layer: LayerId, drawing: &DrawingConfig) -> StrokeDrain {
         self.selected_layer = active_layer;
-        self.drawing = drawing;
+        self.drawing = *drawing;
         if self.live_ink.workspace_failed() {
             self.fail_closed("workspace-error-latched");
         }
@@ -4833,7 +4839,7 @@ impl StrokePipeline {
                             continue 'input;
                         }
                         let eraser = drawing.tool == DrawingTool::Eraser || sample.eraser;
-                        let wet_mode = wet::mode(&drawing).filter(|mode| {
+                        let wet_mode = wet::mode(drawing).filter(|mode| {
                             !(eraser
                                 || self.selected_mask.is_some()
                                     && matches!(mode, wet::Mode::Blend(..)))
@@ -5425,7 +5431,7 @@ impl StrokePipeline {
                 break;
             }
         }
-        let drained_on_close = self.drain(self.selected_layer, self.drawing);
+        let drained_on_close = self.drain(self.selected_layer, &{ self.drawing });
         if drained_on_close.samples > 0 {
             println!(
                 "live-ink event=input-close-drain samples={} invented_end=false",
@@ -6119,7 +6125,7 @@ impl MaterializationWorker {
                         ProjectSink::UntitledRecovery { db, .. }
                         | ProjectSink::ExplicitProject { db, .. } => db,
                     };
-                    tool_preferences.initialize(db, initial_drawing, &worker_live_ink);
+                    tool_preferences.initialize(db, &initial_drawing, &worker_live_ink);
                     materialization_loop(
                         &receiver,
                         &completed_sender,
@@ -6172,7 +6178,7 @@ impl MaterializationWorker {
         }
     }
 
-    fn persist_tool_state(&self, drawing: DrawingConfig) {
+    fn persist_tool_state(&self, drawing: &DrawingConfig) {
         if self.tool_state.submit(drawing)
             && let Some(sender) = &self.sender
         {
@@ -7586,7 +7592,7 @@ fn add_synthetic_seed(width: u32, height: u32, output: &mut Vec<BrushDab>) {
     for index in 0..=48_u32 {
         let t = f64::from(index) / 48.0;
         output.push(BrushDab {
-            grain: None,
+            surface: nyatidraw_brush::DabSurface::Smooth,
             center: nyatidraw_input::Point {
                 x: width * t.mul_add(0.68, 0.16),
                 y: height * (0.5 + (t * std::f64::consts::TAU).sin() * 0.18),
@@ -7603,7 +7609,7 @@ fn add_synthetic_background(output: &mut Vec<BrushDab>) {
     for index in 0..18_u32 {
         let t = f64::from(index) / 17.0;
         output.push(BrushDab {
-            grain: None,
+            surface: nyatidraw_brush::DabSurface::Smooth,
             center: Point {
                 x: 170.0 + t * 680.0,
                 y: 570.0 - t * 360.0,
@@ -8003,7 +8009,7 @@ mod tests {
                 contact.pressure = 1.0;
                 ink.push(contact).unwrap();
             }
-            assert!(pipeline.drain(LIVE_LAYER, drawing).artwork_closed);
+            assert!(pipeline.drain(LIVE_LAYER, &drawing).artwork_closed);
         }
         drop(pipeline);
         assert!(
@@ -8086,7 +8092,7 @@ mod tests {
                     };
                     ink.push(input).unwrap();
                 }
-                pipeline.drain(LIVE_LAYER, drawing);
+                pipeline.drain(LIVE_LAYER, &drawing);
             }
             drop(pipeline);
             assert!(
@@ -8156,7 +8162,7 @@ mod tests {
             let mut begin = sample(1, PointerPhase::Begin, 4.0, 4.0);
             begin.eraser = hardware_eraser;
             ink.push(begin).unwrap();
-            let started = pipeline.drain(LIVE_LAYER, drawing);
+            let started = pipeline.drain(LIVE_LAYER, &drawing);
             let expected_color = uses_color.then_some(drawing.color);
             assert_eq!(started.started_brush_colors[0], expected_color);
             if uses_color {
@@ -8176,7 +8182,7 @@ mod tests {
             drawing.select_tool(DrawingTool::Pen);
             ink.push(sample(2, PointerPhase::Move, 8.0, 4.0)).unwrap();
             ink.push(sample(3, PointerPhase::End, 12.0, 4.0)).unwrap();
-            let drained = pipeline.drain(LIVE_LAYER, drawing);
+            let drained = pipeline.drain(LIVE_LAYER, &drawing);
             assert!(!drained.artwork_closed);
             assert!(pipeline.active.is_none());
             assert!(pipeline.completed_edit.is_none());
@@ -8192,13 +8198,13 @@ mod tests {
                 "painting usage must not mark cancelled artwork dirty"
             );
             ink.push(sample(4, PointerPhase::Begin, 5.0, 5.0)).unwrap();
-            pipeline.drain(LIVE_LAYER, drawing);
+            pipeline.drain(LIVE_LAYER, &drawing);
             assert!(
                 pipeline.active.is_some(),
                 "new contact must recover after cancellation"
             );
             ink.push(sample(5, PointerPhase::Cancel, 5.0, 5.0)).unwrap();
-            pipeline.drain(LIVE_LAYER, drawing);
+            pipeline.drain(LIVE_LAYER, &drawing);
             drop(pipeline);
             let db = ProjectDb::open(&path).unwrap();
             assert!(db.load_reopened().unwrap().is_none());
@@ -8238,7 +8244,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let started = pipeline.drain(LIVE_LAYER, original);
+            let started = pipeline.drain(LIVE_LAYER, &original);
             assert!(started.started_brush_colors.iter().all(Option::is_none));
             assert!(pipeline.active.is_none());
             assert!(pipeline.edit_gesture.is_some());
@@ -8251,7 +8257,7 @@ mod tests {
                 assert!(ink.push(sample(4, PointerPhase::Begin, 4.0, 4.0)).is_err());
                 assert!(ink.push(sample(5, PointerPhase::End, 5.0, 4.0)).is_err());
             }
-            pipeline.drain(LIVE_LAYER, original);
+            pipeline.drain(LIVE_LAYER, &original);
             assert!(pipeline.active.is_none());
             assert!(pipeline.edit_gesture.is_none());
             assert!(pipeline.gpu_ops.is_empty());
@@ -8287,13 +8293,13 @@ mod tests {
             }
             pipeline.selected_layer_locked = false;
             ink.push(sample(7, PointerPhase::Begin, 4.0, 4.0)).unwrap();
-            pipeline.drain(LIVE_LAYER, original);
+            pipeline.drain(LIVE_LAYER, &original);
             assert!(
                 pipeline.active.is_some(),
                 "next clean Begin resumes original brush"
             );
             ink.push(sample(8, PointerPhase::Cancel, 4.0, 4.0)).unwrap();
-            pipeline.drain(LIVE_LAYER, original);
+            pipeline.drain(LIVE_LAYER, &original);
             drop(pipeline);
             let db = ProjectDb::open(&path).unwrap();
             assert!(db.load_reopened().unwrap().is_none());
@@ -8333,7 +8339,7 @@ mod tests {
                 sequence += 1;
                 ink.push(sample(sequence, phase, 4.0, 4.0)).unwrap();
             }
-            let started = pipeline.drain(LIVE_LAYER, pipeline.drawing);
+            let started = pipeline.drain(LIVE_LAYER, &{ pipeline.drawing });
             assert!(started.started_brush_colors.iter().all(Option::is_none));
             assert!(pipeline.active.is_none());
             assert!(pipeline.gpu_ops.is_empty());
@@ -9425,13 +9431,13 @@ mod tests {
         let mut drawing = pipeline.drawing;
         drawing.brush_settings.smoothing = 100;
         live_ink.push(received[0]).unwrap();
-        pipeline.drain(LIVE_LAYER, drawing);
+        pipeline.drain(LIVE_LAYER, &drawing);
         // Mid-stroke UI settings are not allowed to change captured correction.
         drawing.brush_settings.smoothing = 0;
         for sample in &received[1..] {
             live_ink.push(*sample).unwrap();
         }
-        assert!(pipeline.drain(LIVE_LAYER, drawing).artwork_closed);
+        assert!(pipeline.drain(LIVE_LAYER, &drawing).artwork_closed);
         let live_dabs: Vec<_> = pipeline
             .gpu_ops
             .iter()
@@ -9769,7 +9775,7 @@ mod tests {
             for sample in &received {
                 live_ink.push(*sample).expect("bounded fixture admission");
             }
-            pipeline.drain(LIVE_LAYER, pipeline.drawing);
+            pipeline.drain(LIVE_LAYER, &{ pipeline.drawing });
             match case {
                 "cancel" | "smoothed-cancel" => {
                     live_ink
@@ -9796,7 +9802,7 @@ mod tests {
                     live_ink
                         .push(sample(3, PointerPhase::Move, f64::NAN, 120.0))
                         .unwrap();
-                    pipeline.drain(LIVE_LAYER, pipeline.drawing);
+                    pipeline.drain(LIVE_LAYER, &{ pipeline.drawing });
                     assert!(pipeline.active.is_none());
                     assert!(pipeline.awaiting_clean_begin);
                 }
@@ -9864,7 +9870,7 @@ mod tests {
             live_ink
                 .push(sample(1, PointerPhase::Begin, 32.0, 32.0))
                 .unwrap();
-            pipeline.drain(LIVE_LAYER, drawing);
+            pipeline.drain(LIVE_LAYER, &drawing);
             let generation = pipeline.active.as_ref().unwrap().generation;
             pipeline.active.as_mut().unwrap().mask_work =
                 nyatidraw_paint_cpu::MaskStrokeBudget::new(nyatidraw_paint_cpu::EditLimits {
@@ -9873,7 +9879,7 @@ mod tests {
                 });
             pipeline.gpu_ops.clear();
             live_ink.push(sample(2, phase, 64.0, 32.0)).unwrap();
-            assert!(!pipeline.drain(LIVE_LAYER, drawing).artwork_closed);
+            assert!(!pipeline.drain(LIVE_LAYER, &drawing).artwork_closed);
             assert!(pipeline.active.is_none() && pipeline.awaiting_clean_begin);
             assert!(!pipeline.fatal && !live_ink.workspace_failed());
             assert_eq!(pipeline.closed_strokes, 0);
@@ -9890,7 +9896,7 @@ mod tests {
             live_ink
                 .push(sample(3, PointerPhase::End, 64.0, 32.0))
                 .unwrap();
-            pipeline.drain(LIVE_LAYER, drawing);
+            pipeline.drain(LIVE_LAYER, &drawing);
             assert!(
                 receiver.try_recv().is_err(),
                 "late End must not save the rejected partial stroke"
@@ -9898,12 +9904,12 @@ mod tests {
             live_ink
                 .push(sample(4, PointerPhase::Begin, 32.0, 32.0))
                 .unwrap();
-            pipeline.drain(LIVE_LAYER, drawing);
+            pipeline.drain(LIVE_LAYER, &drawing);
             assert!(pipeline.active.is_some() && !pipeline.awaiting_clean_begin);
             live_ink
                 .push(sample(5, PointerPhase::Cancel, 32.0, 32.0))
                 .unwrap();
-            pipeline.drain(LIVE_LAYER, drawing);
+            pipeline.drain(LIVE_LAYER, &drawing);
         }
     }
 

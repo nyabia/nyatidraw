@@ -66,6 +66,7 @@ fn render(preset: &BrushPreset, samples: &[StylusSample]) -> (usize, usize, u8) 
 
 fn main() {
     let pen = BrushPreset {
+        material: nyatidraw_brush::BrushMaterial::PLAIN,
         id: BrushPresetId(1),
         engine_version: ROUND_BRUSH_ENGINE_VERSION,
         schema_version: ROUND_BRUSH_PRESET_SCHEMA_VERSION,

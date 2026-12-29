@@ -41,9 +41,19 @@ fn main() -> Result<()> {
         let bytes = std::fs::read(&args[2])?;
         let web = WebProject::decode_ntdr(&bytes)?;
         assert_eq!(*web.snapshot(), native.current_tiles);
-        println!("fresh process: native and web artwork roots match");
+        if let Some(expected_tip) = args.get(4) {
+            assert_eq!(
+                format!("{:?}", web.brush_settings().material),
+                *expected_tip
+            );
+        }
+        println!("fresh process: native and web artwork roots and brush material match");
         return Ok(());
     }
+    verify_worker_save()
+}
+
+fn verify_worker_save() -> Result<()> {
     let mut web = WebProject::new(CanvasSpec {
         width_px: 64,
         height_px: 64,
@@ -58,11 +68,37 @@ fn main() -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
     ));
-    for (revision, tool) in [(1, WebTool::Pencil2H), (2, WebTool::Pen)] {
+    for (revision, tool) in [
+        (1, WebTool::Pencil2H),
+        (2, WebTool::Pen),
+        (3, WebTool::SoftBrush),
+        (4, WebTool::SoftBrush),
+    ] {
         web.select_tool(tool)
             .map_err(|error| format!("{error:?}"))?;
+        if revision >= 3 {
+            use nyatidraw_api::{BrushMaterial, Grain, TipShape};
+            let mut settings = web.brush_settings();
+            settings.size_px = 20.;
+            settings.material = BrushMaterial {
+                shape: if revision == 3 {
+                    TipShape::Stamp
+                } else {
+                    TipShape::Bristle
+                },
+                grain: Grain::Paper,
+                depth: 70,
+                pickup: if revision == 4 { 75 } else { 0 },
+                spacing: 38,
+                ..BrushMaterial::PLAIN
+            };
+            settings.material.stamp.set(2, 1, true);
+            web.set_brush_settings(settings)
+                .map_err(|error| format!("{error:?}"))?;
+        }
         let first = StrokePoint {
-            x: 21.0,
+            tilt: Some([15., -21.]),
+            x: if revision >= 3 { 5.5 } else { 21.0 },
             y: 12.0,
             pressure: PressurePreset::Soft.map(0.0),
             time_ms: 1.0,
@@ -70,7 +106,7 @@ fn main() -> Result<()> {
         web.begin_stroke(first)
             .map_err(|error| format!("{error:?}"))?;
         web.end_stroke(StrokePoint {
-            x: 22.0,
+            x: if revision >= 3 { 54.75 } else { 22.0 },
             pressure: PressurePreset::Soft.map(0.5),
             time_ms: 2.0,
             ..first
@@ -96,6 +132,7 @@ fn main() -> Result<()> {
             .arg("--verify")
             .arg(&scratch)
             .arg(expected)
+            .arg(format!("{:?}", web.brush_settings().material))
             .status()?;
         if !status.success() {
             return Err("fresh process verification failed; scratch retained".into());

@@ -55,6 +55,10 @@ pub fn prepare(
     let effect = match (projection.drawing_tool, projection.brush_settings.mode) {
         (DrawingTool::Brush, BrushMode::Smudge) => Some(BrushEffect::Smudge),
         (DrawingTool::Brush, BrushMode::Blur) => Some(BrushEffect::Blur),
+        (DrawingTool::Brush, _) if preset.material.pickup > 0 => Some(BrushEffect::Blend(
+            projection.brush_blend_mode,
+            srgb8_to_linear_premultiplied(projection.brush_color),
+        )),
         _ => None,
     };
     Sample {

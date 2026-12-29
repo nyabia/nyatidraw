@@ -19,6 +19,7 @@ pub(super) struct Input {
     pub time: f64,
     pub is_pen: bool,
     pub flags: u8,
+    pub tilt: Option<[f32; 2]>,
 }
 
 enum Pending {

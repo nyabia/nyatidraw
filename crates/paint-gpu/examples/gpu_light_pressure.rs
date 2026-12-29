@@ -57,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
     let mut painter = GpuRoundDabPainter::new(&device, &queue, [0.0, 0.0, 0.0, 1.0]);
     let round = BrushPreset {
+        material: nyatidraw_brush::BrushMaterial::PLAIN,
         id: BrushPresetId(1),
         schema_version: ROUND_BRUSH_PRESET_SCHEMA_VERSION,
         engine_version: ROUND_BRUSH_ENGINE_VERSION,

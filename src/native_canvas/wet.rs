@@ -12,9 +12,14 @@ pub(super) fn mode(drawing: &DrawingConfig) -> Option<Mode> {
     match drawing.brush_settings.mode {
         BrushMode::Smudge => Some(Mode::Smudge),
         BrushMode::Blur => Some(Mode::Blur),
-        _ if drawing.brush_blend_mode != nyatidraw_api::LayerBlendMode::Normal => Some(
-            Mode::Blend(drawing.brush_blend_mode, drawing.stroke_color().0),
-        ),
+        _ if drawing.brush_settings.material.pickup > 0
+            || drawing.brush_blend_mode != nyatidraw_api::LayerBlendMode::Normal =>
+        {
+            Some(Mode::Blend(
+                drawing.brush_blend_mode,
+                drawing.stroke_color().0,
+            ))
+        }
         _ => None,
     }
 }

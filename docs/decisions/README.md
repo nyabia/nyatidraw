@@ -92,3 +92,4 @@ Windows와 웹 편집 UI의 구현과 검증은 [ADR-0066](ADR-0066-gpui-editor.
 - [0078 · 획의 확정 구간과 미확정 구간](ADR-0078-live-stroke-tail.md) · 0072의 GPU 잉크를 확장한다. 마지막 구간만 교체하고 획 전체를 한 번에 기록한다.
 - [0079 · Linux 캔버스와 편집 UI를 한 창에서 합성](ADR-0079-linux-gpui-canvas.md) · 0073의 Linux 자식 창을 GPUI와 같은 장치에서 그리는 GPU 텍스처로 교체한다.
 - [0080 · 축소 화면에서 페이지 밖 그림 다시 그리기](ADR-0080-workspace-projection.md) · 뷰가 고정된 동안 변경된 화면 영역만 다시 합성한다.
+- [0081 · 붓끝과 질감](ADR-0081-brush-material.md) · 붓끝, 문서에 고정되는 질감, 획마다 달라지는 표현과 밑색 읽기를 분리한다.

@@ -392,7 +392,7 @@ impl ActiveCanvas {
             .live_ink
             .set_navigation_tool(self.drawing.tool == DrawingTool::Move);
         self.drawing.stage_projection(&mut self.projection);
-        self.stroke.materializer.persist_tool_state(self.drawing);
+        self.stroke.materializer.persist_tool_state(&self.drawing);
     }
 
     pub(super) fn install_transform_outcome(

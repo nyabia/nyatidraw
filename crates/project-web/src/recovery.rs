@@ -20,7 +20,8 @@ const COVERAGE_MAGIC: &[u8; 8] = b"NYWORK07";
 const MASK_MAGIC: &[u8; 8] = b"NYWORK08";
 const COLORING_MAGIC: &[u8; 8] = b"NYWORK09";
 const WET_MAGIC: &[u8; 8] = b"NYWORK10";
-const MAGIC: &[u8; 8] = b"NYWORK11";
+const SMUDGE_MAGIC: &[u8; 8] = b"NYWORK11";
+const MAGIC: &[u8; 8] = b"NYWORK12";
 const MAX_METADATA_BYTES: usize = 128 * 1024;
 const MAX_REQUEST_BYTES: usize = MAX_NTDR_BYTES
     + MAX_RESIDENT_TILE_KEYS * (TILE_BYTE_LEN + 25)
@@ -98,7 +99,7 @@ impl WebProject {
         if let Some(frame) = self.active_frame() {
             bytes.extend_from_slice(&frame.0.to_le_bytes());
         }
-        put_preferences(&mut bytes, self.preferences(), self.selected_tool)?;
+        put_preferences(&mut bytes, &self.preferences(), self.selected_tool)?;
         bytes.push(match self.pencil_template {
             nyatidraw_api::PencilTemplate::Mechanical2H => 0,
             nyatidraw_api::PencilTemplate::Graphite2B => 1,
@@ -228,7 +229,8 @@ fn read_request(
         bytes if bytes == MASK_MAGIC => 8,
         bytes if bytes == COLORING_MAGIC => 9,
         bytes if bytes == WET_MAGIC => 10,
-        bytes if bytes == MAGIC => 11,
+        bytes if bytes == SMUDGE_MAGIC => 11,
+        bytes if bytes == MAGIC => 12,
         _ => return Err("Unknown recovery protocol".into()),
     };
     let epoch = u64::from_le_bytes(reader.array()?);
@@ -417,7 +419,7 @@ fn put_blob(bytes: &mut Vec<u8>, value: &[u8], limit: usize) -> Result<(), Strin
 
 fn put_preferences(
     bytes: &mut Vec<u8>,
-    preferences: WebPreferences,
+    preferences: &WebPreferences,
     selected: Option<DrawingTool>,
 ) -> Result<(), String> {
     let selected = match selected {
@@ -476,6 +478,9 @@ fn put_preferences(
         bytes.extend_from_slice(&brush.size_minimum_u16.to_le_bytes());
         bytes.extend_from_slice(&brush.opacity_minimum_u16.to_le_bytes());
     }
+    for brush in &preferences.brushes {
+        bytes.extend_from_slice(&brush.material.encode());
+    }
     Ok(())
 }
 
@@ -486,6 +491,16 @@ fn read_edit_source(reader: &mut Reader<'_>) -> Result<nyatidraw_api::EditSource
         2 => Ok(nyatidraw_api::EditSource::ReferenceLayers),
         _ => Err("Invalid edit source".into()),
     }
+}
+
+fn read_materials(reader: &mut Reader<'_>, brushes: &mut [BrushSettings]) -> Result<(), String> {
+    use nyatidraw_api::BrushMaterial;
+    for (tool, brush) in WebTool::ALL.into_iter().zip(brushes) {
+        brush.material = BrushMaterial::decode(reader.take(BrushMaterial::BYTES)?)
+            .filter(|m| m.valid_for(tool.drawing_tool(), brush.mode))
+            .ok_or("Invalid recovery material")?;
+    }
+    Ok(())
 }
 
 fn read_preferences(
@@ -564,6 +579,7 @@ fn read_preferences(
         *brush = BrushSettings {
             mode,
             legacy_tip: version < 10 || flags & 8 != 0,
+            material: nyatidraw_api::BrushMaterial::PLAIN,
             size_px,
             opacity,
             hardness,
@@ -573,6 +589,9 @@ fn read_preferences(
             size_minimum_u16: u16::from_le_bytes(reader.array()?),
             opacity_minimum_u16: u16::from_le_bytes(reader.array()?),
         };
+    }
+    if version >= 12 {
+        read_materials(reader, &mut brushes)?;
     }
     let mut preferences = WebPreferences {
         edit_settings,
@@ -641,7 +660,7 @@ mod tests {
         preferences.edit_settings.gradient_mode =
             nyatidraw_api::GradientMode::ForegroundToBackground;
         let mut bytes = Vec::new();
-        put_preferences(&mut bytes, preferences, Some(DrawingTool::Fill)).unwrap();
+        put_preferences(&mut bytes, &preferences, Some(DrawingTool::Fill)).unwrap();
         let (restored, tool) = read_preferences(&mut Reader(&bytes), 5).unwrap();
         assert_eq!(tool, Some(DrawingTool::Fill));
         assert_eq!(restored.edit_settings, preferences.edit_settings);
@@ -666,7 +685,7 @@ mod tests {
 
         preferences.brushes[brush].mode = BrushMode::Coloring;
         bytes.clear();
-        put_preferences(&mut bytes, preferences, Some(DrawingTool::Brush)).unwrap();
+        put_preferences(&mut bytes, &preferences, Some(DrawingTool::Brush)).unwrap();
         assert!(read_preferences(&mut Reader(&bytes), 8).is_err());
         let (current, _) = read_preferences(&mut Reader(&bytes), 9).unwrap();
         assert_eq!(current.brushes[brush].mode, BrushMode::Coloring);
@@ -677,7 +696,7 @@ mod tests {
             preferences.brushes[brush].mode = mode;
             preferences.brushes[brush].size_px = 2_000.0;
             bytes.clear();
-            put_preferences(&mut bytes, preferences, Some(DrawingTool::Brush)).unwrap();
+            put_preferences(&mut bytes, &preferences, Some(DrawingTool::Brush)).unwrap();
             bytes.truncate(bytes.len() - 19);
             assert!(read_preferences(&mut Reader(&bytes), 9).is_err());
             let (migrated, drawing_tool) = read_preferences(&mut Reader(&bytes), 10).unwrap();
@@ -693,7 +712,7 @@ mod tests {
             );
 
             bytes.clear();
-            put_preferences(&mut bytes, migrated, drawing_tool).unwrap();
+            put_preferences(&mut bytes, &migrated, drawing_tool).unwrap();
             let (current, _) = read_preferences(&mut Reader(&bytes), 11).unwrap();
             assert_eq!(current, migrated);
         }

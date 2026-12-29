@@ -69,6 +69,10 @@ impl WebDocument {
     }
 
     fn preset_for(tool: WebTool, settings: BrushSettings) -> BrushPreset {
+        Self::base_preset(tool, settings).with_material(settings.material)
+    }
+
+    fn base_preset(tool: WebTool, settings: BrushSettings) -> BrushPreset {
         use nyatidraw_brush::ArtistTip;
         let mut preset = tool.preset();
         if settings.mode == crate::BrushMode::Coloring {
@@ -140,7 +144,8 @@ impl WebDocument {
         let color = srgb8_to_linear_premultiplied(self.foreground);
         let effect = if self.tool == WebTool::SoftBrush
             && !mask_target
-            && self.brush_blend_mode() != nyatidraw_api::LayerBlendMode::Normal
+            && (self.brush_blend_mode() != nyatidraw_api::LayerBlendMode::Normal
+                || self.brush_settings().material.pickup > 0)
             && wet.is_none()
         {
             Some(BrushEffect::Blend(self.brush_blend_mode(), color))
@@ -335,6 +340,9 @@ fn make_sample(
         || !point.y.is_finite()
         || point.x.abs() > MAX_COORDINATE
         || point.y.abs() > MAX_COORDINATE
+        || point
+            .tilt
+            .is_some_and(|axes| axes.iter().any(|v| !(-90.0..=90.0).contains(v)))
         || !point.pressure.is_finite()
         || !(0.0..=1.0).contains(&point.pressure)
         || !point.time_ms.is_finite()
@@ -352,7 +360,7 @@ fn make_sample(
             y: point.y,
         },
         pressure: point.pressure,
-        tilt: None,
+        tilt: point.tilt,
         twist_radians: None,
         tangential_pressure: None,
         buttons: PenButtons::default(),
@@ -382,6 +390,7 @@ mod tests {
 
     fn stroke_samples(fine: bool) -> impl Iterator<Item = StrokePoint> {
         (0..=40).map(move |i| StrokePoint {
+            tilt: None,
             x: 16.0 + 8.0 * f64::from(i),
             y: if fine && i == 23 {
                 40.25
@@ -430,6 +439,7 @@ mod tests {
             let mut uninterrupted = make();
             let view = stroke_view(0.16);
             let point = |i: u32| StrokePoint {
+                tilt: None,
                 x: -10.25 + f64::from(i) / view.zoom,
                 y: 31.75 + (f64::from(i) / 6.0).round() / view.zoom,
                 pressure,
@@ -467,6 +477,7 @@ mod tests {
     #[test]
     fn short_smudge_stays_visible_when_a_stationary_move_settles_the_path() {
         let start = StrokePoint {
+            tilt: None,
             x: 127.5,
             y: 12.5,
             pressure: 1.0,
@@ -775,18 +786,21 @@ mod tests {
             .unwrap();
             let before = doc.snapshot().clone();
             let begin = StrokePoint {
+                tilt: None,
                 x: 4.0,
                 y: 8.0,
                 pressure: 0.5,
                 time_ms: 1.0,
             };
             let middle = StrokePoint {
+                tilt: None,
                 x: 5.0,
                 y: 8.3,
                 pressure: 0.7,
                 time_ms: 5.0,
             };
             let end = StrokePoint {
+                tilt: None,
                 x: 6.0,
                 y: 8.8,
                 pressure: 0.8,
@@ -833,6 +847,7 @@ mod tests {
         })
         .unwrap();
         let start = StrokePoint {
+            tilt: None,
             x: 6.5,
             y: 4.5,
             pressure: 1.0,
@@ -883,6 +898,7 @@ mod tests {
             .unwrap();
             doc.set_foreground([0, 255, 0, 255]);
             let begin = StrokePoint {
+                tilt: None,
                 x: 126.5,
                 y: 8.5,
                 pressure: 1.0,
@@ -946,6 +962,7 @@ mod tests {
             let before = doc.snapshot().clone();
             let history = doc.undo.len();
             let point = StrokePoint {
+                tilt: None,
                 x: 8.0,
                 y: 8.0,
                 pressure: 1.0,

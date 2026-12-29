@@ -752,6 +752,7 @@ impl WebUiBackend {
             projection.brush_settings = BrushSettings {
                 mode: settings.mode,
                 legacy_tip: settings.legacy_tip,
+                material: settings.material,
                 size_pressure: settings.size_pressure,
                 opacity_pressure: settings.opacity_pressure,
                 size_minimum_u16: settings.size_minimum_u16,

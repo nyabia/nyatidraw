@@ -87,7 +87,7 @@ fn measure(device: &wgpu::Device, queue: &wgpu::Queue, side: i32) -> Result<()> 
                 hardness: 0.2,
                 opacity: 0.75,
                 flow: 0.6,
-                grain: None,
+                surface: nyatidraw_brush::DabSurface::Smooth,
             });
         }
         let start = Instant::now();

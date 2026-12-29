@@ -104,6 +104,7 @@ mod tests {
             doc.select_tool(WebTool::Pen).unwrap();
             doc.set_foreground([0, 0, 0, 255]);
             let point = StrokePoint {
+                tilt: None,
                 x: 8.0,
                 y: 8.0,
                 pressure: 1.0,
@@ -243,6 +244,7 @@ mod tests {
         doc.select_tool(WebTool::Pen).unwrap();
         doc.set_foreground([0, 0, 0, 255]);
         let point = StrokePoint {
+            tilt: None,
             x: 8.0,
             y: 8.0,
             pressure: 1.0,

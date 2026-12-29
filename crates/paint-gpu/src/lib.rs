@@ -451,6 +451,7 @@ pub struct GpuRoundDabPainter {
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     brush_buffer: wgpu::Buffer,
+    stamp: nyatidraw_api::Stamp,
     brush_bind_group: wgpu::BindGroup,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
@@ -541,12 +542,18 @@ impl GpuRoundDabPainter {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nayati-round-dab-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("round_dab.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("material.wgsl"),
+                    include_str!("round_dab.wgsl")
+                )
+                .into(),
+            ),
         });
         let selection = selection::SelectionBinding::new(device);
         let brush_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("nayati-round-dab-color"),
-            contents: &encode_f32s(&brush_rgba),
+            contents: &[encode_f32s(&brush_rgba), vec![0; 32]].concat(),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let brush_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -657,6 +664,7 @@ impl GpuRoundDabPainter {
             queue: queue.clone(),
             pipeline,
             brush_buffer,
+            stamp: nyatidraw_api::Stamp::default(),
             brush_bind_group,
             instance_buffer,
             instance_capacity,
@@ -852,6 +860,35 @@ impl GpuRoundDabPainter {
         self.queue
             .write_buffer(&self.instance_buffer, 0, &prepared.bytes);
 
+        if prepared.stamps.is_empty() {
+            self.draw_range(tile, 0..prepared.count);
+        } else {
+            for (index, &(start, stamp)) in prepared.stamps.iter().enumerate() {
+                if self.stamp != stamp {
+                    self.queue
+                        .write_buffer(&self.brush_buffer, 16, &stamp.bytes());
+                    self.stamp = stamp;
+                }
+                let end = prepared
+                    .stamps
+                    .get(index + 1)
+                    .map_or(prepared.count, |v| v.0);
+                self.draw_range(tile, start..end);
+            }
+        }
+        PaintSubmission {
+            dab_count: prepared.count,
+            dirty: prepared.dirty,
+            document_dirty: prepared.dirty.map(|dirty| SignedDirtyRect {
+                min_x: i64::from(dirty.min_x),
+                min_y: i64::from(dirty.min_y),
+                max_x: i64::from(dirty.max_x),
+                max_y: i64::from(dirty.max_y),
+            }),
+        }
+    }
+
+    fn draw_range(&self, tile: &GpuWorkingTile, range: std::ops::Range<u32>) {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -876,20 +913,9 @@ impl GpuRoundDabPainter {
             pass.set_bind_group(0, &self.brush_bind_group, &[]);
             pass.set_bind_group(1, &self.selection.group, &[]);
             pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
-            pass.draw(0..6, 0..prepared.count);
+            pass.draw(0..6, range);
         }
         self.queue.submit([encoder.finish()]);
-
-        PaintSubmission {
-            dab_count: prepared.count,
-            dirty: prepared.dirty,
-            document_dirty: prepared.dirty.map(|dirty| SignedDirtyRect {
-                min_x: i64::from(dirty.min_x),
-                min_y: i64::from(dirty.min_y),
-                max_x: i64::from(dirty.max_x),
-                max_y: i64::from(dirty.max_y),
-            }),
-        }
     }
 
     fn ensure_instance_capacity(&mut self, required: u32) {
@@ -903,8 +929,33 @@ impl GpuRoundDabPainter {
     }
 }
 
+fn surface_words(surface: nyatidraw_brush::DabSurface) -> [u32; 3] {
+    use nyatidraw_brush::DabSurface;
+    match surface {
+        DabSurface::Smooth => [0; 3],
+        DabSurface::Graphite(grain) => [
+            (u32::from(grain.deposit) + 1)
+                | (u32::from(grain.undercoat) << 16)
+                | (u32::from(grain.continuous) << 17),
+            grain.origin[0],
+            grain.origin[1],
+        ],
+        DabSurface::Material(m) => [
+            0x8000_0000
+                | m.shape as u32
+                | ((m.grain as u32) << 4)
+                | (u32::from(m.depth) << 8)
+                | (u32::from(m.scale - 1) << 16)
+                | (u32::from(m.variant) << 20),
+            u32::from(m.angle) | (u32::from(m.aspect) << 16) | (u32::from(m.pickup) << 24),
+            u32::from(m.origin[0]) | (u32::from(m.origin[1]) << 16),
+        ],
+    }
+}
+
 pub(crate) struct PreparedDabs {
     bytes: Vec<u8>,
+    stamps: Vec<(u32, nyatidraw_api::Stamp)>,
     count: u32,
     dirty: Option<DirtyRect>,
 }
@@ -918,6 +969,7 @@ impl PreparedDabs {
     fn new(tile: &GpuWorkingTile, dabs: impl ExactSizeIterator<Item = BrushDab>) -> Self {
         let width = f64::from(tile.width);
         let height = f64::from(tile.height);
+        let mut stamps = Vec::new();
         let mut bytes = Vec::with_capacity(dabs.len().saturating_mul(BYTES_PER_INSTANCE));
         let mut dirty: Option<DirtyRect> = None;
 
@@ -951,6 +1003,17 @@ impl PreparedDabs {
                 max_y,
             };
             dirty = Some(dirty.map_or(dab_dirty, |current| current.union(dab_dirty)));
+            if let nyatidraw_brush::DabSurface::Material(m) = dab.surface
+                && m.shape == nyatidraw_api::TipShape::Stamp
+                && stamps.last().is_none_or(|&(_, stamp)| stamp != m.stamp)
+            {
+                let start = if stamps.is_empty() {
+                    0
+                } else {
+                    (bytes.len() / BYTES_PER_INSTANCE) as u32
+                };
+                stamps.push((start, m.stamp));
+            }
             let quad_radius = radius + 0.5;
             let instance = [
                 (x.mul_add(2.0, -width) / width) as f32,
@@ -970,16 +1033,7 @@ impl PreparedDabs {
             for value in instance {
                 bytes.extend_from_slice(&value.to_ne_bytes());
             }
-            let grain = dab.grain.map_or([0; 3], |grain| {
-                [
-                    (u32::from(grain.deposit) + 1)
-                        | (u32::from(grain.undercoat) << 16)
-                        | (u32::from(grain.continuous) << 17),
-                    grain.origin[0],
-                    grain.origin[1],
-                ]
-            });
-            for value in grain {
+            for value in surface_words(dab.surface) {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
@@ -988,6 +1042,7 @@ impl PreparedDabs {
             .expect("one batch cannot exceed u32 dab instances");
         Self {
             bytes,
+            stamps,
             count,
             dirty,
         }

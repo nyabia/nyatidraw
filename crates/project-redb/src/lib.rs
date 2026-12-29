@@ -2022,6 +2022,7 @@ mod tests {
         sequence: u64,
     ) -> ProjectCommitBatch {
         let preset = BrushPreset {
+            material: nyatidraw_brush::BrushMaterial::PLAIN,
             id: BrushPresetId(17),
             schema_version: 1,
             engine_version: 1,

@@ -257,6 +257,7 @@ fn main() -> Result<()> {
     }))
     .map_err(debug_error)?;
     let preset = BrushPreset {
+        material: nyatidraw_brush::BrushMaterial::PLAIN,
         id: BrushPresetId(1),
         schema_version: 1,
         engine_version: 1,

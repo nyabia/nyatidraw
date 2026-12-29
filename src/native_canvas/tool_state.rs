@@ -6,7 +6,7 @@ use std::{
 };
 
 use nyatidraw_project::{
-    EDITOR_TOOL_STATE_BYTES as RECORD_BYTES, ProjectBrushState, ProjectToolState,
+    MAX_EDITOR_TOOL_STATE_BYTES as RECORD_BYTES, ProjectBrushState, ProjectToolState,
     decode_editor_tool_state, encode_editor_tool_state,
 };
 
@@ -61,12 +61,12 @@ impl Pending {
             .replace((path, bytes))
             .is_none()
     }
-    pub(super) fn submit(&self, drawing: DrawingConfig) -> bool {
+    pub(super) fn submit(&self, drawing: &DrawingConfig) -> bool {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drawing
-            .replace(drawing)
+            .replace(*drawing)
             .is_none()
     }
 
@@ -95,7 +95,7 @@ impl Pending {
             )
         };
         if let Some(drawing) = drawing {
-            store.persist(db, drawing, live_ink);
+            store.persist(db, &drawing, live_ink);
         }
         if let Some(layer) = layer {
             store.persist_active_layer(db, layer, live_ink);
@@ -266,12 +266,12 @@ impl Store {
     pub(super) fn initialize(
         &mut self,
         db: &ProjectDb,
-        drawing: DrawingConfig,
+        drawing: &DrawingConfig,
         live_ink: &LiveInkBridge,
     ) {
         if self.initialize_project {
             self.initialize_project = false;
-            if db.persist_editor_tool_state(&encode(drawing)).is_err() {
+            if db.persist_editor_tool_state(&encode(*drawing)).is_err() {
                 self.notify_failure(live_ink);
             }
         }
@@ -280,10 +280,10 @@ impl Store {
     pub(super) fn persist(
         &mut self,
         db: &ProjectDb,
-        drawing: DrawingConfig,
+        drawing: &DrawingConfig,
         live_ink: &LiveInkBridge,
     ) {
-        let bytes = encode(drawing);
+        let bytes = encode(*drawing);
         let project_failed = self.project_writable && db.persist_editor_tool_state(&bytes).is_err();
         let global_failed = self
             .global_path
@@ -565,7 +565,7 @@ mod tests {
         pending.flush(&mut store, &db, &bridge);
         assert_eq!(db.load_active_layer().unwrap(), Some(LayerId(23)));
         assert_eq!(std::fs::read(&global).unwrap(), encode(other));
-        store.persist(&db, drawing, &bridge);
+        store.persist(&db, &drawing, &bridge);
         drop(db);
         let db = ProjectDb::open(&path).unwrap();
         assert_eq!(
@@ -602,7 +602,7 @@ mod tests {
             store.global_path.is_none(),
             "tests must never touch user preferences"
         );
-        store.initialize(&db, drawing, &bridge);
+        store.initialize(&db, &drawing, &bridge);
         assert!(db.load_current().unwrap().is_none());
         assert_eq!(
             decode(&db.load_editor_tool_state().unwrap().unwrap()),
@@ -612,7 +612,7 @@ mod tests {
             color: [123, 45, 67, 255],
             ..drawing
         };
-        store.persist(&db, changed, &bridge);
+        store.persist(&db, &changed, &bridge);
         drop(db);
         let db = ProjectDb::open(&path).unwrap();
         assert_eq!(Store::load(&db, &bridge).1, Some(changed));
@@ -622,8 +622,8 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
         let (mut store, loaded) = Store::load(&db, &bridge);
         assert!(loaded.is_none());
-        store.initialize(&db, drawing, &bridge);
-        store.persist(&db, drawing, &bridge);
+        store.initialize(&db, &drawing, &bridge);
+        store.persist(&db, &drawing, &bridge);
         assert_eq!(
             db.load_editor_tool_state().unwrap().unwrap(),
             b"unknown future settings"

@@ -304,7 +304,7 @@ fn dab(x: f64, y: f64, radius_px: f32, opacity: f32, flow: f32) -> BrushDab {
         opacity,
         flow,
         hardness: 1.0,
-        grain: None,
+        surface: nyatidraw_brush::DabSurface::Smooth,
     }
 }
 

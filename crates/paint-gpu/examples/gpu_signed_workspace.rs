@@ -90,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 opacity: 1.0,
                 flow: 1.0,
                 hardness: 1.0,
-                grain: None,
+                surface: nyatidraw_brush::DabSurface::Smooth,
             }],
         )
         .map_err(debug_error)?;
@@ -129,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 opacity: 1.0,
                 flow: 1.0,
                 hardness: 1.0,
-                grain: None,
+                surface: nyatidraw_brush::DabSurface::Smooth,
             }],
         )
         .map_err(debug_error)?;
@@ -148,7 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 opacity: 1.0,
                 flow: 1.0,
                 hardness: 1.0,
-                grain: None,
+                surface: nyatidraw_brush::DabSurface::Smooth,
             }],
         )
         .map_err(debug_error)?;
@@ -187,7 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         opacity: 0.8,
         flow: 1.0,
         hardness: 0.2,
-        grain: None,
+        surface: nyatidraw_brush::DabSurface::Smooth,
     };
     scene
         .apply_live_dabs(&mut replacement, overflow_token, &[dab])

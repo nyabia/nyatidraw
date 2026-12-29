@@ -139,7 +139,19 @@ impl Region {
     }
 }
 
-type DabParameters = [u32; 20];
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn pickup_region(dst: &Region, delta: [f64; 2]) -> (Region, [u32; 2]) {
+    let source = Region {
+        origin: [0, 1].map(|i| (f64::from(dst.origin[i]) + delta[i].floor()) as i32),
+        size: dst.size.map(|v| v + 1),
+    };
+    (
+        source,
+        delta.map(|d| ((d - d.floor()) * 256.).round() as u32),
+    )
+}
+
+type DabParameters = [u32; 32];
 const DAB_BYTES: u64 = size_of::<DabParameters>() as u64;
 
 struct Step {
@@ -171,6 +183,7 @@ impl Stroke {
             return Ok(None);
         }
         let dst = Region { origin, size };
+        let [material, dynamics, _] = crate::surface_words(dab.surface);
         let mut halo = 0;
         let mut fraction = [0; 2];
         let (op, color, src) = match self.effect {
@@ -179,11 +192,8 @@ impl Stroke {
                     return Ok(None);
                 };
                 let delta = [p.x - center[0], p.y - center[1]];
-                fraction = delta.map(|d| ((d - d.floor()) * 256.).round() as u32);
-                let src = Region {
-                    origin: [0, 1].map(|i| (f64::from(origin[i]) + delta[i].floor()) as i32),
-                    size: size.map(|v| v + 1),
-                };
+                let (src, offset) = pickup_region(&dst, delta);
+                fraction = offset;
                 (0, 0, Some(src))
             }
             BrushEffect::Blur => {
@@ -195,12 +205,25 @@ impl Stroke {
                 (halo, 0, Some(src))
             }
             BrushEffect::Blend(mode, color) => {
-                (64 + blend_code(mode), u32::from_le_bytes(color), None)
+                let pickup = (dynamics >> 24) > 0 && (material >> 31) != 0;
+                let src = if let Some(p) = previous.filter(|p| pickup && *p != dab.center) {
+                    let delta = [p.x - center[0], p.y - center[1]];
+                    let (source, offset) = pickup_region(&dst, delta);
+                    fraction = offset;
+                    Some(source)
+                } else {
+                    None
+                };
+                (64 + blend_code(mode), u32::from_le_bytes(color), src)
             }
         };
         let [x, y] = [0, 1].map(|i| ((center[i] - f64::from(origin[i])) as f32).to_bits());
         let [dst_first, dst_gap] = dst.columns();
         let [src_first, src_gap] = src.map_or([0; 2], Region::columns);
+        let stamp = match dab.surface {
+            nyatidraw_brush::DabSurface::Material(m) => m.stamp.0,
+            _ => [0; 8],
+        };
         let parameters = [
             size[0],
             size[1],
@@ -222,6 +245,18 @@ impl Stroke {
             dst_gap,
             src_first,
             src_gap,
+            material,
+            dynamics,
+            0,
+            0,
+            stamp[0],
+            stamp[1],
+            stamp[2],
+            stamp[3],
+            stamp[4],
+            stamp[5],
+            stamp[6],
+            stamp[7],
         ];
         Ok(Some(Step {
             dst,
@@ -272,7 +307,12 @@ impl Pipelines {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nyatidraw-effect"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(include_str!("blend.wgsl"), include_str!("effects.wgsl")).into(),
+                concat!(
+                    include_str!("blend.wgsl"),
+                    include_str!("material.wgsl"),
+                    include_str!("effects.wgsl")
+                )
+                .into(),
             ),
         });
         let kernel = |name| {

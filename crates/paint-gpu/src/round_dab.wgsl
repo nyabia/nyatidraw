@@ -7,8 +7,12 @@ struct VertexOutput {
     @location(4) @interpolate(flat) grain: vec3<u32>,
 };
 
+struct BrushUniforms {
+    color: vec4<f32>,
+    stamp: Nib,
+}
 @group(0) @binding(0)
-var<uniform> brush_color: vec4<f32>;
+var<uniform> brush: BrushUniforms;
 
 struct SelectionCoordinates {
     dimensions: vec4<u32>, // enabled, width, height, reserved
@@ -125,13 +129,20 @@ fn shade_dab(input: VertexOutput) -> vec4<f32> {
         selected = f32((selection_bits[index / 4u] >> ((index % 4u) * 8u)) & 255u) / 255.0;
         if selected == 0.0 { discard; }
     }
+    if (input.grain.x & 0x80000000u) != 0u {
+        let origin = vec2<u32>(input.grain.z & 65535u, input.grain.z >> 16u);
+        let amount = material_coverage(input.position.xy - input.center_px,
+            input.radius_px, input.hardness, origin + vec2<u32>(input.position.xy), input.grain.xy, brush.stamp);
+        if amount <= 0.0 { discard; }
+        return vec4<f32>(brush.color.rgb, brush.color.a * input.opacity * selected * amount);
+    }
     if input.grain.x != 0u {
         let coverage = pencil_coverage(input);
         if coverage == 0.0 { discard; }
         let minimum = select(0.0, f32((input.grain.x >> 16u) & 1u), input.opacity > 0.0);
         let pigment = max(floor(coverage * input.opacity * 255.0 + 0.5), minimum);
         let dab_alpha = floor(pigment * selected + 0.5) / 255.0;
-        return vec4<f32>(brush_color.rgb, brush_color.a * dab_alpha);
+        return vec4<f32>(brush.color.rgb, brush.color.a * dab_alpha);
     }
     // Skip coverage samples only when the entire pixel lies inside the hard core.
     let offset = input.position.xy - input.center_px;
@@ -140,7 +151,7 @@ fn shade_dab(input: VertexOutput) -> vec4<f32> {
     if distance2 > outer * outer { discard; }
     let inner = input.radius_px * input.hardness - 1.0;
     if inner > 0.0 && distance2 < inner * inner {
-        return vec4<f32>(brush_color.rgb, brush_color.a * input.opacity * selected);
+        return vec4<f32>(brush.color.rgb, brush.color.a * input.opacity * selected);
     }
     let pixel_origin = input.position.xy - vec2<f32>(0.5, 0.5);
     let radius_squared = input.radius_px * input.radius_px;
@@ -167,8 +178,8 @@ fn shade_dab(input: VertexOutput) -> vec4<f32> {
     }
 
     return vec4<f32>(
-        brush_color.rgb,
-        brush_color.a * input.opacity * coverage * selected,
+        brush.color.rgb,
+        brush.color.a * input.opacity * coverage * selected,
     );
 }
 

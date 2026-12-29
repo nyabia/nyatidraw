@@ -251,7 +251,7 @@ impl std::ops::Deref for Editor {
     }
 }
 
-type CanvasInput = Closure<dyn FnMut(String, f64, f64, f64, f64, bool, Option<u8>)>;
+type CanvasInput = Closure<dyn FnMut(String, f64, f64, f64, f64, bool, Option<u8>, Option<u16>)>;
 const SHIFT_FLAG: u8 = 2;
 
 pub struct EditorState {
@@ -459,22 +459,31 @@ impl Editor {
             drop(callback);
         }
         let editor = Rc::downgrade(&self.0);
-        let callback = Closure::<dyn FnMut(String, f64, f64, f64, f64, bool, Option<u8>)>::new(
-            move |phase: String, x, y, pressure, time, is_pen, flags: Option<u8>| {
-                let Some(editor) = editor.upgrade() else {
-                    return;
-                };
-                Editor(editor).dispatch_input(ink::Input {
-                    phase,
-                    x,
-                    y,
-                    pressure,
-                    time,
-                    is_pen,
-                    flags: flags.unwrap_or_default(),
-                });
-            },
-        );
+        let callback =
+            Closure::<dyn FnMut(String, f64, f64, f64, f64, bool, Option<u8>, Option<u16>)>::new(
+                move |phase: String,
+                      x,
+                      y,
+                      pressure,
+                      time,
+                      is_pen,
+                      flags: Option<u8>,
+                      tilt: Option<u16>| {
+                    let Some(editor) = editor.upgrade() else {
+                        return;
+                    };
+                    Editor(editor).dispatch_input(ink::Input {
+                        phase,
+                        x,
+                        y,
+                        pressure,
+                        time,
+                        is_pen,
+                        flags: flags.unwrap_or_default(),
+                        tilt: tilt.map(|t| t.to_le_bytes().map(|v| f32::from(v) - 90.0)),
+                    });
+                },
+            );
         let cleanup = browser::bind_canvas(canvas, callback.as_ref().unchecked_ref());
         browser::set_canvas_tool(canvas_input_mode(selected_tool));
         *self.canvas_input.borrow_mut() = Some((callback, cleanup));
@@ -636,6 +645,7 @@ impl Editor {
             time: time_ms,
             is_pen,
             flags,
+            tilt,
         } = input;
         let phase = phase.as_str();
         if *self.integration_busy.peek() || *self.integration_closed.peek() {
@@ -863,6 +873,7 @@ impl Editor {
                 x: position.x,
                 y: position.y,
                 pressure: pressure as f32,
+                tilt,
                 time_ms,
             };
             if matches!(phase, "pickBegin" | "pickMove" | "pickEnd") {
@@ -970,7 +981,7 @@ impl Editor {
                         "end" => nyatidraw_input::PointerPhase::End,
                         _ => nyatidraw_input::PointerPhase::Move,
                     },
-                    tilt: None,
+                    tilt,
                     twist_radians: None,
                     tangential_pressure: None,
                     buttons: nyatidraw_input::PenButtons::default(),

@@ -1,7 +1,7 @@
-use crate::{BrushMode, BrushSettings, DrawingTool, PencilTemplate, ToolCommand};
+use crate::{BrushMaterial, BrushMode, BrushSettings, DrawingTool, PencilTemplate, ToolCommand};
 
 pub const BRUSH_PRESETS_MAX: usize = 64;
-pub const BRUSH_PRESETS_MAX_BYTES: usize = 9 + BRUSH_PRESETS_MAX * 110;
+pub const BRUSH_PRESETS_MAX_BYTES: usize = 9 + BRUSH_PRESETS_MAX * (110 + BrushMaterial::BYTES);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BrushPresetName([u8; 96]);
@@ -59,6 +59,10 @@ impl BrushPresetValues {
             && self.opacity_u16 > 0
             && self.settings.smoothing <= 100
             && self.settings.mode.is_valid_for(self.tool)
+            && self
+                .settings
+                .material
+                .valid_for(self.tool, self.settings.mode)
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,7 +126,10 @@ pub fn edit_brush_presets(
 }
 #[must_use]
 pub fn encode_brush_presets(presets: &[NamedBrushPreset]) -> Vec<u8> {
-    let mut bytes = b"NYBRSH03".to_vec();
+    let textured = presets
+        .iter()
+        .any(|p| p.values.settings.material != BrushMaterial::PLAIN);
+    let mut bytes = if textured { *b"NYBRSH04" } else { *b"NYBRSH03" }.to_vec();
     bytes.push(u8::try_from(presets.len()).unwrap_or(u8::MAX));
     for preset in presets {
         bytes.extend_from_slice(&preset.name.0);
@@ -149,6 +156,9 @@ pub fn encode_brush_presets(presets: &[NamedBrushPreset]) -> Vec<u8> {
         bytes.extend_from_slice(&value.settings.opacity_minimum_u16.to_le_bytes());
         bytes.extend_from_slice(&value.settings.hardness_u16.to_le_bytes());
         bytes.push(value.settings.smoothing);
+        if textured {
+            bytes.extend_from_slice(&value.settings.material.encode());
+        }
     }
     bytes
 }
@@ -161,15 +171,21 @@ pub fn decode_brush_presets(bytes: &[u8]) -> Option<Vec<NamedBrushPreset>> {
     let max_flags = match &bytes[..8] {
         b"NYBRSH01" => 3,
         b"NYBRSH02" => 7,
-        b"NYBRSH03" => 31,
+        b"NYBRSH03" | b"NYBRSH04" => 31,
         _ => return None,
     };
+    let textured = bytes.starts_with(b"NYBRSH04");
+    let stride = if textured {
+        110 + BrushMaterial::BYTES
+    } else {
+        110
+    };
     let count = usize::from(bytes[8]);
-    if count > BRUSH_PRESETS_MAX || bytes.len() != 9 + count * 110 {
+    if count > BRUSH_PRESETS_MAX || bytes.len() != 9 + count * stride {
         return None;
     }
     let mut presets = Vec::with_capacity(count);
-    for record in bytes[9..].as_chunks::<110>().0 {
+    for record in bytes[9..].chunks_exact(stride) {
         let raw_name: [u8; 96] = record[..96].try_into().ok()?;
         let name =
             BrushPresetName::new(std::str::from_utf8(&raw_name).ok()?.trim_end_matches('\0'))?;
@@ -207,6 +223,11 @@ pub fn decode_brush_presets(bytes: &[u8]) -> Option<Vec<NamedBrushPreset>> {
                 opacity_minimum_u16: number(105),
                 hardness_u16: number(107),
                 smoothing: record[109],
+                material: if textured {
+                    BrushMaterial::decode(&record[110..])?
+                } else {
+                    BrushMaterial::PLAIN
+                },
             },
         };
         if !values.valid() {
@@ -248,6 +269,7 @@ mod tests {
                         _ => BrushSettings::for_tool(tool).mode,
                     },
                     legacy_tip: index < 5,
+                    material: BrushMaterial::PLAIN,
                     size_pressure: true,
                     opacity_pressure: false,
                     size_minimum_u16: 923,

@@ -1,6 +1,6 @@
 use nyatidraw_api::{
-    BrushMode, BrushSettings, DrawingTool, EditSettings, EditSource, FillSettings, GradientMode,
-    PencilTemplate, SelectionMode,
+    BrushMaterial, BrushMode, BrushSettings, DrawingTool, EditSettings, EditSource, FillSettings,
+    GradientMode, PencilTemplate, SelectionMode,
 };
 
 const LEGACY_MAGIC: &[u8; 8] = b"NYTOOL01";
@@ -12,6 +12,8 @@ const MAGIC: &[u8; 8] = b"NYTOOL06";
 const LEGACY_EDITOR_TOOL_STATE_BYTES: usize = 85;
 const GRADIENT_EDITOR_TOOL_STATE_BYTES: usize = 88;
 pub const EDITOR_TOOL_STATE_BYTES: usize = 100;
+pub const MAX_EDITOR_TOOL_STATE_BYTES: usize = EDITOR_TOOL_STATE_BYTES + 6 * BrushMaterial::BYTES;
+const MATERIAL_MAGIC: &[u8; 8] = b"NYTOOL07";
 const TOOLS: [DrawingTool; 13] = [
     DrawingTool::Move,
     DrawingTool::MoveSelection,
@@ -105,6 +107,16 @@ pub fn encode_editor_tool_state(state: &ProjectToolState) -> Vec<u8> {
     });
     encode_brush(&mut bytes, state.remembered[5]);
     debug_assert_eq!(bytes.len(), EDITOR_TOOL_STATE_BYTES);
+    if state
+        .remembered
+        .iter()
+        .any(|b| b.settings.material != BrushMaterial::PLAIN)
+    {
+        bytes[..8].copy_from_slice(MATERIAL_MAGIC);
+        for brush in &state.remembered {
+            bytes.extend_from_slice(&brush.settings.material.encode());
+        }
+    }
     bytes
 }
 
@@ -130,7 +142,9 @@ pub fn decode_editor_tool_state(bytes: &[u8]) -> Option<ProjectToolState> {
     let fill_version = bytes.len() == 87 && bytes.starts_with(FILL_MAGIC);
     let gradient_version =
         bytes.len() == GRADIENT_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(GRADIENT_MAGIC);
-    let separate_smudge = bytes.len() == EDITOR_TOOL_STATE_BYTES && bytes.starts_with(MAGIC);
+    let textured = bytes.len() == MAX_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(MATERIAL_MAGIC);
+    let separate_smudge =
+        textured || (bytes.len() == EDITOR_TOOL_STATE_BYTES && bytes.starts_with(MAGIC));
     let wet_version =
         bytes.len() == GRADIENT_EDITOR_TOOL_STATE_BYTES && bytes.starts_with(WET_MAGIC);
     let coloring_version =
@@ -299,11 +313,18 @@ fn decode_brushes(
                 opacity_minimum_u16: number(7),
                 hardness_u16: number(9),
                 smoothing: encoded[11],
+                material: if bytes.starts_with(MATERIAL_MAGIC) {
+                    let offset = EDITOR_TOOL_STATE_BYTES + index * BrushMaterial::BYTES;
+                    BrushMaterial::decode(bytes.get(offset..offset + BrushMaterial::BYTES)?)?
+                } else {
+                    BrushMaterial::PLAIN
+                },
             },
         };
         if !(1..=tool.max_size_tenths()).contains(&slot.size_tenths)
             || slot.opacity_u16 == 0
             || slot.settings.smoothing > 100
+            || !slot.settings.material.valid_for(tool, mode)
         {
             return None;
         }
@@ -358,6 +379,7 @@ mod tests {
                         opacity_minimum_u16: 7_000,
                         hardness_u16: 32_000,
                         smoothing: 37,
+                        material: nyatidraw_api::BrushMaterial::PLAIN,
                     },
                 }
             }),

@@ -54,7 +54,7 @@ fn dab(x: f64) -> BrushDab {
         opacity: 1.0,
         flow: 1.0,
         hardness: 1.0,
-        grain: None,
+        surface: nyatidraw_brush::DabSurface::Smooth,
     }
 }
 
@@ -313,7 +313,7 @@ fn displayed_mask_gray_preserves_coverage_opacity_and_original_pixels() {
                         opacity,
                         flow: 1.0,
                         hardness: 1.0,
-                        grain: None,
+                        surface: nyatidraw_brush::DabSurface::Smooth,
                     };
                     let render = |dab, erase| {
                         let tiles = HeadlessInk::renderer()
@@ -385,18 +385,72 @@ fn gpu_brush_coverage_and_eraser_keep_premultiplied_pixel_contract() {
 }
 
 #[test]
-fn pencil_grain_and_fractional_coverage_do_not_shift_across_tile_edges() {
+fn mixing_transfers_the_underlying_pigment_across_a_signed_seam_and_respects_pressure() {
+    let mut source = dab(-0.5);
+    source.opacity = 0.01;
+    source.radius_px = 0.75;
+    for (pickup, expected) in [(0, 0), (50, 128), (100, 255)] {
+        let mut dest = dab(2.5);
+        dest.surface = nyatidraw_brush::DabSurface::Material(nyatidraw_brush::Imprint {
+            shape: nyatidraw_api::TipShape::Round,
+            stamp: nyatidraw_api::Stamp::HEART,
+            grain: nyatidraw_api::Grain::Smooth,
+            angle: 0,
+            aspect: 100,
+            variant: 0,
+            depth: 0,
+            scale: 1,
+            pickup,
+            origin: [0; 2],
+        });
+        let mut raster = Tiles::from([seed(-1, [255, 0, 0, 255])]);
+        paint(
+            &mut raster,
+            &[source, dest],
+            BrushEffect::Blend(nyatidraw_api::LayerBlendMode::Normal, [0, 0, 255, 255]),
+            false,
+            None,
+        );
+        let [red, green, blue, alpha] = pixel(&raster, 2, 0);
+        assert_eq!((green, alpha), (0, 255));
+        assert!(
+            red.abs_diff(expected) <= 4,
+            "pickup {pickup} produced {red}"
+        );
+        assert!(red.abs_diff(255 - blue) <= 1);
+    }
+}
+
+#[test]
+fn pencil_and_pattern_coverage_do_not_shift_across_tile_edges() {
+    use nyatidraw_api::{Grain, Stamp, TipShape};
+    use nyatidraw_brush::{DabSurface, Imprint};
     let gpu = HeadlessInk::renderer().unwrap();
     let mut painter = crate::GpuRoundDabPainter::new(&gpu.device, &gpu.queue, [0., 0., 0., 1.]);
-    for grain in [
-        None,
-        Some(nyatidraw_brush::PencilGrain {
+    let mut surfaces = vec![
+        DabSurface::Smooth,
+        DabSurface::Graphite(nyatidraw_brush::PencilGrain {
             deposit: 188,
             origin: [0, 0],
             undercoat: false,
             continuous: true,
         }),
-    ] {
+    ];
+    for &shape in TipShape::ALL {
+        surfaces.push(DabSurface::Material(Imprint {
+            shape,
+            stamp: Stamp::HEART,
+            grain: Grain::Canvas,
+            angle: 6109,
+            aspect: 72,
+            variant: 127,
+            depth: 75,
+            scale: 3,
+            pickup: 0,
+            origin: [0; 2],
+        }));
+    }
+    for surface in surfaces {
         let tip = BrushDab {
             center: Point {
                 x: 128.125,
@@ -404,7 +458,7 @@ fn pencil_grain_and_fractional_coverage_do_not_shift_across_tile_edges() {
             },
             radius_px: 33.875,
             hardness: 0.625,
-            grain,
+            surface,
             ..dab(0.)
         };
         let whole = painter.create_working_tile(256, 128);
@@ -413,6 +467,10 @@ fn pencil_grain_and_fractional_coverage_do_not_shift_across_tile_edges() {
             .readback_rgba8(&gpu.device, &gpu.queue)
             .unwrap()
             .pixels;
+        assert!(
+            pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0),
+            "{surface:?}"
+        );
         for x in [0, 128] {
             let part = painter.create_working_tile(128, 128);
             painter.apply(&part, &[tip.to_local(x, 0)]);

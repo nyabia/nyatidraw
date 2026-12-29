@@ -336,6 +336,7 @@ fn prepared_batch(
     sequence: u64,
 ) -> Result<ProjectCommitBatch, String> {
     let preset = BrushPreset {
+        material: nyatidraw_brush::BrushMaterial::PLAIN,
         id: BrushPresetId(17),
         schema_version: nyatidraw_brush::ROUND_BRUSH_PRESET_SCHEMA_VERSION,
         engine_version: ROUND_BRUSH_ENGINE_VERSION,

@@ -9,7 +9,10 @@
 
 use nyatidraw_input::{Point, StylusSample};
 
+mod imprint;
 mod pencil;
+pub use imprint::{DabSurface, Imprint};
+pub use nyatidraw_api::BrushMaterial;
 pub use pencil::{
     CONTINUOUS_PENCIL_ENGINE_VERSION, PENCIL_ENGINE_VERSION, PENCIL_GRAIN_VERSION,
     PENCIL_PAPER_SEED, PENCIL_PRESET_SCHEMA_VERSION, PencilGrain, PencilKind, pencil_grain_version,
@@ -18,7 +21,8 @@ pub use pencil::{
 
 pub const ROUND_BRUSH_ENGINE_VERSION: u32 = 6;
 pub const WIDE_ROUND_ENGINE_VERSION: u32 = 9;
-pub const MAX_BRUSH_ENGINE_VERSION: u32 = WIDE_ROUND_ENGINE_VERSION;
+pub const MATERIAL_ENGINE_VERSION: u32 = 10;
+pub const MAX_BRUSH_ENGINE_VERSION: u32 = MATERIAL_ENGINE_VERSION;
 pub const ROUND_BRUSH_PRESET_SCHEMA_VERSION: u32 = 2;
 pub const MAX_PENCIL_DABS_PER_SEGMENT: u64 = 4_096;
 pub const MAX_PENCIL_DABS_PER_STROKE: u64 = 1_048_576;
@@ -34,6 +38,7 @@ pub struct BrushPresetId(pub u128);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushPreset {
+    pub material: BrushMaterial,
     pub id: BrushPresetId,
     pub schema_version: u32,
     pub engine_version: u32,
@@ -118,8 +123,7 @@ pub struct BrushDab {
     pub opacity: f32,
     pub flow: f32,
     pub hardness: f32,
-    /// Versioned, document-anchored dry graphite coverage; absent for round v1/v2.
-    pub grain: Option<PencilGrain>,
+    pub surface: DabSurface,
 }
 
 impl BrushDab {
@@ -133,9 +137,16 @@ impl BrushDab {
     pub fn to_local(mut self, origin_x: i64, origin_y: i64) -> Self {
         self.center.x -= origin_x as f64;
         self.center.y -= origin_y as f64;
-        if let Some(grain) = &mut self.grain {
-            grain.origin[0] = grain.origin[0].wrapping_add(origin_x as u32);
-            grain.origin[1] = grain.origin[1].wrapping_add(origin_y as u32);
+        match &mut self.surface {
+            DabSurface::Graphite(grain) => {
+                grain.origin[0] = grain.origin[0].wrapping_add(origin_x as u32);
+                grain.origin[1] = grain.origin[1].wrapping_add(origin_y as u32);
+            }
+            DabSurface::Material(mark) => {
+                mark.origin[0] = mark.origin[0].wrapping_add(origin_x as u16);
+                mark.origin[1] = mark.origin[1].wrapping_add(origin_y as u16);
+            }
+            DabSurface::Smooth => {}
         }
         self
     }
@@ -333,7 +344,7 @@ pub fn begin_round_stroke(
     out: &mut Vec<BrushDab>,
 ) -> RoundBrushStroke {
     let token = evaluator.begin(preset, first);
-    out.push(dab_for(preset, first));
+    out.push(token.contact(first, 0, [0.; 2]));
     token
 }
 
@@ -397,7 +408,7 @@ pub fn replay_round_stroke(
         contact_started: first.pressure > 0.0
             || (!preset.size_pressure && !preset.opacity_pressure),
     };
-    out.push(dab_for(&preset, first));
+    out.push(token.contact(first, 0, [0.; 2]));
     let mut evaluator = RoundBrushEvaluator::default();
     evaluator.push(&mut token, remaining, out);
     if token.evaluation_failed {
@@ -478,7 +489,7 @@ fn resample_segment(
         };
         segment_progress += (1.0 - segment_progress) * step;
         let dab_sample = interpolate_sample(start, next, segment_progress);
-        out.push(dab_for(&token.preset, dab_sample));
+        out.push(token.contact(dab_sample, token.emitted_dabs, [dx, dy]));
         token.contact_started |= dab_sample.pressure > 0.0;
         token.emitted_dabs = token.emitted_dabs.saturating_add(1);
         segment_dabs += 1;
@@ -503,7 +514,7 @@ fn resample_segment(
             token.last_input = next;
             return;
         }
-        out.push(dab_for(&token.preset, next));
+        out.push(token.contact(next, token.emitted_dabs, [dx, dy]));
         token.emitted_dabs = token.emitted_dabs.saturating_add(1);
         token.contact_started = true;
         token.distance_since_dab = 0.0;
@@ -535,10 +546,10 @@ pub fn segment_spacing_px(preset: &BrushPreset, start: StylusSample, end: Stylus
     if preset.engine_version < 6 {
         return spacing_px(preset);
     }
-    let diameter = if preset.engine_version == WIDE_ROUND_ENGINE_VERSION {
+    let diameter = if preset.wide_contact() {
         // A zero-pressure endpoint must not turn a broad pressure ramp into
         // hundreds of nearly full-size stamps at the minimum spacing.
-        2.0 * dab_for(
+        2.0 * base_dab(
             preset,
             StylusSample {
                 pressure: unit(start.pressure).midpoint(unit(end.pressure)),
@@ -547,9 +558,9 @@ pub fn segment_spacing_px(preset: &BrushPreset, start: StylusSample, end: Stylus
         )
         .radius_px
     } else {
-        2.0 * dab_for(preset, start)
+        2.0 * base_dab(preset, start)
             .radius_px
-            .min(dab_for(preset, end).radius_px)
+            .min(base_dab(preset, end).radius_px)
     };
     (diameter * preset.spacing_ratio.clamp(0.01, 4.0)).max(0.25)
 }
@@ -557,6 +568,14 @@ pub fn segment_spacing_px(preset: &BrushPreset, start: StylusSample, end: Stylus
 /// Evaluates a single contact, including pressure mapping, without advancing stroke spacing.
 #[must_use]
 pub fn dab_for(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
+    let mut dab = base_dab(preset, sample);
+    if preset.engine_version == MATERIAL_ENGINE_VERSION {
+        imprint::apply(preset.material, &mut dab, sample, 0, [0.; 2], 0);
+    }
+    dab
+}
+
+fn base_dab(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
     if pencil_grain_version(preset.engine_version).is_some() {
         return pencil::dab_for(preset, sample);
     }
@@ -582,7 +601,7 @@ pub fn dab_for(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
         opacity: unit(preset.opacity) * opacity,
         flow: unit(preset.flow),
         hardness: if legacy { 1.0 } else { unit(preset.hardness) },
-        grain: None,
+        surface: crate::DabSurface::Smooth,
     }
 }
 
@@ -604,6 +623,12 @@ fn pressure_factor(enabled: bool, minimum: f32, pressure: f32) -> f32 {
 }
 
 fn valid_preset(preset: &BrushPreset) -> bool {
+    if !preset.material.valid()
+        || (preset.engine_version != MATERIAL_ENGINE_VERSION
+            && preset.material != BrushMaterial::PLAIN)
+    {
+        return false;
+    }
     if pencil_grain_version(preset.engine_version).is_some() {
         return pencil::valid_preset(preset);
     }
@@ -631,7 +656,8 @@ fn interpolate_sample(start: StylusSample, end: StylusSample, t: f64) -> StylusS
     // `t` is clamped by the segment resampler to [0, 1], while the input axis
     // is already f32. This conversion cannot change the brush's axis domain.
     #[allow(clippy::cast_possible_truncation)]
-    let pressure = start.pressure + (end.pressure - start.pressure) * t as f32;
+    let axis_t = t as f32;
+    let pressure = start.pressure + (end.pressure - start.pressure) * axis_t;
     StylusSample {
         position_document: Point {
             x: start.position_document.x
@@ -640,6 +666,10 @@ fn interpolate_sample(start: StylusSample, end: StylusSample, t: f64) -> StylusS
                 + (end.position_document.y - start.position_document.y) * t,
         },
         pressure,
+        tilt: match (start.tilt, end.tilt) {
+            (Some(a), Some(b)) => Some([0, 1].map(|i| a[i] + (b[i] - a[i]) * axis_t)),
+            (_, end) => end,
+        },
         ..end
     }
 }
@@ -696,6 +726,7 @@ mod tests {
 
     fn preset() -> BrushPreset {
         BrushPreset {
+            material: crate::BrushMaterial::PLAIN,
             id: BrushPresetId(7),
             schema_version: ROUND_BRUSH_PRESET_SCHEMA_VERSION,
             engine_version: ROUND_BRUSH_ENGINE_VERSION,
@@ -708,6 +739,53 @@ mod tests {
             size_min_ratio: 0.0,
             opacity_min_ratio: 0.0,
             hardness: 1.0,
+        }
+    }
+
+    #[test]
+    fn scattered_tilted_imprints_do_not_reroll_when_a_preview_is_replaced_or_a_project_replays() {
+        use nyatidraw_api::{Grain, TipDirection, TipShape};
+        let mut path = [
+            sample(1, -30.25, 0.1),
+            sample(2, -5., 0.4),
+            sample(3, 39., 1.),
+        ];
+        path[0].tilt = Some([-55., 24.]);
+        path[1].tilt = Some([9., -23.]);
+        path[2].tilt = Some([40., 60.]);
+        for &direction in TipDirection::ALL {
+            let preset = preset().with_material(BrushMaterial {
+                shape: TipShape::Stamp,
+                direction,
+                grain: Grain::Paper,
+                depth: 85,
+                scatter: 80,
+                size_jitter: 66,
+                pickup: 88,
+                ..BrushMaterial::PLAIN
+            });
+            let mut e = RoundBrushEvaluator::new(4321);
+            let mut dabs = Vec::new();
+            let mut token = begin_round_stroke(&mut e, &preset, path[0], &mut dabs);
+            let mut trail = Vec::new();
+            assert!(e.preview_dabs(
+                &token,
+                &path[1..],
+                &mut trail,
+                LiveDabLimits {
+                    per_segment: 1024,
+                    per_stroke: 2048
+                }
+            ));
+            for sample in &path[1..] {
+                e.push(&mut token, std::slice::from_ref(sample), &mut dabs);
+            }
+            let record = e.end(token, &mut dabs);
+            assert_eq!(trail, dabs[1..]);
+            assert!(trail.iter().any(|d| d.center.y != 0.));
+            let mut restored = Vec::new();
+            replay_round_stroke(&BrushSnapshot { preset }, &record, &path, &mut restored).unwrap();
+            assert_eq!(restored, dabs);
         }
     }
 
@@ -806,7 +884,7 @@ mod tests {
                 opacity: 0.2,
                 flow: 0.5,
                 hardness: 1.0,
-                grain: None,
+                surface: crate::DabSurface::Smooth,
             }
         );
         for value in [f32::NAN, f32::INFINITY, -1.0, 2.0] {
@@ -1075,9 +1153,13 @@ mod tests {
             let full = dab_for(&preset, sample(8, 130.0, 1.0));
             let local = full.to_local(128, 0);
             assert_eq!(local.center.x.to_bits(), (full.center.x - 128.0).to_bits());
-            assert_eq!(local.grain.unwrap().origin, [128, 0]);
+            let DabSurface::Graphite(grain) = local.surface else {
+                panic!("missing graphite")
+            };
+            assert_eq!(grain.origin, [128, 0]);
             assert_eq!(full.to_local(-128, 0).to_local(128, 0), full);
             let invalid = BrushPreset {
+                material: crate::BrushMaterial::PLAIN,
                 id: BrushPresetId(0),
                 ..preset
             };
@@ -1112,7 +1194,7 @@ mod tests {
                 Err(RoundBrushReplayError::DabBudgetExceeded)
             );
         }
-        assert_ne!(outputs[0][0].grain, outputs[1][0].grain);
+        assert_ne!(outputs[0][0].surface, outputs[1][0].surface);
         assert_ne!(
             outputs[0][0].radius_px.to_bits(),
             outputs[1][0].radius_px.to_bits()

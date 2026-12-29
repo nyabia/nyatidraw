@@ -418,9 +418,20 @@ fn painting_subtools(ui: &mut PanelUi, p: &UiProjection, custom_selected: bool) 
             ));
         }
     }
-    for choice in nyatidraw_editor_ui::brush_library::choices(p.drawing_tool, p.brush_settings.mode)
-    {
+    use nyatidraw_editor_ui::brush_library::{BrushShelf, choices};
+    let show_shelf = p.drawing_tool == DrawingTool::Brush
+        && !p.brush_settings.mode.is_wet()
+        && !is_panel_rail(ui);
+    let shelf = ui
+        .view
+        .panels
+        .brush_shelf
+        .unwrap_or_else(|| BrushShelf::for_material(p.brush_settings.material));
+    for choice in choices(p.drawing_tool, p.brush_settings.mode) {
         let values = choice.with_smoothing(p.brush_settings.smoothing);
+        if show_shelf && BrushShelf::for_material(values.settings.material) != shelf {
+            continue;
+        }
         let tooltip = format!(
             "{} · {}px · {}%  {}",
             choice.name,
@@ -438,7 +449,30 @@ fn painting_subtools(ui: &mut PanelUi, p: &UiProjection, custom_selected: bool) 
             !custom_selected && current.settings == values.settings,
         ));
     }
-    tiles
+    if !show_shelf {
+        return tiles;
+    }
+    let mut tabs = crate::controls::switch_track(row().w_full());
+    for (value, label) in [
+        (BrushShelf::Basic, "기본"),
+        (BrushShelf::Media, "질감"),
+        (BrushShelf::Motifs, "무늬"),
+    ] {
+        tabs = tabs.child(
+            crate::controls::segment(
+                compact_button(("tip-shelf", value as usize))
+                    .flex_1()
+                    .min_w_0()
+                    .child(label),
+                shelf == value,
+            )
+            .on_click(ui.cx.listener(move |view, _, _, cx| {
+                view.panels.brush_shelf = Some(value);
+                cx.notify();
+            })),
+        );
+    }
+    column().gap_1().child(tabs).child(tiles)
 }
 
 fn tool_label(tool: DrawingTool) -> &'static str {
@@ -869,15 +903,19 @@ fn property_strip(ui: &mut PanelUi, p: &UiProjection) -> Div {
         NumberScale::BrushSize(tool),
         |n| EditorCommand::Tool(ToolCommand::SetSizeTenths(n as u16)),
     ));
-    panel.child(brush_value_popover(
-        ui,
-        p,
-        "불투명도",
-        format!("{opacity}%"),
-        opacity,
-        NumberScale::Percent { min: 1 },
-        |n| EditorCommand::Tool(ToolCommand::SetOpacityU16(ratio(n))),
-    ))
+    panel
+        .child(brush_value_popover(
+            ui,
+            p,
+            "불투명도",
+            format!("{opacity}%"),
+            opacity,
+            NumberScale::Percent { min: 1 },
+            |n| EditorCommand::Tool(ToolCommand::SetOpacityU16(ratio(n))),
+        ))
+        .when(brush_tip::available(p), |d| {
+            d.child(brush_tip::button(ui, p, true))
+        })
 }
 
 pub(super) fn properties(ui: &mut PanelUi, p: &UiProjection) -> Div {
@@ -1074,6 +1112,9 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
             true,
             |n| EditorCommand::Tool(ToolCommand::SetSmoothing(n as u8)),
         ));
+    if brush_tip::available(p) {
+        panel = panel.child(brush_tip::button(ui, p, false));
+    }
     let open = ui.view.panels.brush_options_open;
     panel = panel.child(
         compact_ghost_button("brush-extra-options")

@@ -123,6 +123,7 @@ mod tests {
 
     fn sealed_commit(before: &TileSnapshot) -> StrokeCommit {
         let preset = BrushPreset {
+            material: nyatidraw_brush::BrushMaterial::PLAIN,
             id: BrushPresetId(11),
             schema_version: nyatidraw_brush::ROUND_BRUSH_PRESET_SCHEMA_VERSION,
             engine_version: ROUND_BRUSH_ENGINE_VERSION,

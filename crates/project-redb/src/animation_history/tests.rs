@@ -442,6 +442,7 @@ fn painting_an_animated_cel_inherits_timeline_and_preserves_inactive_cel_after_r
     let mut session = HeadlessStrokeSession::new(SnapshotId(0), TileSnapshot::empty());
     commit(db, &mut session, 1, 100);
     let preset = BrushPreset {
+        material: nyatidraw_brush::BrushMaterial::PLAIN,
         id: BrushPresetId(1),
         schema_version: 1,
         engine_version: 1,

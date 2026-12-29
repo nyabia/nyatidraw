@@ -106,6 +106,7 @@ impl WebTool {
             Self::Pencil2B => pencil_preset(PencilKind::Graphite2B),
             Self::Smudge => Self::SoftBrush.preset(),
             _ => BrushPreset {
+                material: nyatidraw_brush::BrushMaterial::PLAIN,
                 id: BrushPresetId(16 + self as u128),
                 schema_version: ROUND_BRUSH_PRESET_SCHEMA_VERSION,
                 engine_version: ROUND_BRUSH_ENGINE_VERSION,
@@ -127,6 +128,7 @@ impl WebTool {
 pub struct BrushSettings {
     pub mode: BrushMode,
     pub legacy_tip: bool,
+    pub material: nyatidraw_api::BrushMaterial,
     pub size_px: f32,
     pub opacity: f32,
     pub hardness: f32,
@@ -165,6 +167,7 @@ impl BrushSettings {
         Self {
             mode: settings.mode,
             legacy_tip: settings.legacy_tip,
+            material: settings.material,
             size_px: f32::from(size_tenths) / 10.0,
             opacity: f32::from(opacity_u16) / f32::from(u16::MAX),
             hardness: f32::from(settings.hardness_u16) / f32::from(u16::MAX),
@@ -185,7 +188,8 @@ impl BrushSettings {
 
     fn validate(self, tool: WebTool) -> Result<Self, WebError> {
         let max_px = f32::from(tool.drawing_tool().max_size_tenths()) / 10.0;
-        if !self.mode.is_valid_for(tool.drawing_tool())
+        if !self.material.valid_for(tool.drawing_tool(), self.mode)
+            || !self.mode.is_valid_for(tool.drawing_tool())
             || self.mode.is_wet() != (tool == WebTool::Smudge)
             || !(0.1..=max_px).contains(&self.size_px)
             || !self.opacity.is_finite()
@@ -205,6 +209,7 @@ pub struct StrokePoint {
     pub x: f64,
     pub y: f64,
     pub pressure: f32,
+    pub tilt: Option<[f32; 2]>,
     pub time_ms: f64,
 }
 

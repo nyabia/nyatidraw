@@ -13,6 +13,8 @@ struct Dab {
     fraction: vec2<u32>,
     columns: vec2<u32>,
     source_columns: vec2<u32>,
+    material: vec4<u32>,
+    stamp: Nib,
 };
 
 struct Selection {
@@ -51,6 +53,9 @@ fn selected(xy: vec2<u32>) -> f32 {
 
 fn brush_coverage(xy: vec2<u32>) -> f32 {
     let delta = vec2<f32>(xy) + vec2<f32>(0.5) - dab.center;
+    if (dab.material.x >> 31u) != 0u {
+        return material_coverage(delta, dab.radius, dab.hardness, vec2<u32>(dab.origin) + xy, dab.material.xy, dab.stamp);
+    }
     let feather = dab.radius * (1.0 - dab.hardness);
     if dab.radius >= 3.0 {
         let outer = dab.radius + max(0.0, 1.0 - feather) * 0.5;
@@ -82,7 +87,7 @@ fn horizontal(@builtin(global_invocation_id) id: vec3<u32>) {
 fn sample_brush(xy: vec2<u32>) -> vec4<u32> {
     var sum = vec4<u32>(0u);
     var divisor = 65536u;
-    if dab.operation == 0u {
+    if dab.operation == 0u || dab.operation >= 64u {
         let f = dab.fraction;
         let inv = vec2<u32>(256u) - f;
         let row = xy.y * dab.source_stride;
@@ -116,7 +121,16 @@ fn paint(@builtin(global_invocation_id) id: vec3<u32>) {
     if dab.locked != 0u && old.a == 0u { return; }
     if dab.operation >= 64u {
         let opacity = u32(round(strength * 65535.0));
-        let s = (channels(dab.color) * opacity + vec4<u32>(32767u)) / 65535u;
+        var paint = channels(dab.color);
+        if dab.source_stride != 0u && (dab.material.y >> 24u) != 0u {
+            let picked = sample_brush(id.xy);
+            let pickup = f32(dab.material.y >> 24u) * 0.01;
+            let weight = pickup * f32(picked.a) / 255.0;
+            let carried = vec3<f32>(picked.rgb) * f32(paint.a) / max(f32(picked.a), 1.0);
+            let mixed = mix(vec3<f32>(paint.rgb), carried, weight);
+            paint = vec4<u32>(vec3<u32>(round(min(mixed, vec3<f32>(f32(paint.a))))), paint.a);
+        }
+        let s = (paint * opacity + vec4<u32>(32767u)) / 65535u;
         output_pixels[index] = pack(blend_bytes(s, old, dab.operation - 64u, dab.locked != 0u));
         return;
     }

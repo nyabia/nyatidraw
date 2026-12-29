@@ -119,6 +119,7 @@ fn edit(project: &Path, operation: &str) -> Result<()> {
     let eraser = operation == "erase";
     let id = if eraser { 3 } else { 2 };
     let preset = BrushPreset {
+        material: nyatidraw_brush::BrushMaterial::PLAIN,
         id: BrushPresetId(1),
         schema_version: 1,
         engine_version: 1,

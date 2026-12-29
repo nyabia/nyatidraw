@@ -21,6 +21,7 @@ pub(crate) use adjustment::AdjustmentMode;
 mod edit_overlay;
 pub(crate) use edit_overlay::edit_overlay;
 mod artwork;
+mod brush_tip;
 mod colors;
 mod layers;
 mod reference;
@@ -378,6 +379,8 @@ pub(crate) struct PanelState {
     failed_preview: bool,
     preset_management: bool,
     brush_options_open: bool,
+    brush_shelf: Option<nyatidraw_editor_ui::brush_library::BrushShelf>,
+    brush_tip: brush_tip::TipPanel,
     pub(super) brush_property_open: Option<&'static str>,
     confirm_preset: Option<(BrushPresetName, bool)>,
     selection_radius: Option<u8>,
@@ -912,6 +915,8 @@ impl PanelUi<'_, '_> {
                     dirty: false,
                 },
             );
+        } else if let Some(field) = fields.get_mut(label) {
+            field.commit = Rc::new(commit);
         }
         let control = fields.get_mut(label).expect("field was installed");
         if control.authority != value && !control.dirty {

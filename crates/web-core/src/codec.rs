@@ -10,6 +10,7 @@ use crate::{
 };
 
 const MAGIC: &[u8; 8] = b"NYWEB005";
+const MATERIAL_MAGIC: &[u8; 8] = b"NYWEB006";
 const WET_MAGIC: &[u8; 8] = b"NYWEB004";
 const COLORING_MAGIC: &[u8; 8] = b"NYWEB003";
 const COLOR_EFFECT_MAGIC: &[u8; 8] = b"NYWEB002";
@@ -22,6 +23,7 @@ impl WebDocument {
     #[must_use]
     pub fn has_portable_header(bytes: &[u8]) -> bool {
         bytes.starts_with(MAGIC)
+            || bytes.starts_with(MATERIAL_MAGIC)
             || bytes.starts_with(WET_MAGIC)
             || bytes.starts_with(COLORING_MAGIC)
             || bytes.starts_with(COLOR_EFFECT_MAGIC)
@@ -95,6 +97,16 @@ impl WebDocument {
         let smudge = self.settings[WebTool::Smudge as usize];
         encode_settings(&mut bytes, smudge);
         encode_pressure_minima(&mut bytes, smudge);
+        if self
+            .settings
+            .iter()
+            .any(|s| s.material != nyatidraw_api::BrushMaterial::PLAIN)
+        {
+            bytes[..8].copy_from_slice(MATERIAL_MAGIC);
+            for brush in &self.settings {
+                bytes.extend_from_slice(&brush.material.encode());
+            }
+        }
         if bytes.len() + CHECKSUM_BYTES > MAX_PORTABLE_BYTES {
             return Err(WebError::LimitExceeded);
         }
@@ -117,7 +129,7 @@ impl WebDocument {
         if !Self::has_portable_header(bytes) {
             return Err(WebError::UnsupportedVersion);
         }
-        let separate_smudge = bytes.starts_with(MAGIC);
+        let separate_smudge = bytes.starts_with(MAGIC) || bytes.starts_with(MATERIAL_MAGIC);
         let max_flags = portable_settings_flags(bytes);
         let has_color_effect = !bytes.starts_with(LEGACY_MAGIC);
         let (payload, checksum) = bytes.split_at(bytes.len() - CHECKSUM_BYTES);
@@ -192,6 +204,9 @@ impl WebDocument {
             decode_pressure_minima(&mut reader, &mut smudge)?;
             document.settings[WebTool::Smudge as usize] = smudge;
         }
+        if bytes.starts_with(MATERIAL_MAGIC) {
+            decode_materials(&mut reader, &mut document.settings)?;
+        }
         if reader.offset != reader.bytes.len() {
             return Err(WebError::InvalidPortable);
         }
@@ -206,7 +221,8 @@ impl WebDocument {
 }
 
 fn portable_settings_flags(bytes: &[u8]) -> u8 {
-    if bytes.starts_with(MAGIC) || bytes.starts_with(WET_MAGIC) {
+    if bytes.starts_with(MATERIAL_MAGIC) || bytes.starts_with(MAGIC) || bytes.starts_with(WET_MAGIC)
+    {
         0b1111
     } else if bytes.starts_with(COLORING_MAGIC) {
         0b0011
@@ -226,6 +242,19 @@ fn encode_settings(bytes: &mut Vec<u8>, settings: BrushSettings) {
     );
     bytes.push(u8::from(settings.opacity_pressure));
     bytes.push(settings.smoothing);
+}
+
+fn decode_materials(
+    reader: &mut Reader<'_>,
+    brushes: &mut [BrushSettings],
+) -> Result<(), WebError> {
+    use nyatidraw_api::BrushMaterial;
+    for (tool, settings) in WebTool::ALL.into_iter().zip(brushes) {
+        let data = reader.array::<{ BrushMaterial::BYTES }>()?;
+        settings.material = BrushMaterial::decode(&data).ok_or(WebError::InvalidPortable)?;
+        settings.validate(tool)?;
+    }
+    Ok(())
 }
 
 fn decode_settings(

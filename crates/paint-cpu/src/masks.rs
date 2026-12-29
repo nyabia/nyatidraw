@@ -233,7 +233,7 @@ mod tests {
                 opacity: 1.0,
                 flow: 1.0,
                 hardness: 1.0,
-                grain: None,
+                surface: nyatidraw_brush::DabSurface::Smooth,
             };
             let work = mask_dab_work(&dab).unwrap();
             for maximum in [work * 2 - 1, work * 2, work * 2 + 1] {

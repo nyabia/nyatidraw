@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
 mod animation;
+mod brush_material;
 mod brush_presets;
 mod dock;
 mod masks;
 mod protocol;
 mod tool_group;
 pub use animation::*;
+pub use brush_material::*;
 pub use brush_presets::*;
 pub use masks::*;
 pub use tool_group::ToolGroup;

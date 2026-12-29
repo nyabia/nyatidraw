@@ -56,6 +56,7 @@ pub const fn pencil_preset(kind: PencilKind) -> BrushPreset {
         PencilKind::Graphite2B => (5.0, 0.65, 0.12, 0.35),
     };
     BrushPreset {
+        material: crate::BrushMaterial::PLAIN,
         id: kind.preset_id(),
         schema_version: PENCIL_PRESET_SCHEMA_VERSION,
         engine_version: PENCIL_ENGINE_VERSION,
@@ -159,7 +160,7 @@ pub(super) fn dab_for(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
         },
         flow: unit(preset.flow),
         hardness: 1.0,
-        grain: Some(PencilGrain {
+        surface: crate::DabSurface::Graphite(PencilGrain {
             deposit: (minimum + range * if continuous { 1.0 } else { deposit_pressure }).round()
                 as u8,
             origin: [0, 0],

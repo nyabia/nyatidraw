@@ -91,6 +91,7 @@ fn artist_pencil_taps_mark_light_contact_without_ghost_ink_or_losing_tones() {
 #[test]
 fn ink_pen_does_not_leave_an_opaque_onset_dot_and_retains_an_antialiased_edge() {
     let pen = ArtistTip::InkPen.configure(BrushPreset {
+        material: nyatidraw_brush::BrushMaterial::PLAIN,
         id: BrushPresetId(3),
         engine_version: ROUND_BRUSH_ENGINE_VERSION,
         schema_version: ROUND_BRUSH_PRESET_SCHEMA_VERSION,
@@ -116,6 +117,7 @@ fn ink_pen_does_not_leave_an_opaque_onset_dot_and_retains_an_antialiased_edge() 
 #[test]
 fn pressure_arriving_before_spacing_must_not_erase_short_strokes_or_change_legacy_replay() {
     let pen = BrushPreset {
+        material: nyatidraw_brush::BrushMaterial::PLAIN,
         id: BrushPresetId(1),
         engine_version: ROUND_BRUSH_ENGINE_VERSION,
         schema_version: ROUND_BRUSH_PRESET_SCHEMA_VERSION,
@@ -233,6 +235,7 @@ fn tiny_pencil_taps_survive_grain_and_unorm_without_repainting_legacy_artwork() 
 #[test]
 fn light_pressure_strokes_cannot_break_into_disconnected_stamps_or_missing_pencil_tips() {
     let round = BrushPreset {
+        material: nyatidraw_brush::BrushMaterial::PLAIN,
         id: BrushPresetId(1),
         schema_version: ROUND_BRUSH_PRESET_SCHEMA_VERSION,
         engine_version: ROUND_BRUSH_ENGINE_VERSION,

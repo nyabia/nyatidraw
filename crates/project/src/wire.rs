@@ -1096,7 +1096,10 @@ impl StrokeReplayBudget {
         Ok(Self {
             preset,
             // v3 rounds both dab centers and radii to 1/16 document pixels.
-            radius: f64::from(preset.size_px.max(0.0)) * 0.5 + 0.125,
+            radius: f64::from(preset.size_px.max(0.0))
+                * 0.5
+                * (1. + f64::from(preset.material.scatter) / 100.)
+                + 0.125,
             min: Point {
                 x: f64::INFINITY,
                 y: f64::INFINITY,
@@ -1137,7 +1140,7 @@ impl StrokeReplayBudget {
             ));
         }
         let dab_edge = (self.radius * 2.0).ceil() + 2.0;
-        if self.preset.engine_version == nyatidraw_brush::WIDE_ROUND_ENGINE_VERSION {
+        if self.preset.wide_contact() {
             // A broad stamp spans many tiles. Counting one for every input
             // packet would reject even short, slowly drawn strokes on reopen.
             let mut evaluator = nyatidraw_brush::RoundBrushEvaluator::default();
@@ -1401,6 +1404,9 @@ fn encode_brush_preset(output: &mut Vec<u8>, preset: BrushPreset) {
             output.extend_from_slice(&value.to_bits().to_le_bytes());
         }
     }
+    if preset.engine_version == nyatidraw_brush::MATERIAL_ENGINE_VERSION {
+        output.extend_from_slice(&preset.material.encode());
+    }
     if let Some(grain_version) = nyatidraw_brush::pencil_grain_version(preset.engine_version) {
         output.push(grain_version);
         output.extend_from_slice(&nyatidraw_brush::PENCIL_PAPER_SEED.to_le_bytes());
@@ -1409,6 +1415,7 @@ fn encode_brush_preset(output: &mut Vec<u8>, preset: BrushPreset) {
 
 fn decode_brush_preset(decoder: &mut Decoder<'_>) -> Result<BrushPreset, WireError> {
     let mut preset = BrushPreset {
+        material: nyatidraw_brush::BrushMaterial::PLAIN,
         id: BrushPresetId(decoder.u128()?),
         schema_version: decoder.u32()?,
         engine_version: decoder.u32()?,
@@ -1447,6 +1454,11 @@ fn decode_brush_preset(decoder: &mut Decoder<'_>) -> Result<BrushPreset, WireErr
         && (decoder.u8()? != grain_version || decoder.u32()? != nyatidraw_brush::PENCIL_PAPER_SEED)
     {
         return Err(WireError::InvalidData("unsupported pencil paper contract"));
+    }
+    if preset.engine_version == nyatidraw_brush::MATERIAL_ENGINE_VERSION {
+        let bytes = decoder.array::<{ nyatidraw_api::BrushMaterial::BYTES }>()?;
+        preset.material = nyatidraw_api::BrushMaterial::decode(&bytes)
+            .ok_or(WireError::InvalidData("invalid brush material"))?;
     }
     Ok(preset)
 }
@@ -1729,6 +1741,7 @@ mod project_head_compatibility_tests {
     fn fractional_selection_wire_preserves_coverage_hash_and_replay_without_changing_binary_format()
     {
         let preset = BrushPreset {
+            material: nyatidraw_brush::BrushMaterial::PLAIN,
             id: BrushPresetId(1),
             schema_version: 1,
             engine_version: 1,

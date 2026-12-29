@@ -76,7 +76,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         opacity: 0.65,
                         flow: 0.55,
                         hardness,
-                        grain,
+                        surface: grain.map_or(
+                            nyatidraw_brush::DabSurface::Smooth,
+                            nyatidraw_brush::DabSurface::Graphite,
+                        ),
                     })
                     .collect();
                 painter.apply(&tile, &dabs);

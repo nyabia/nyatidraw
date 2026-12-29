@@ -11,7 +11,7 @@ const NATIVE_TO_WEB: [WebTool; 6] = [
     WebTool::Smudge,
 ];
 
-pub(super) fn to_web(state: ProjectToolState) -> WebPreferences {
+pub(super) fn to_web(state: &ProjectToolState) -> WebPreferences {
     let mut brushes = WebTool::ALL.map(BrushSettings::for_tool);
     for (index, tool) in NATIVE_TO_WEB.into_iter().enumerate() {
         let brush = state.remembered[index];
@@ -28,9 +28,9 @@ pub(super) fn to_web(state: ProjectToolState) -> WebPreferences {
 }
 
 pub(super) fn to_native(
-    preferences: WebPreferences,
+    preferences: &WebPreferences,
     selected: Option<DrawingTool>,
-    original: Option<ProjectToolState>,
+    original: Option<&ProjectToolState>,
 ) -> Result<ProjectToolState, String> {
     let mut remembered = [ProjectBrushState {
         size_tenths: 50,
@@ -59,6 +59,7 @@ pub(super) fn to_native(
             settings: NativeBrushSettings {
                 mode: brush.mode,
                 legacy_tip: brush.legacy_tip,
+                material: brush.material,
                 size_pressure: brush.size_pressure,
                 opacity_pressure: brush.opacity_pressure,
                 size_minimum_u16: brush.size_minimum_u16,
