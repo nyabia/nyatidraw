@@ -1,6 +1,6 @@
 // Common to instanced paint, source-atop, erasure and destination-reading dabs.
 fn ink_noise(cell: vec2<u32>) -> f32 {
-    var h = cell.x * 0x8da6b343u ^ cell.y * 0xd8163841u;
+    var h = (cell.x * 0x8da6b343u) ^ (cell.y * 0xd8163841u);
     h = (h ^ (h >> 16u)) * 0x7feb352du;
     h = (h ^ (h >> 15u)) * 0x846ca68bu;
     return f32((h ^ (h >> 16u)) & 65535u) / 65535.0;
