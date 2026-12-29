@@ -185,6 +185,9 @@ fn spatial(id: vec3<u32>, original: vec4<f32>) -> vec4<f32> {
         let edge = params.fx.z;
         let corner = vec3<u32>((id.xy / edge) * edge, id.z);
         let average = horizontal[scratch_index(corner)];
+        if params.locked == 0u {
+            return mix(min(original, original.aaaa), average, strength);
+        }
         let result = average.rgb * (original.a / max(average.a, 0.0000001));
         return vec4<f32>(mix(original.rgb, result, strength), original.a);
     }
@@ -219,11 +222,13 @@ fn adjust(@builtin(global_invocation_id) id: vec3<u32>) {
     let raw = load_pixel(index, vec2<i32>(id.xy));
     let original = unpack4x8unorm(raw);
     let amount = coverage(index, id.xy);
-    if amount == 0u || (original.a == 0.0 && (params.radius == 0u || params.locked != 0u || params.fx.x == 10u)) {
+    let neighborhood = params.radius != 0u || params.fx.x == 9u;
+    let keep_alpha = !neighborhood || params.locked != 0u || params.fx.x == 10u;
+    if amount == 0u || (original.a == 0.0 && keep_alpha) {
         output[address] = raw;
         return;
     }
-    if params.radius == 0u && params.fx.x != 9u {
+    if !neighborhood {
         output[address] = pack4x8unorm(correction(original, amount, index, id.xy));
         return;
     }

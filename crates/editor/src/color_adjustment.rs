@@ -226,7 +226,7 @@ impl Draft {
                 *key,
                 bytes,
                 selection,
-                layer.alpha_locked || adjustment.output_radius() == 0,
+                layer.alpha_locked || adjustment.preserves_alpha(),
                 false,
             )
             .map_err(rejected)?;

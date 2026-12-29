@@ -11,7 +11,7 @@ pub(super) fn register(list: &mut Vec<Tool>) {
     let shifts = integer(-100, 100);
     list.push(Tool::new(
         "adjust",
-        "Apply one GPU effect to a raster layer, clipped by any selection. The three preview stages use the editor's original pixels and produce one undo step. Amount is 0..100 percent, up to 300 for sharpen. Outline expands alpha and requires alpha unlock.",
+        "Apply one GPU effect to a raster layer, clipped by any selection. The three preview stages use the editor's original pixels and produce one undo step. Amount is 0..100 percent, up to 300 for sharpen. Blur and mosaic affect transparency unless alpha locked. Outline expands alpha and requires alpha unlock.",
         false,
         json!({
             "layer": text_field("r:ID, defaults to active"),

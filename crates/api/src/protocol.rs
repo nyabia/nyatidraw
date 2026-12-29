@@ -277,7 +277,16 @@ impl ColorAdjustment {
                 }
     }
 
-    /// Additional artwork tiles needed beyond the existing alpha bounds.
+    #[must_use]
+    pub fn preserves_alpha(self) -> bool {
+        self.blur_radius_px == 0
+            && !matches!(
+                self.filter,
+                crate::ImageFilter::Mosaic { .. } | crate::ImageFilter::PixelOutline { .. }
+            )
+    }
+
+    /// Extra reach across tiles. Mosaic can spread alpha within a tile but never crosses its edge.
     #[must_use]
     pub fn output_radius(self) -> u16 {
         match self.filter {

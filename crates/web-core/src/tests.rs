@@ -1010,13 +1010,23 @@ fn color_preview_never_enters_saved_artwork_and_confirmation_is_one_reversible_e
             blur_radius_px: 3,
             ..Default::default()
         },
+        nyatidraw_api::ColorAdjustment {
+            filter: nyatidraw_api::ImageFilter::Mosaic {
+                block: 2,
+                amount: 100,
+            },
+            ..Default::default()
+        },
     ] {
         check_adjustment_history(adjustment);
     }
 }
 
 // Fixture bytes exercise history and recovery independently of the filter math.
-fn adjustment_readback(layer: LayerId, blur: bool) -> Vec<(TileKey, Vec<u8>)> {
+fn adjustment_readback(
+    layer: LayerId,
+    value: nyatidraw_api::ColorAdjustment,
+) -> Vec<(TileKey, Vec<u8>)> {
     let mut tile = vec![0; TILE_BYTE_LEN];
     let key = TileKey {
         layer,
@@ -1024,13 +1034,19 @@ fn adjustment_readback(layer: LayerId, blur: bool) -> Vec<(TileKey, Vec<u8>)> {
         y: 0,
         mip: 0,
     };
-    if !blur {
+    let row = TILE_EDGE as usize * 4;
+    if matches!(value.filter, nyatidraw_api::ImageFilter::Mosaic { .. }) {
+        for offset in [0, 4, row, row + 4] {
+            tile[offset..offset + 4].copy_from_slice(&[64, 0, 0, 64]);
+        }
+        return vec![(key, tile)];
+    }
+    if value.blur_radius_px == 0 {
         tile[..4].copy_from_slice(&[0, 255, 0, 255]);
         return vec![(key, tile)];
     }
     tile[..4].copy_from_slice(&[19, 0, 0, 19]);
     let mut readback = vec![(key, tile)];
-    let row = TILE_EDGE as usize * 4;
     for (x, y, offset) in [
         (-1, -1, TILE_BYTE_LEN - 4),
         (-1, 0, row - 4),
@@ -1048,7 +1064,7 @@ fn check_adjustment_history(adjustment: nyatidraw_api::ColorAdjustment) {
     let mut doc = WebDocument::import_rgba8(1, 1, &[255, 0, 0, 255]).unwrap();
     let original = doc.snapshot().clone();
     let original_history = doc.undo_len();
-    let readback = adjustment_readback(doc.active_layer(), adjustment.blur_radius_px != 0);
+    let readback = adjustment_readback(doc.active_layer(), adjustment);
     let expected = original.with_replacements(readback.clone()).unwrap();
     assert!(
         !doc.apply_edit(E::ColorAdjustment(C::Begin))

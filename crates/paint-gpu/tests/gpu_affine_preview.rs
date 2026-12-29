@@ -277,6 +277,7 @@ fn adjustments_keep_signed_halos_partial_coverage_and_committed_composites_in_sy
         &[13, 0, 0, 13]
     );
     scene.end_adjustment_preview();
+    check_mosaic_coverage(&mut scene, &source, key);
     tree.set_alpha_locked(INK, true).unwrap();
     let mut locked = build(&tree, &source);
     check_outline(&mut scene, &mut locked, &source, key, diagonal, transfer);
@@ -301,6 +302,40 @@ fn adjustments_keep_signed_halos_partial_coverage_and_committed_composites_in_sy
         scene.end_adjustment_preview();
     }
     check_batch_boundary(&mut scene);
+}
+
+fn check_mosaic_coverage(scene: &mut GpuCompositeScene, source: &TileSnapshot, key: TileKey) {
+    let value = ColorAdjustment {
+        filter: ImageFilter::Mosaic {
+            block: 2,
+            amount: 100,
+        },
+        ..Default::default()
+    };
+    for (selection, first, second) in [
+        (None, [64, 0, 0, 64], [64, 0, 0, 64]),
+        (
+            Some(([1, 0], [1, 1], &[128][..])),
+            [255, 0, 0, 255],
+            [32, 0, 0, 32],
+        ),
+    ] {
+        scene
+            .stage_adjustment_preview(source, INK, selection, value)
+            .unwrap();
+        let result = source
+            .with_replacements(scene.read_adjustment_async().unwrap().resolve().unwrap())
+            .unwrap();
+        let pixels = result.get(key).unwrap().pixels();
+        assert_eq!(&pixels[..4], &first);
+        assert_eq!(&pixels[4..8], &second);
+        assert_eq!(&pixels[8..12], &[0; 4]);
+        assert_eq!(
+            &pixels[512..516],
+            if selection.is_none() { &first } else { &[0; 4] }
+        );
+        scene.end_adjustment_preview();
+    }
 }
 
 fn check_outline(
