@@ -89,7 +89,12 @@ pub trait EditorHost {
     fn outlink_view(&self) -> Option<OutlinkView> {
         None
     }
-    fn brush_preview(&self, _snapshot: &UiProjection, _cx: &mut App) -> Option<PreviewTask> {
+    fn brush_preview(
+        &self,
+        _snapshot: &UiProjection,
+        _curve: Option<nyatidraw_input::PressurePreset>,
+        _cx: &mut App,
+    ) -> Option<PreviewTask> {
         None
     }
     fn layer_thumbnails(&self) -> nyatidraw_editor_ui::preview::LayerThumbnailSnapshot {
@@ -826,6 +831,7 @@ impl Render for EditorView {
             self.panels.brush_shelf = None;
             self.panels.preset_page = Default::default();
         }
+        self.panels.brushes.observe(&projection, rejected.is_some());
         self.palette.observe(&projection.recent_colors);
         self.projection = Rc::new(projection);
         if let Some(reason) = rejected {

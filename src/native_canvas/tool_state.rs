@@ -457,6 +457,7 @@ mod tests {
         use nyatidraw_api::BrushMode;
         let mut drawing = DrawingConfig::from_projection(&nyatidraw_api::UiProjection::empty());
         for (tool, mode) in [
+            (DrawingTool::Pencil, BrushMode::Soft),
             (DrawingTool::Pen, BrushMode::Soft),
             (DrawingTool::Brush, BrushMode::Coloring),
             (DrawingTool::Brush, BrushMode::Smudge),

@@ -97,6 +97,8 @@ nyatidraw mcp scene.ntdr --show --asset pose.png --asset fabric.png
 
 `list_brushes`의 기본 견본 ID는 화면에서의 위치와 무관합니다. 사용자가 저장한 붓은 목록이 달라질 수 있으니 사용할 때 ID와 이름을 다시 확인하세요. `preset`을 `current`로 두면 현재 선택한 그리기 도구의 설정을 씁니다.
 
+0.1.45부터 `draw_stroke`에서 `taper_start`와 `taper_end`는 획의 시작과 끝이 가늘어지는 길이입니다. 각각 `off`, `short`, `medium`, `long`을 받습니다. 생략하면 해당 붓의 값을 따릅니다. `list_brushes` 결과에서는 `taperStart`와 `taperEnd`로 확인합니다.
+
 예를 들어 다음은 `draw_stroke`로 현재 레이어에 지름 40px의 그림자를 그립니다. `revision`은 직전 응답에서 받은 값을 넣으세요.
 
 ```json

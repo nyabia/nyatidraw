@@ -26,7 +26,7 @@ impl BrushShelf {
         ) || matches!(m.grain, Grain::Hatch | Grain::Dots)
         {
             Self::Motifs
-        } else if m == BrushMaterial::PLAIN {
+        } else if m.without_taper() == BrushMaterial::PLAIN {
             Self::Basic
         } else {
             Self::Media
@@ -157,6 +157,31 @@ const fn motif(
         },
     )
 }
+
+const PENCILS: &[BrushChoice] = &[
+    brush(
+        "pencil.2h",
+        DrawingTool::Pencil,
+        "2H 샤프펜슬",
+        "가늘고 옅게 밑그림을 그립니다",
+        2,
+        100,
+        BrushSettings::for_pencil_template(PencilTemplate::Mechanical2H),
+    ),
+    {
+        let mut pencil = brush(
+            "pencil.2b",
+            DrawingTool::Pencil,
+            "2B 연필",
+            "진한 선으로 그리거나 명암을 쌓습니다",
+            5,
+            100,
+            BrushSettings::for_pencil_template(PencilTemplate::Graphite2B),
+        );
+        pencil.values.pencil_template = PencilTemplate::Graphite2B;
+        pencil
+    },
+];
 
 const PENS: &[BrushChoice] = &[
     brush(
@@ -668,6 +693,7 @@ const ERASERS: &[BrushChoice] = &[
 #[must_use]
 pub const fn choices(tool: DrawingTool, mode: BrushMode) -> &'static [BrushChoice] {
     match tool {
+        DrawingTool::Pencil => PENCILS,
         DrawingTool::Pen => PENS,
         DrawingTool::Brush if mode.is_wet() => WET,
         DrawingTool::Brush => PAINT,

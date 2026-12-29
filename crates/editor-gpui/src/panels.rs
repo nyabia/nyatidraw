@@ -21,6 +21,7 @@ pub(crate) use adjustment::AdjustmentMode;
 mod edit_overlay;
 pub(crate) use edit_overlay::edit_overlay;
 mod artwork;
+mod brush_picker;
 mod brush_tip;
 mod colors;
 mod layers;
@@ -392,7 +393,7 @@ pub(crate) struct PanelState {
     collapsed_groups: std::collections::BTreeSet<GroupId>,
     layer_drop: Option<(LayerTreeNodeId, layers::DropPosition)>,
     managed_preset: Option<BrushPresetName>,
-    selected_brush_preset: Option<BrushPresetName>,
+    pub(super) brushes: brush_picker::BrushSession,
     pub(crate) adjustment_mode: AdjustmentMode,
     initial_filter: ImageFilter,
     next_filter: Option<(u64, LayerId, ImageFilter)>,
@@ -424,7 +425,7 @@ pub(crate) struct PanelState {
     last_frame: Option<FrameId>,
     requested: Option<(u64, u64, Vec<FrameId>)>,
     sampled: BTreeMap<Option<LayerId>, PanelSlot>,
-    brush_sample: Option<BrushSampleKey>,
+    pressure_example: bool,
     pending_samples: Vec<BrushSampleKey>,
     preset_samples: Vec<(BrushSampleKey, Option<Arc<RenderImage>>)>,
 }
@@ -443,7 +444,11 @@ struct PanelSlot {
     image: Option<Arc<RenderImage>>,
 }
 
-type BrushSampleKey = (BrushPresetValues, [u8; 4], nyatidraw_input::PressurePreset);
+type BrushSampleKey = (
+    BrushPresetValues,
+    [u8; 4],
+    Option<nyatidraw_input::PressurePreset>,
+);
 
 impl PanelState {
     pub(crate) fn frames_have_focus(&self, window: &Window) -> bool {
@@ -629,7 +634,28 @@ impl PanelUi<'_, '_> {
             .gap(px(3.))
             .child(self.view.pen_native(input.w(px(52.)).text_right()))
             .when(!unit.is_empty(), |r| r.child(unit));
-        if matches!(scale, NumberScale::Strength) {
+        if matches!(scale, NumberScale::BrushSize(_)) {
+            let maximum = *range.end() as f32;
+            let position = (1000. * (value as f32).ln() / maximum.ln()).round() as i32;
+            self.bound_slider(
+                label,
+                position,
+                0..=1000,
+                value_editor,
+                enabled,
+                command(1),
+                move |view, tick, released, window, cx| {
+                    let size = maximum.powf(tick as f32 / 1000.).round() as i32;
+                    if released {
+                        view.send(command(size), cx);
+                    } else if let Some(field) = view.panels.fields.get(label) {
+                        field.state.update(cx, |input, cx| {
+                            input.set_value((size as f32 / 10.).to_string(), window, cx);
+                        });
+                    }
+                },
+            )
+        } else if matches!(scale, NumberScale::Strength) {
             self.bound_slider(
                 label,
                 value,
@@ -989,13 +1015,27 @@ fn panel_with_layout(
     if p.edit.transform.is_none() && p.edit.color_adjustment.is_none() {
         view.panels.fields.retain(|_, field| !field.preview);
     }
+    let panel_width = docked.map_or_else(
+        || {
+            let width = f32::from(viewport.width);
+            if view.compact_workspace
+                && viewport.width > viewport.height
+                && kind == PanelKind::Brush
+            {
+                (width * 0.66).min(318.) - 16.
+            } else {
+                width - 16.
+            }
+        },
+        |layout| layout.width,
+    );
     let mut ui = PanelUi {
         view,
         window,
         cx,
         revision: p.revision,
         preview_fields,
-        panel_width: docked.map_or(f32::from(viewport.width) - 16., |layout| layout.width),
+        panel_width,
         panel_height: docked.map_or(f32::from(viewport.height) - 16., |layout| layout.height),
         horizontal_rail,
         narrow_rail,
@@ -1029,6 +1069,7 @@ fn panel_with_layout(
         PanelKind::ToolProperties => format!("panel-ToolProperties-{:?}", p.drawing_tool),
         _ => format!("panel-{kind:?}"),
     };
+    let fixed_brush = kind == PanelKind::Brush && artwork::fixed_preset_header(&ui, &p);
     if let Some(layout) = docked {
         let content = div()
             .id(panel_id)
@@ -1038,6 +1079,7 @@ fn panel_with_layout(
             .when(
                 horizontal_rail
                     || kind == PanelKind::Layers
+                    || fixed_brush
                     || (!narrow_rail && kind == PanelKind::Navigator),
                 |d| d.h_full(),
             )
@@ -1057,7 +1099,7 @@ fn panel_with_layout(
         .p_2()
         .text_sm()
         .child(content);
-    let panel = if matches!(kind, PanelKind::Layers | PanelKind::Navigator) {
+    let panel = if fixed_brush || matches!(kind, PanelKind::Layers | PanelKind::Navigator) {
         panel.into_any_element()
     } else {
         let scroll = ui.view.pen_scroll_target(panel_id);

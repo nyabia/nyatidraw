@@ -4662,7 +4662,10 @@ impl StrokePipeline {
 
         let mut artwork_closed = false;
         let mut report = StrokeDrain::default();
-        let had_tip = self.active.as_ref().is_some_and(|s| s.path.has_preview());
+        let had_tip = self
+            .active
+            .as_ref()
+            .is_some_and(|s| s.path.has_preview() || s.token.pending_dabs() != 0);
         'input: for admitted in queued_samples.drain(..) {
             let sample = admitted.queued.sample;
             if sample.phase == PointerPhase::Begin {

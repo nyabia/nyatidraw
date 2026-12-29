@@ -22,9 +22,48 @@ brush_options!(
 );
 brush_options!(Grain, Smooth, Paper, Canvas, Hatch, Dots, Speckle);
 brush_options!(TipDirection, Fixed, Path, Tilt, Random);
+brush_options!(TaperLength, Off, Short, Medium, Long);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StrokeTaper {
+    pub start: TaperLength,
+    pub end: TaperLength,
+}
+
+impl StrokeTaper {
+    pub const NONE: Self = Self {
+        start: TaperLength::Off,
+        end: TaperLength::Off,
+    };
+
+    #[must_use]
+    pub fn active(self) -> bool {
+        self != Self::NONE
+    }
+
+    // Old records store just the two-bit direction. The high bit marks an
+    // extended tag, so old readers reject it instead of dropping the taper.
+    fn direction_tag(self, direction: TipDirection) -> u8 {
+        if self.active() {
+            0x80 | ((self.end as u8) << 4) | ((self.start as u8) << 2) | direction as u8
+        } else {
+            direction as u8
+        }
+    }
+
+    fn decode_direction(tag: u8) -> Option<(TipDirection, Self)> {
+        let direction = TipDirection::from_tag(tag & 3)?;
+        let taper = Self {
+            start: TaperLength::from_tag((tag >> 2) & 3)?,
+            end: TaperLength::from_tag((tag >> 4) & 3)?,
+        };
+        (taper.direction_tag(direction) == tag).then_some((direction, taper))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BrushMaterial {
+    pub taper: StrokeTaper,
     pub shape: TipShape,
     pub grain: Grain,
     pub direction: TipDirection,
@@ -85,6 +124,7 @@ impl Stamp {
 impl BrushMaterial {
     pub const BYTES: usize = 12 + 32;
     pub const PLAIN: Self = Self {
+        taper: StrokeTaper::NONE,
         shape: TipShape::Round,
         grain: Grain::Smooth,
         direction: TipDirection::Fixed,
@@ -101,8 +141,17 @@ impl BrushMaterial {
     };
 
     #[must_use]
+    pub fn without_taper(self) -> Self {
+        Self {
+            taper: StrokeTaper::NONE,
+            ..self
+        }
+    }
+
+    #[must_use]
     pub fn valid_for(self, tool: DrawingTool, mode: BrushMode) -> bool {
         self == Self::PLAIN
+            || (tool == DrawingTool::Pencil && self.without_taper() == Self::PLAIN)
             || (self.valid()
                 && !mode.is_wet()
                 && matches!(
@@ -130,7 +179,7 @@ impl BrushMaterial {
         bytes[..12].copy_from_slice(&[
             self.shape as u8,
             self.grain as u8,
-            self.direction as u8,
+            self.taper.direction_tag(self.direction),
             self.angle,
             self.aspect,
             self.depth,
@@ -169,10 +218,12 @@ impl BrushMaterial {
         if bytes.len() != Self::BYTES {
             return None;
         }
+        let (direction, taper) = StrokeTaper::decode_direction(direction)?;
         let value = Self {
+            taper,
             shape: TipShape::from_tag(shape)?,
             grain: Grain::from_tag(grain)?,
-            direction: TipDirection::from_tag(direction)?,
+            direction,
             angle,
             aspect,
             depth,

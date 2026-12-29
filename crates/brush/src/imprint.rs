@@ -52,8 +52,18 @@ impl BrushPreset {
         if material == BrushMaterial::PLAIN {
             return self;
         }
-        self.engine_version = crate::MATERIAL_ENGINE_VERSION;
+        self.engine_version = match (material.taper.active(), self.engine_version) {
+            (false, _) => crate::MATERIAL_ENGINE_VERSION,
+            (true, crate::PENCIL_ENGINE_VERSION) => crate::TAPERED_PENCIL_ENGINE_VERSION,
+            (true, crate::CONTINUOUS_PENCIL_ENGINE_VERSION) => {
+                crate::TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION
+            }
+            (true, _) => crate::TAPERED_ENGINE_VERSION,
+        };
         self.material = material;
+        if material.without_taper() == BrushMaterial::PLAIN {
+            return self;
+        }
         self.flow = f32::from(material.flow) / 100.0;
         if material.spacing != 0 {
             self.spacing_ratio = f32::from(material.spacing) / 100.0;
@@ -64,7 +74,16 @@ impl BrushPreset {
     #[must_use]
     pub fn wide_contact(&self) -> bool {
         self.engine_version == crate::WIDE_ROUND_ENGINE_VERSION
-            || (self.engine_version == crate::MATERIAL_ENGINE_VERSION && self.size_px > 400.0)
+            || (matches!(
+                self.engine_version,
+                crate::MATERIAL_ENGINE_VERSION | crate::TAPERED_ENGINE_VERSION
+            ) && self.size_px > 400.0)
+    }
+
+    pub(super) fn imprinted(&self) -> bool {
+        self.engine_version == crate::MATERIAL_ENGINE_VERSION
+            || (self.engine_version == crate::TAPERED_ENGINE_VERSION
+                && self.material.without_taper() != BrushMaterial::PLAIN)
     }
 }
 
@@ -83,7 +102,7 @@ impl RoundBrushStroke {
         direction: [f64; 2],
     ) -> BrushDab {
         let mut dab = crate::base_dab(&self.preset, sample);
-        if self.preset.engine_version == crate::MATERIAL_ENGINE_VERSION {
+        if self.preset.imprinted() {
             let random = variation(self.random_seed, index);
             apply(
                 self.preset.material,

@@ -11,6 +11,7 @@ use nyatidraw_input::{Point, StylusSample};
 
 mod imprint;
 mod pencil;
+mod taper;
 pub use imprint::{DabSurface, Imprint};
 pub use nyatidraw_api::BrushMaterial;
 pub use pencil::{
@@ -22,7 +23,15 @@ pub use pencil::{
 pub const ROUND_BRUSH_ENGINE_VERSION: u32 = 6;
 pub const WIDE_ROUND_ENGINE_VERSION: u32 = 9;
 pub const MATERIAL_ENGINE_VERSION: u32 = 10;
-pub const MAX_BRUSH_ENGINE_VERSION: u32 = MATERIAL_ENGINE_VERSION;
+pub const TAPERED_ENGINE_VERSION: u32 = 11;
+pub const TAPERED_PENCIL_ENGINE_VERSION: u32 = 12;
+pub const TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION: u32 = 13;
+pub const MAX_BRUSH_ENGINE_VERSION: u32 = TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION;
+
+#[must_use]
+pub const fn records_material(engine: u32) -> bool {
+    matches!(engine, MATERIAL_ENGINE_VERSION..=MAX_BRUSH_ENGINE_VERSION)
+}
 pub const ROUND_BRUSH_PRESET_SCHEMA_VERSION: u32 = 2;
 pub const MAX_PENCIL_DABS_PER_SEGMENT: u64 = 4_096;
 pub const MAX_PENCIL_DABS_PER_STROKE: u64 = 1_048_576;
@@ -61,6 +70,20 @@ pub struct BrushPreset {
 }
 
 impl BrushPreset {
+    #[must_use]
+    pub fn material_matches_engine(&self) -> bool {
+        let material = self.material;
+        material.valid()
+            && match self.engine_version {
+                MATERIAL_ENGINE_VERSION => !material.taper.active(),
+                TAPERED_ENGINE_VERSION => material.taper.active(),
+                TAPERED_PENCIL_ENGINE_VERSION | TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION => {
+                    material.taper.active() && material.without_taper() == BrushMaterial::PLAIN
+                }
+                _ => material == BrushMaterial::PLAIN,
+            }
+    }
+
     #[must_use]
     pub fn with_wide_round_spacing(mut self) -> Self {
         if self.size_px > 400.0 {
@@ -242,6 +265,11 @@ impl RoundBrushEvaluator {
                 return false;
             }
         }
+        preview.finish_tip(out);
+        if preview.is_discontinuous() || preview.exceeds_budget(out.len() - start, limits) {
+            out.truncate(start);
+            return false;
+        }
         true
     }
 }
@@ -263,9 +291,39 @@ pub struct RoundBrushStroke {
     emitted_dabs: u64,
     evaluation_failed: bool,
     contact_started: bool,
+    tail: Option<Box<taper::Tail>>,
 }
 
 impl RoundBrushStroke {
+    #[must_use]
+    pub fn pending_dabs(&self) -> usize {
+        self.tail.as_ref().map_or(0, |tail| tail.pending())
+    }
+
+    fn emit(&mut self, dab: BrushDab, travel: f64, out: &mut Vec<BrushDab>) {
+        if let Some(tail) = &mut self.tail {
+            self.evaluation_failed |= !tail.push(travel, dab, out);
+        } else {
+            out.push(dab);
+        }
+    }
+
+    fn finish_tip(&mut self, out: &mut Vec<BrushDab>) {
+        if let Some(tail) = &mut self.tail
+            && !self.evaluation_failed
+        {
+            tail.finish(out);
+        }
+    }
+
+    fn exceeds_budget(&self, added: usize, limits: LiveDabLimits) -> bool {
+        added as u64 > limits.per_segment
+            || self
+                .emitted_dabs
+                .saturating_add(self.tail.as_ref().map_or(0, |tail| tail.extra))
+                > limits.per_stroke
+    }
+
     /// A budget failure requires cancellation, never a shortened valid stroke.
     #[must_use]
     pub const fn is_discontinuous(&self) -> bool {
@@ -282,6 +340,7 @@ impl BrushEvaluator for RoundBrushEvaluator {
 
         RoundBrushStroke {
             preset: *preset,
+            tail: taper::Tail::new(preset),
             last_input: first,
             distance_since_dab: 0.0,
             random_seed,
@@ -305,8 +364,8 @@ impl BrushEvaluator for RoundBrushEvaluator {
         }
     }
 
-    fn end(&mut self, token: Self::StrokeToken, out: &mut Vec<BrushDab>) -> RecordedStroke {
-        let _ = out;
+    fn end(&mut self, mut token: Self::StrokeToken, out: &mut Vec<BrushDab>) -> RecordedStroke {
+        token.finish_tip(out);
         RecordedStroke {
             brush_engine_version: token.preset.engine_version,
             preset_id: token.preset.id,
@@ -326,8 +385,8 @@ pub fn begin_round_stroke(
     first: StylusSample,
     out: &mut Vec<BrushDab>,
 ) -> RoundBrushStroke {
-    let token = evaluator.begin(preset, first);
-    out.push(token.contact(first, 0, [0.; 2]));
+    let mut token = evaluator.begin(preset, first);
+    token.emit(token.contact(first, 0, [0.; 2]), 0., out);
     token
 }
 
@@ -381,6 +440,7 @@ pub fn replay_round_stroke(
 
     let mut token = RoundBrushStroke {
         preset,
+        tail: taper::Tail::new(&preset),
         last_input: first,
         distance_since_dab: 0.0,
         random_seed: recorded.random_seed,
@@ -391,7 +451,7 @@ pub fn replay_round_stroke(
         contact_started: first.pressure > 0.0
             || (!preset.size_pressure && !preset.opacity_pressure),
     };
-    out.push(token.contact(first, 0, [0.; 2]));
+    token.emit(token.contact(first, 0, [0.; 2]), 0., out);
     let mut evaluator = RoundBrushEvaluator::default();
     evaluator.push(&mut token, remaining, out);
     if token.evaluation_failed {
@@ -400,6 +460,21 @@ pub fn replay_round_stroke(
     let replayed = evaluator.end(token, out);
     debug_assert_eq!(&replayed, recorded);
     Ok(())
+}
+
+fn segment_limits(engine: u32, live_limits: Option<LiveDabLimits>) -> Option<LiveDabLimits> {
+    if pencil_grain_version(engine).is_some() {
+        Some(LiveDabLimits {
+            per_segment: live_limits.map_or(MAX_PENCIL_DABS_PER_SEGMENT, |limits| {
+                limits.per_segment.min(MAX_PENCIL_DABS_PER_SEGMENT)
+            }),
+            per_stroke: live_limits.map_or(MAX_PENCIL_DABS_PER_STROKE, |limits| {
+                limits.per_stroke.min(MAX_PENCIL_DABS_PER_STROKE)
+            }),
+        })
+    } else {
+        live_limits
+    }
 }
 
 fn resample_segment(
@@ -415,18 +490,7 @@ fn resample_segment(
         return;
     }
 
-    let limits = if pencil_grain_version(token.preset.engine_version).is_some() {
-        Some(LiveDabLimits {
-            per_segment: live_limits.map_or(MAX_PENCIL_DABS_PER_SEGMENT, |limits| {
-                limits.per_segment.min(MAX_PENCIL_DABS_PER_SEGMENT)
-            }),
-            per_stroke: live_limits.map_or(MAX_PENCIL_DABS_PER_STROKE, |limits| {
-                limits.per_stroke.min(MAX_PENCIL_DABS_PER_STROKE)
-            }),
-        })
-    } else {
-        live_limits
-    };
+    let limits = segment_limits(token.preset.engine_version, live_limits);
     let dx = next.position_document.x - start.position_document.x;
     let dy = next.position_document.y - start.position_document.y;
     let mut remaining = dx.hypot(dy);
@@ -452,6 +516,7 @@ fn resample_segment(
             return;
         }
     }
+    let segment_start = out.len();
     let mut segment_progress = 0.0_f64;
     let mut segment_dabs = 0_u64;
     while remaining + token.distance_since_dab >= spacing {
@@ -472,7 +537,11 @@ fn resample_segment(
         };
         segment_progress += (1.0 - segment_progress) * step;
         let dab_sample = interpolate_sample(start, next, segment_progress);
-        out.push(token.contact(dab_sample, token.emitted_dabs, [dx, dy]));
+        token.emit(
+            token.contact(dab_sample, token.emitted_dabs, [dx, dy]),
+            token.distance_since_dab + advance,
+            out,
+        );
         token.contact_started |= dab_sample.pressure > 0.0;
         token.emitted_dabs = token.emitted_dabs.saturating_add(1);
         segment_dabs += 1;
@@ -497,10 +566,22 @@ fn resample_segment(
             token.last_input = next;
             return;
         }
-        out.push(token.contact(next, token.emitted_dabs, [dx, dy]));
+        token.emit(
+            token.contact(next, token.emitted_dabs, [dx, dy]),
+            token.distance_since_dab,
+            out,
+        );
         token.emitted_dabs = token.emitted_dabs.saturating_add(1);
         token.contact_started = true;
         token.distance_since_dab = 0.0;
+    }
+    if token.tail.is_some() {
+        if next.phase == nyatidraw_input::PointerPhase::End {
+            token.finish_tip(out);
+        }
+        if limits.is_some_and(|limit| token.exceeds_budget(out.len() - segment_start, limit)) {
+            token.evaluation_failed = true;
+        }
     }
     token.last_input = next;
 }
@@ -552,7 +633,7 @@ pub fn segment_spacing_px(preset: &BrushPreset, start: StylusSample, end: Stylus
 #[must_use]
 pub fn dab_for(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
     let mut dab = base_dab(preset, sample);
-    if preset.engine_version == MATERIAL_ENGINE_VERSION {
+    if preset.imprinted() {
         imprint::apply(preset.material, &mut dab, sample, 0, [0.; 2], 0);
     }
     dab
@@ -606,10 +687,7 @@ fn pressure_factor(enabled: bool, minimum: f32, pressure: f32) -> f32 {
 }
 
 fn valid_preset(preset: &BrushPreset) -> bool {
-    if !preset.material.valid()
-        || (preset.engine_version != MATERIAL_ENGINE_VERSION
-            && preset.material != BrushMaterial::PLAIN)
-    {
+    if !preset.material_matches_engine() {
         return false;
     }
     if pencil_grain_version(preset.engine_version).is_some() {
@@ -722,6 +800,67 @@ mod tests {
             size_min_ratio: 0.0,
             opacity_min_ratio: 0.0,
             hardness: 1.0,
+        }
+    }
+
+    #[test]
+    fn taper_keeps_taps_and_never_changes_the_last_preview_on_release_or_replay() {
+        use nyatidraw_api::{
+            StrokeTaper,
+            TaperLength::{Long, Medium, Off, Short},
+        };
+        let limits = LiveDabLimits {
+            per_segment: 4096,
+            per_stroke: 8192,
+        };
+        let pen = BrushPreset {
+            spacing_ratio: 0.12,
+            ..preset()
+        };
+        let pencil = pencil_preset(PencilKind::Graphite2B);
+        for base in [pen, pencil] {
+            for (start, end) in [(Off, Long), (Short, Off), (Medium, Short)] {
+                let preset = base.with_material(BrushMaterial {
+                    taper: StrokeTaper { start, end },
+                    ..BrushMaterial::PLAIN
+                });
+                let mut path = [
+                    sample(1, -52., 1.),
+                    sample(2, -45., 1.),
+                    sample(3, -22., 1.),
+                    sample(4, 5., 0.48),
+                    sample(5, 32., 1.),
+                    sample(6, 84., 1.),
+                    sample(7, 84., 1.),
+                ];
+                path[0].phase = PointerPhase::Begin;
+                path[6].phase = PointerPhase::End;
+                let mut e = RoundBrushEvaluator::default();
+                let mut ink = Vec::new();
+                let mut token = begin_round_stroke(&mut e, &preset, path[0], &mut ink);
+                let mut provisional = Vec::new();
+                assert!(e.preview_dabs(&token, &[], &mut provisional, limits));
+                assert_eq!(provisional, [dab_for(&base, path[0])]);
+                let mut predicted = Vec::new();
+                assert!(e.preview_dabs(&token, &path[1..6], &mut predicted, limits));
+                for point in &path[1..6] {
+                    e.push_live(&mut token, std::slice::from_ref(point), &mut ink, limits);
+                }
+                assert!(ink.len() > 1);
+                let mut shown = ink.clone();
+                assert!(e.preview_dabs(&token, &[], &mut shown, limits));
+                e.push_live(&mut token, &path[6..], &mut ink, limits);
+                assert!(!token.is_discontinuous());
+                let record = e.end(token, &mut ink);
+                assert_eq!(shown, ink);
+                assert_eq!(predicted, ink);
+                assert_eq!(ink[0].radius_px <= 0.25, start != Off);
+                assert_eq!(ink.last().unwrap().radius_px <= 0.25, end != Off);
+                let mut replayed = Vec::new();
+                replay_round_stroke(&BrushSnapshot { preset }, &record, &path, &mut replayed)
+                    .unwrap();
+                assert_eq!(ink, replayed);
+            }
         }
     }
 

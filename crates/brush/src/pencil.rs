@@ -15,7 +15,10 @@ pub const fn pencil_grain_version(engine: u32) -> Option<u8> {
     match engine {
         3 => Some(1),
         5 => Some(2),
-        CONTINUOUS_PENCIL_ENGINE_VERSION | PENCIL_ENGINE_VERSION => Some(PENCIL_GRAIN_VERSION),
+        CONTINUOUS_PENCIL_ENGINE_VERSION
+        | PENCIL_ENGINE_VERSION
+        | crate::TAPERED_PENCIL_ENGINE_VERSION
+        | crate::TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION => Some(PENCIL_GRAIN_VERSION),
         _ => None,
     }
 }
@@ -112,7 +115,11 @@ pub(super) fn dab_for(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
         effective
     };
     let kind = PencilKind::from_preset_id(preset.id).unwrap_or(PencilKind::Mechanical2H);
-    let (size_response, tone_response) = if preset.engine_version < PENCIL_ENGINE_VERSION {
+    let modern = matches!(
+        preset.engine_version,
+        PENCIL_ENGINE_VERSION | crate::TAPERED_PENCIL_ENGINE_VERSION
+    );
+    let (size_response, tone_response) = if !modern {
         (pressure, pressure)
     } else if effective == 0.0 {
         (0.0, 0.0)
@@ -132,9 +139,8 @@ pub(super) fn dab_for(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
         preset.opacity_min_ratio,
         tone_response,
     );
-    let no_contact = preset.engine_version == PENCIL_ENGINE_VERSION
-        && effective == 0.0
-        && (preset.size_pressure || preset.opacity_pressure);
+    let no_contact =
+        modern && effective == 0.0 && (preset.size_pressure || preset.opacity_pressure);
     let (minimum, range) = match kind {
         PencilKind::Mechanical2H => (80.0, 128.0),
         PencilKind::Graphite2B => (128.0, 127.0),

@@ -1123,7 +1123,7 @@ impl StrokeReplayBudget {
             ));
         }
         let dab_edge = (self.radius * 2.0).ceil() + 2.0;
-        if self.preset.wide_contact() {
+        if self.preset.wide_contact() || self.preset.material.taper.active() {
             // A broad stamp spans many tiles. Counting one for every input
             // packet would reject even short, slowly drawn strokes on reopen.
             let mut evaluator = nyatidraw_brush::RoundBrushEvaluator::default();
@@ -1156,7 +1156,11 @@ impl StrokeReplayBudget {
                     &mut scratch,
                 );
                 self.wide = Some((token, scratch));
-                self.estimated_dabs = 1.0;
+                self.estimated_dabs = if self.preset.material.taper.active() {
+                    0.
+                } else {
+                    1.
+                };
             }
         } else if let Some(previous) = self.previous {
             let distance = (point.x - previous.position_document.x)
@@ -1169,9 +1173,14 @@ impl StrokeReplayBudget {
             self.estimated_dabs += (distance / spacing).ceil() + 1.0;
         }
         self.previous = Some(sample);
-        if self.estimated_dabs > 65_536.0
-            || self.estimated_dabs * dab_edge * dab_edge > IMPORT_RASTER_WORK
-            || self.estimated_dabs * tile_area > 16_777_216.0
+        let pending = self
+            .wide
+            .as_ref()
+            .map_or(0, |(token, _)| token.pending_dabs());
+        let total = self.estimated_dabs + f64::from(u32::try_from(pending).expect("bounded tip"));
+        if total > 65_536.0
+            || total * dab_edge * dab_edge > IMPORT_RASTER_WORK
+            || total * tile_area > 16_777_216.0
         {
             return Err(WireError::InvalidData(
                 "stroke replay exceeds import work budget",
@@ -1399,7 +1408,7 @@ fn encode_brush_preset(output: &mut Vec<u8>, preset: BrushPreset) {
             output.extend_from_slice(&value.to_bits().to_le_bytes());
         }
     }
-    if preset.engine_version == nyatidraw_brush::MATERIAL_ENGINE_VERSION {
+    if nyatidraw_brush::records_material(preset.engine_version) {
         output.extend_from_slice(&preset.material.encode());
     }
     if let Some(grain_version) = nyatidraw_brush::pencil_grain_version(preset.engine_version) {
@@ -1445,15 +1454,20 @@ fn decode_brush_preset(decoder: &mut Decoder<'_>) -> Result<BrushPreset, WireErr
         preset.opacity_min_ratio = f32::from_bits(decoder.u32()?);
         preset.hardness = f32::from_bits(decoder.u32()?);
     }
+    if nyatidraw_brush::records_material(preset.engine_version) {
+        let bytes = decoder.array::<{ nyatidraw_api::BrushMaterial::BYTES }>()?;
+        preset.material = nyatidraw_api::BrushMaterial::decode(&bytes)
+            .ok_or(WireError::InvalidData("invalid brush material"))?;
+        if !preset.material_matches_engine() {
+            return Err(WireError::InvalidData(
+                "material does not match brush engine",
+            ));
+        }
+    }
     if let Some(grain_version) = nyatidraw_brush::pencil_grain_version(preset.engine_version)
         && (decoder.u8()? != grain_version || decoder.u32()? != nyatidraw_brush::PENCIL_PAPER_SEED)
     {
         return Err(WireError::InvalidData("unsupported pencil paper contract"));
-    }
-    if preset.engine_version == nyatidraw_brush::MATERIAL_ENGINE_VERSION {
-        let bytes = decoder.array::<{ nyatidraw_api::BrushMaterial::BYTES }>()?;
-        preset.material = nyatidraw_api::BrushMaterial::decode(&bytes)
-            .ok_or(WireError::InvalidData("invalid brush material"))?;
     }
     Ok(preset)
 }
@@ -1995,6 +2009,10 @@ mod project_head_compatibility_tests {
                     ..nyatidraw_brush::pencil_preset(nyatidraw_brush::PencilKind::Mechanical2H)
                 }
             };
+            let mut preset = preset;
+            if engine_version >= nyatidraw_brush::TAPERED_ENGINE_VERSION {
+                preset.material.taper.end = nyatidraw_api::TaperLength::Medium;
+            }
             let ordinary = stroke_budget_payload(preset, &[sample]);
             assert_eq!(preflight_stroke_decode(&ordinary, 1_024), Ok(()));
             if engine_version == nyatidraw_brush::WIDE_ROUND_ENGINE_VERSION {

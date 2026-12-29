@@ -142,12 +142,13 @@ impl EditorHost for WebHost {
     fn brush_preview(
         &self,
         snapshot: &UiProjection,
+        curve: Option<nyatidraw_input::PressurePreset>,
         cx: &mut App,
     ) -> Option<nyatidraw_editor_gpui::PreviewTask> {
         let sample = nyatidraw_editor_ui::brush_preview::prepare(
             BrowserEditor::preview_preset(snapshot),
             snapshot,
-            self.editor.pressure_preset(),
+            curve,
         );
         let pending = self.editor.brush_sample(&sample)?;
         Some(cx.spawn(async move |_| pending.await))

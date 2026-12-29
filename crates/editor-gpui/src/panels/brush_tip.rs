@@ -52,14 +52,14 @@ pub(super) fn button(ui: &mut PanelUi, p: &UiProjection, narrow: bool) -> impl I
     let open = ui.view.panels.brush_property_open == Some("붓끝");
     let view = ui.cx.weak_entity();
     let trigger = compact_ghost_button("brush-tip-button")
-        .accessibility_label("붓끝 편집")
+        .accessibility_label("모양과 질감 편집")
         .tooltip("붓끝 · 질감 · 간격과 혼색 · 나만의 도장")
         .disabled(busy(p))
         .selected(open)
         .when(!narrow, |b| b.w_full())
         .child(icon(IconName::Paintbrush))
         .when(!narrow, |b| {
-            b.child(format!("붓끝 · {shape}"))
+            b.child(format!("모양과 질감 · {shape}"))
                 .child(icon(IconName::ChevronDown))
         });
     Popover::new("brush-tip-popover")
@@ -91,10 +91,15 @@ pub(super) fn button(ui: &mut PanelUi, p: &UiProjection, narrow: bool) -> impl I
                 .p_2()
                 .w(px(262.))
                 .text_sm()
-                .max_h((ui.window.viewport_size().height - px(88.)).min(px(492.)))
+                .max_h((ui.window.viewport_size().height - px(128.)).min(px(492.)))
                 .track_scroll(scroll.handle())
                 .overflow_y_scroll();
-            pop.child(ui.view.panel_popup(scroll.vertical(controls)))
+            pop.child(brush_picker::popup(
+                ui,
+                "모양과 질감",
+                262.,
+                scroll.vertical(controls),
+            ))
         })
 }
 
@@ -135,8 +140,14 @@ fn contents(ui: &mut PanelUi, p: &UiProjection) -> Div {
         body = body.child(
             ui.command_button(
                 "tip-reset",
-                apply(values, BrushMaterial::PLAIN),
-                m != BrushMaterial::PLAIN,
+                apply(
+                    values,
+                    BrushMaterial {
+                        taper: m.taper,
+                        ..BrushMaterial::PLAIN
+                    },
+                ),
+                m.without_taper() != BrushMaterial::PLAIN,
             )
             .child(icon(IconName::RotateCcw))
             .child("붓끝 초기화")

@@ -14,7 +14,7 @@ pub struct Sample {
 pub fn prepare(
     mut preset: nyatidraw_brush::BrushPreset,
     projection: &UiProjection,
-    curve: PressurePreset,
+    curve: Option<PressurePreset>,
 ) -> Sample {
     // A display thumbnail, not a 1:1 ruler. Bound allocations and raster work.
     preset.size_px = preset.size_px.min(26.0);
@@ -37,7 +37,7 @@ pub fn prepare(
                 x: 15.0 + t * 130.0,
                 y: 24.0 + (t * std::f64::consts::TAU).sin() * 6.0,
             },
-            pressure: curve.map(pressure),
+            pressure: curve.map_or(1., |mapping| mapping.map(pressure)),
             tilt: None,
             twist_radians: None,
             tangential_pressure: None,

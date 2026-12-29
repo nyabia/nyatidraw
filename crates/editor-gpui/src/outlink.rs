@@ -51,7 +51,10 @@ impl EditorView {
         let control = controls::compact_ghost_button("browser-save-status")
             .accessibility_label(label)
             .tooltip(label)
-            .w(px(30.))
+            .when(!self.compact_workspace, |b| b.w(px(30.)))
+            .when(self.compact_workspace, |b| {
+                b.child(div().text_size(px(11.)).child(label))
+            })
             .p_0()
             .when(status == BrowserSaveStatus::Saving, |button| {
                 button.children(controls::editor_icon(glyph).map(|icon| {

@@ -4,8 +4,8 @@ use super::{
 };
 use crate::native_canvas::assistant::{Change, Stroke};
 use nyatidraw_api::{
-    BrushMaterial, BrushMode, BrushPresetValues, BrushSettings, DrawingTool, Grain, LayerBlendMode,
-    PencilTemplate, Stamp, TipDirection, TipShape, UiProjection,
+    BrushMaterial, BrushMode, BrushPresetValues, DrawingTool, Grain, LayerBlendMode, Stamp,
+    TaperLength, TipDirection, TipShape, UiProjection,
 };
 
 pub(super) fn register(list: &mut Vec<Tool>) {
@@ -38,6 +38,8 @@ pub(super) fn register(list: &mut Vec<Tool>) {
             "angle": integer(0,359),
             "aspect": integer(1,100),
             "spacing": integer(0,255),
+            "taper_start": choices(&["off","short","medium","long"]),
+            "taper_end": choices(&["off","short","medium","long"]),
             "flow": integer(1,100),
             "depth": integer(0,100),
             "grain_scale": integer(1,16),
@@ -53,23 +55,8 @@ pub(super) fn register(list: &mut Vec<Tool>) {
 fn presets(ui: &UiProjection) -> Vec<(String, &str, BrushPresetValues)> {
     use nyatidraw_editor_ui::brush_library::choices;
     let mut out = Vec::new();
-    for (id, label, kind) in [
-        ("pencil.2h", "2H 샤프펜슬", PencilTemplate::Mechanical2H),
-        ("pencil.2b", "2B 연필", PencilTemplate::Graphite2B),
-    ] {
-        out.push((
-            id.to_owned(),
-            label,
-            BrushPresetValues {
-                tool: DrawingTool::Pencil,
-                pencil_template: kind,
-                size_tenths: 50,
-                opacity_u16: u16::MAX,
-                settings: BrushSettings::for_tool(DrawingTool::Pencil),
-            },
-        ));
-    }
     for (tool, mode) in [
+        (DrawingTool::Pencil, BrushMode::Soft),
         (DrawingTool::Pen, BrushMode::Soft),
         (DrawingTool::Brush, BrushMode::Soft),
         (DrawingTool::Brush, BrushMode::Smudge),
@@ -91,6 +78,8 @@ fn list_brushes(_: &mut Endpoint, snapshot: &Snapshot, _: &Value) -> Result<Outp
         "id":id,"name":name,"size":f32::from(p.size_tenths)/10.,"opacity":f32::from(p.opacity_u16)/65535.,
         "tip":format!("{:?}",p.settings.material.shape),"grain":format!("{:?}",p.settings.material.grain),
         "mode":format!("{:?}",p.settings.mode),"pickup":p.settings.material.pickup,
+        "taperStart":format!("{:?}",p.settings.material.taper.start).to_ascii_lowercase(),
+        "taperEnd":format!("{:?}",p.settings.material.taper.end).to_ascii_lowercase(),
         "blend":format!("{:?}",p.settings.blend_mode).to_ascii_lowercase(),
         "hardness":(p.tool != DrawingTool::Pencil).then_some((u32::from(p.settings.hardness_u16) * 100 + 32767) / 65535),
         "pressureSize":p.settings.size_pressure,"pressureOpacity":p.settings.mode != BrushMode::Coloring && p.settings.opacity_pressure
@@ -101,6 +90,20 @@ fn list_brushes(_: &mut Endpoint, snapshot: &Snapshot, _: &Value) -> Result<Outp
 }
 
 fn material(args: &Value, material: &mut BrushMaterial) -> Result<(), String> {
+    for (key, target) in [
+        ("taper_start", &mut material.taper.start),
+        ("taper_end", &mut material.taper.end),
+    ] {
+        if let Some(value) = args[key].as_str() {
+            *target = match value {
+                "off" => TaperLength::Off,
+                "short" => TaperLength::Short,
+                "medium" => TaperLength::Medium,
+                "long" => TaperLength::Long,
+                _ => return Err(format!("Unknown {key}")),
+            };
+        }
+    }
     if let Some(name) = args["tip"].as_str() {
         material.shape = match name {
             "round" => TipShape::Round,

@@ -87,6 +87,13 @@ impl EditorView {
                 .tooltip("더 보기"),
             );
         }
+        let brush_panel = matches!(
+            self.compact_page,
+            Page::Panel(PanelKind::Brush | PanelKind::BrushSizes | PanelKind::ToolProperties)
+        ) && nyatidraw_api::BrushPresetValues::from_projection(&self.projection)
+            .valid()
+            && !self.projection.edit.has_preview()
+            && (self.host.clips_live_overlays() || self.host.menus_over_live_canvas());
         let body = match self.compact_page {
             Page::Canvas => {
                 self.canvas_drawn = true;
@@ -94,6 +101,24 @@ impl EditorView {
                     .flex_1()
                     .min_h_0()
                     .child(self.canvas_workspace(window, cx))
+            }
+            page if brush_panel => {
+                self.canvas_drawn = true;
+                let landscape = window.viewport_size().width > window.viewport_size().height;
+                let sheet = self.compact_sheet(page, window, cx).size_full().occlude();
+                let overlay = div()
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .when(landscape, |d| d.w(px(318.)).max_w(relative(0.66)).h_full())
+                    .when(!landscape, |d| d.w_full().h(relative(0.49)).max_h(px(412.)))
+                    .child(self.measure_menu_surface(sheet));
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.canvas_workspace(window, cx))
+                    .child(overlay)
             }
             page => self.compact_sheet(page, window, cx),
         };
@@ -131,6 +156,7 @@ impl EditorView {
             .px_1()
             .when(active, |button| button.bg(rgb(crate::theme::ACTIVE_PANEL)))
             .on_click(cx.listener(move |view, _, window, cx| {
+                view.panels.brush_property_open = None;
                 view.compact_page = if active { Page::Canvas } else { page };
                 window.focus(&view.focus, cx);
                 cx.notify();
@@ -163,7 +189,7 @@ impl EditorView {
         {
             for (kind, label) in [
                 (PanelKind::ToolProperties, "속성"),
-                (PanelKind::Brush, "프리셋"),
+                (PanelKind::Brush, "붓 목록"),
                 (PanelKind::BrushSizes, "크기"),
             ] {
                 let tab = Page::Panel(kind);

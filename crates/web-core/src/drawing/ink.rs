@@ -155,7 +155,7 @@ impl WebDocument {
             per_segment: u64::from(MAX_DABS_PER_UPDATE),
             per_stroke: MAX_DABS_PER_STROKE as u64,
         };
-        if !samples.is_empty() && !self.evaluator.preview_dabs(token, samples, out, limits) {
+        if !self.evaluator.preview_dabs(token, samples, out, limits) {
             return Err(WebError::LimitExceeded);
         }
         if evaluation.last.phase == PointerPhase::Move {
@@ -180,7 +180,12 @@ impl WebDocument {
         if stroke.ink.is_none() || stroke.evaluation.token.is_none() {
             return Err(WebError::NoStroke);
         }
-        let had_preview = stroke.evaluation.path.has_preview();
+        let had_preview = stroke.evaluation.path.has_preview()
+            || stroke
+                .evaluation
+                .token
+                .as_ref()
+                .is_some_and(|t| t.pending_dabs() != 0);
         let dabs = self.evaluate_next(point, phase).inspect_err(|_| {
             self.cancel_stroke();
         })?;
@@ -189,10 +194,15 @@ impl WebDocument {
 
     fn admit_ink(&mut self, dabs: Vec<BrushDab>, had_preview: bool) -> Result<InkBatch, WebError> {
         let stroke = self.stroke.as_mut().ok_or(WebError::NoStroke)?;
-        let preview_changed = stroke.evaluation.last.phase == PointerPhase::Move
-            && (had_preview
-                || stroke.evaluation.path.has_preview()
-                || stroke.effect == Some(BrushEffect::Smudge));
+        let preview_changed = stroke
+            .evaluation
+            .token
+            .as_ref()
+            .is_some_and(|t| t.pending_dabs() != 0)
+            || stroke.evaluation.last.phase == PointerPhase::Move
+                && (had_preview
+                    || stroke.evaluation.path.has_preview()
+                    || stroke.effect == Some(BrushEffect::Smudge));
         stroke
             .admit_work(&dabs)
             .and_then(|()| {

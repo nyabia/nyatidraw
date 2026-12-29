@@ -373,7 +373,7 @@ fn hash_legacy_commit(commit: &StrokeCommit) -> ObjectHash {
             payload.extend_from_slice(&value.to_bits().to_le_bytes());
         }
     }
-    if preset.engine_version == nyatidraw_brush::MATERIAL_ENGINE_VERSION {
+    if nyatidraw_brush::records_material(preset.engine_version) {
         payload.extend_from_slice(&preset.material.encode());
     }
     if let Some(grain_version) = nyatidraw_brush::pencil_grain_version(preset.engine_version) {

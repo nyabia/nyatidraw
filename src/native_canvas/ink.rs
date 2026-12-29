@@ -16,7 +16,8 @@ impl super::StrokePipeline {
         };
         let smudge_tip = matches!(active.wet_work, Some((super::wet::Mode::Smudge, _)))
             && latest.phase == super::PointerPhase::Move;
-        if !had_tip && !active.path.has_preview() && !smudge_tip {
+        if !had_tip && !active.path.has_preview() && active.token.pending_dabs() == 0 && !smudge_tip
+        {
             return;
         }
         let Ok(preview) = active.path.preview() else {
