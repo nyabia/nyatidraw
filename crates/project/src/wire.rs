@@ -1480,17 +1480,30 @@ fn encode_recorded_stroke(output: &mut Vec<u8>, recorded: &RecordedStroke) {
     output.extend_from_slice(&recorded.sample_count.to_le_bytes());
     output.extend_from_slice(&recorded.first_sample_sequence.to_le_bytes());
     output.extend_from_slice(&recorded.last_sample_sequence.to_le_bytes());
+    if nyatidraw_brush::records_taper_scale(recorded.brush_engine_version) {
+        output.extend_from_slice(&recorded.taper_scale_milli.to_le_bytes());
+    }
 }
 
 fn decode_recorded_stroke(decoder: &mut Decoder<'_>) -> Result<RecordedStroke, WireError> {
+    let brush_engine_version = decoder.u32()?;
     Ok(RecordedStroke {
-        brush_engine_version: decoder.u32()?,
+        brush_engine_version,
         preset_id: BrushPresetId(decoder.u128()?),
         preset_schema_version: decoder.u32()?,
         random_seed: decoder.u64()?,
         sample_count: decoder.u64()?,
         first_sample_sequence: decoder.u64()?,
         last_sample_sequence: decoder.u64()?,
+        taper_scale_milli: if nyatidraw_brush::records_taper_scale(brush_engine_version) {
+            let scale = u16::from_le_bytes(decoder.array()?);
+            if scale == 0 {
+                return Err(WireError::InvalidData("invalid taper scale"));
+            }
+            scale
+        } else {
+            0
+        },
     })
 }
 
@@ -1895,9 +1908,20 @@ mod project_head_compatibility_tests {
         ];
         let before = TileSnapshot::empty();
         let mut roots = Vec::new();
+        let speed_taper = nyatidraw_api::BrushMaterial {
+            taper: nyatidraw_api::StrokeTaper {
+                start: nyatidraw_api::TaperLength::Off,
+                end: nyatidraw_api::TaperLength::Short,
+                by_speed: true,
+            },
+            ..nyatidraw_api::BrushMaterial::PLAIN
+        };
         for preset in [
             legacy,
             current,
+            current.with_material(speed_taper),
+            nyatidraw_brush::pencil_preset(nyatidraw_brush::PencilKind::Graphite2B)
+                .with_material(speed_taper),
             nyatidraw_brush::pencil_preset(nyatidraw_brush::PencilKind::Mechanical2H),
             nyatidraw_brush::pencil_preset(nyatidraw_brush::PencilKind::Graphite2B),
             BrushPreset {
@@ -1919,7 +1943,13 @@ mod project_head_compatibility_tests {
         ] {
             let mut evaluator = RoundBrushEvaluator::new(12);
             let mut dabs = Vec::new();
-            let mut token = begin_round_stroke(&mut evaluator, &preset, samples[0], &mut dabs);
+            let mut token = nyatidraw_brush::begin_round_stroke_at_scale(
+                &mut evaluator,
+                &preset,
+                samples[0],
+                0.16,
+                &mut dabs,
+            );
             evaluator.push(&mut token, &samples[1..], &mut dabs);
             let recorded = evaluator.end(token, &mut dabs);
             if preset.engine_version == 1 {
@@ -1941,6 +1971,14 @@ mod project_head_compatibility_tests {
             assert_eq!(preflight_stroke_decode(&encoded, 1_024), Ok(()));
             let reopened = decode_stroke_commit(&encoded, &before).unwrap();
             assert_eq!(reopened.brush.preset, preset);
+            assert_eq!(
+                reopened.recorded.taper_scale_milli,
+                if preset.material.taper.by_speed {
+                    160
+                } else {
+                    0
+                }
+            );
             assert_eq!(reopened.id, commit.id);
             let expected = nyatidraw_paint_gpu::HeadlessInk
                 .materialize(&commit, &before)
@@ -2012,6 +2050,8 @@ mod project_head_compatibility_tests {
             let mut preset = preset;
             if engine_version >= nyatidraw_brush::TAPERED_ENGINE_VERSION {
                 preset.material.taper.end = nyatidraw_api::TaperLength::Medium;
+                preset.material.taper.by_speed =
+                    nyatidraw_brush::records_taper_scale(engine_version);
             }
             let ordinary = stroke_budget_payload(preset, &[sample]);
             assert_eq!(preflight_stroke_decode(&ordinary, 1_024), Ok(()));
@@ -2087,6 +2127,11 @@ mod project_head_compatibility_tests {
             &mut output,
             &RecordedStroke {
                 brush_engine_version: preset.engine_version,
+                taper_scale_milli: if preset.material.taper.by_speed {
+                    1000
+                } else {
+                    0
+                },
                 preset_id: preset.id,
                 preset_schema_version: preset.schema_version,
                 random_seed: 0,

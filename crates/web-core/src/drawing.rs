@@ -3,7 +3,7 @@ mod headless;
 use nyatidraw_api::BrushEffect;
 
 use nyatidraw_brush::{
-    BrushDab, BrushEvaluator, LiveDabLimits, RoundBrushStroke, begin_round_stroke,
+    BrushDab, BrushEvaluator, LiveDabLimits, RoundBrushStroke, begin_round_stroke_at_scale,
 };
 use nyatidraw_input::{PenButtons, Point, PointerPhase, StrokePath, StrokePathError, StylusSample};
 
@@ -175,7 +175,8 @@ impl WebDocument {
         let evaluated = path.process(sample).map_err(path_error)?;
         let sample = evaluated.as_slice()[0];
         let mut dabs = Vec::with_capacity(1);
-        let token = begin_round_stroke(&mut self.evaluator, &preset, sample, &mut dabs);
+        let token =
+            begin_round_stroke_at_scale(&mut self.evaluator, &preset, sample, scale, &mut dabs);
         let evaluation = StrokeEvaluation {
             token: Some(token),
             path,

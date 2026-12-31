@@ -92,7 +92,7 @@ pub trait EditorHost {
     fn brush_preview(
         &self,
         _snapshot: &UiProjection,
-        _curve: Option<nyatidraw_input::PressurePreset>,
+        _example: nyatidraw_editor_ui::brush_preview::Example,
         _cx: &mut App,
     ) -> Option<PreviewTask> {
         None

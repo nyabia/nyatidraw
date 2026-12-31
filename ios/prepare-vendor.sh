@@ -36,7 +36,7 @@ done || prepared=false
 if [ "$prepared" = true ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$signature" ]; then
     printf '%s\n' "$crates" | while read -r name version checksum; do
         [ -n "$name" ] || continue
-        patch -p1 -R --dry-run -s -d "$vendor/$name" <"$patches/$name.patch"
+        git -C "$root" apply --check --reverse --directory="vendor/$name" "$patches/$name.patch"
     done
     exit 0
 fi
@@ -62,7 +62,7 @@ printf '%s\n' "$crates" | while read -r name version checksum; do
     tar -xzf "$crate_file" -C "$tmp/$name"
     rm -rf "$vendor/$name"
     mv "$tmp/$name/$name-$version" "$vendor/$name"
-    patch -p1 -s -d "$vendor/$name" <"$patches/$name.patch"
+    git -C "$root" apply --directory="vendor/$name" "$patches/$name.patch"
 done
 
 printf '%s\n' "$signature" >"$stamp"

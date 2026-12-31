@@ -9,6 +9,7 @@
 | Linux | x64 실험 빌드 | 가상 X11과 Weston에서 [GPUI의 GPU 텍스처 합성](measurements/gpui-fast-composition.md), 팝업, 축소한 캔버스의 입력, 저장 및 재열기를 확인했다. COSMIC 실기 입력과 배포 환경은 미확인이다. |
 | 웹 | 공용 GPUI·NTDR 실험판 | Pointer Events 입력, WebGPU 합성, Worker 기반 IndexedDB 복구. 격리 Edge에서 NTDR 다운로드·프로세스 재시작 복원을 확인했다. Windows와 같은 잉크 지연, iPadOS Firefox·Apple Pencil 감촉, 장시간 안정성을 보장하지 않는다. [웹의 범위와 조건](web-support.md) |
 | macOS | Apple Silicon 실험 빌드 | 다른 데스크톱과 같은 Rust stable을 사용한다. 실기 동작과 입력은 미확인이다. |
+| iPadOS | [개발 빌드](../ios/README.md) | iPadOS 17 이상. 공용 GPUI 편집기, 네이티브 Metal 캔버스 및 저장 경로를 사용한다. 기기 설치에는 Xcode 서명이 필요하다. Apple Pencil 실기 입력은 미확인이다. |
 
 따라서 현재 문서의 “platform-neutral”은 이후 adapter를 수용할 수 있는
 구조를 뜻할 뿐, Linux·macOS 네이티브 앱이나 웹의 정식 출시 지원을 뜻하지 않는다.

@@ -25,6 +25,13 @@ xcrun simctl launch booted dev.nyatidraw.app
 
 두 스크립트는 [준비 단계](prepare-vendor.sh)에서 원본 패키지의 SHA-256을 확인하고 `vendor/`에 iOS 변경을 적용한다. [Cargo 설정](cargo-ios.toml)은 이 빌드에만 사용한다. 일반 데스크톱 및 웹 빌드는 이 단계를 건너뛴다.
 
-## 저장 확인
+## macOS에서 서명 없이 확인하기
+
+GitHub Actions의 **Desktop CI → Run workflow**에서 **Build only the iPad device and simulator applications**를 고른다. 명령행에서는 `gh workflow run ci.yml --ref main -f ipad=true`로 실행한다. 기기용 실행 파일을 링크하고 서명하지 않은 앱을 조립한 뒤 시뮬레이터용 앱을 별도로 빌드한다. 설치된 iPad 런타임이 있으면 실행 화면을 `ipad-simulator-preview`로 하루 동안 보관한다.
+
+## 펜과 저장 확인
+
+Apple Pencil로 버튼을 짧게 누르고, 스크롤 직후 탭과 드래그를 각각 확인한다. 획을 그릴 때 한 번의 이벤트에 들어 있는 중간 위치와 필압은 시간순으로 한 번씩 처리한다. 일반 터치와 펜은 기존 편집기와 같은 도구를 사용한다. 시뮬레이터의 마우스 입력으로는 펜촉의 위치, 필압, 기울기나 터치 인식을 검증할 수 없다.
+
 
 임시 그림에서 획을 그린 직후 **새 그림**으로 전환한다. 새 캔버스가 지정 크기의 빈 그림인지 확인한 후 원본을 다시 열어 마지막 획과 실행 취소를 확인한다. 실제 Pencil의 압력과 터치 입력은 실기에서 확인한다.

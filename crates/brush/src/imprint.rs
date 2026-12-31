@@ -52,13 +52,22 @@ impl BrushPreset {
         if material == BrushMaterial::PLAIN {
             return self;
         }
-        self.engine_version = match (material.taper.active(), self.engine_version) {
-            (false, _) => crate::MATERIAL_ENGINE_VERSION,
-            (true, crate::PENCIL_ENGINE_VERSION) => crate::TAPERED_PENCIL_ENGINE_VERSION,
-            (true, crate::CONTINUOUS_PENCIL_ENGINE_VERSION) => {
+        self.engine_version = match (
+            material.taper.active(),
+            material.taper.by_speed,
+            self.engine_version,
+        ) {
+            (false, _, _) => crate::MATERIAL_ENGINE_VERSION,
+            (true, true, crate::PENCIL_ENGINE_VERSION) => crate::SPEED_TAPER_PENCIL_ENGINE_VERSION,
+            (true, true, crate::CONTINUOUS_PENCIL_ENGINE_VERSION) => {
+                crate::SPEED_TAPER_CONTINUOUS_PENCIL_ENGINE_VERSION
+            }
+            (true, true, _) => crate::SPEED_TAPER_ENGINE_VERSION,
+            (true, false, crate::PENCIL_ENGINE_VERSION) => crate::TAPERED_PENCIL_ENGINE_VERSION,
+            (true, false, crate::CONTINUOUS_PENCIL_ENGINE_VERSION) => {
                 crate::TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION
             }
-            (true, _) => crate::TAPERED_ENGINE_VERSION,
+            (true, false, _) => crate::TAPERED_ENGINE_VERSION,
         };
         self.material = material;
         if material.without_taper() == BrushMaterial::PLAIN {
@@ -76,14 +85,18 @@ impl BrushPreset {
         self.engine_version == crate::WIDE_ROUND_ENGINE_VERSION
             || (matches!(
                 self.engine_version,
-                crate::MATERIAL_ENGINE_VERSION | crate::TAPERED_ENGINE_VERSION
+                crate::MATERIAL_ENGINE_VERSION
+                    | crate::TAPERED_ENGINE_VERSION
+                    | crate::SPEED_TAPER_ENGINE_VERSION
             ) && self.size_px > 400.0)
     }
 
     pub(super) fn imprinted(&self) -> bool {
         self.engine_version == crate::MATERIAL_ENGINE_VERSION
-            || (self.engine_version == crate::TAPERED_ENGINE_VERSION
-                && self.material.without_taper() != BrushMaterial::PLAIN)
+            || (matches!(
+                self.engine_version,
+                crate::TAPERED_ENGINE_VERSION | crate::SPEED_TAPER_ENGINE_VERSION
+            ) && self.material.without_taper() != BrushMaterial::PLAIN)
     }
 }
 

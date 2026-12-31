@@ -1,15 +1,22 @@
 --- a/src/ios/events.rs
 +++ b/src/ios/events.rs
-@@ -7,7 +7,7 @@
+@@ -2,12 +2,12 @@
+ 
+ use gpui::{
+     BackGestureEvent, BackGesturePhase, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent,
+-    ScrollSource, TouchId, TouchPhase, px,
++    ScrollSource, StylusBatch, StylusPoint, TouchId, TouchPhase, px,
+ };
  use objc2_core_foundation::CGPoint;
  use objc2_ui_kit::{
-     UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
+-    UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
 -    UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UIView,
++    UIEvent, UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
 +    UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UITouchType, UIView,
  };
  
  /// A release faster than this, in points per second toward going back, commits
-@@ -119,7 +119,11 @@
+@@ -119,10 +119,54 @@
      }
  }
  
@@ -20,4 +27,74 @@
 +    }
      let maximum_force = touch.maximumPossibleForce();
      if maximum_force <= 0.0 {
-         return None;
+-        return None;
++        return Some(1.0);
+     }
+     Some((touch.force() / maximum_force).clamp(0.0, 1.0) as f32)
+ }
++
++fn stylus_point(touch: &UITouch, view: &UIView) -> Option<StylusPoint> {
++    let location = touch.preciseLocationInView(Some(view));
++    if !location.x.is_finite() || !location.y.is_finite() {
++        return None;
++    }
++    Some(StylusPoint {
++        position: Point::new(px(location.x as f32), px(location.y as f32)),
++        timestamp: std::time::Duration::try_from_secs_f64(touch.timestamp()).ok()?,
++        force: touch_force(touch),
++        altitude: touch.altitudeAngle(),
++        azimuth: touch.azimuthAngleInView(Some(view)),
++    })
++}
++
++pub fn stylus_batch(touch: &UITouch, event: Option<&UIEvent>, view: &UIView) -> StylusBatch {
++    if touch.r#type() != UITouchType::Pencil || touch.phase() == UITouchPhase::Cancelled {
++        return StylusBatch::None;
++    }
++    // UIKit returns a copy of the current touch as the last coalesced point.
++    if let Some(samples) = event.and_then(|event| event.coalescedTouchesForTouch(touch))
++        && samples.count() > 0
++    {
++        if samples.count() > 64 {
++            return StylusBatch::Interrupted;
++        }
++        let mut points = Vec::with_capacity(samples.count());
++        for sample in samples.iter() {
++            let Some(point) = stylus_point(&sample, view) else {
++                return StylusBatch::Interrupted;
++            };
++            points.push(point);
++        }
++        return StylusBatch::Points(points.into());
++    }
++    match stylus_point(touch, view) {
++        Some(point) => StylusBatch::Points([point].into()),
++        None => StylusBatch::Interrupted,
++    }
++}
+--- a/src/ios/window.rs
++++ b/src/ios/window.rs
+@@ -524,14 +524,8 @@
+     }
+ 
+     /// Delivers a UIKit touch through GPUI's platform-neutral touch API.
+-    pub fn handle_touch(&self, touch: &UITouch, _event: Option<&UIEvent>) {
+-        // GPUI timestamps delivery itself. Replaying UIKit's historical coalesced
+-        // samples here would make them appear simultaneous and distort fling velocity.
++    pub fn handle_touch(&self, touch: &UITouch, event: Option<&UIEvent>) {
+         let id = touch_id(touch);
+-        self.handle_touch_sample(touch, id);
+-    }
+-
+-    fn handle_touch_sample(&self, touch: &UITouch, id: TouchId) {
+         let position = touch_location_in_view(touch, &self.view);
+         self.mouse_position.set(position);
+ 
+@@ -541,6 +535,7 @@
+             position,
+             predicted_position: None,
+             force: touch_force(touch),
++            stylus: stylus_batch(touch, event, &self.view),
+         };
+         self.handle_keyboard_dismiss_touch(&event);
+         self.input_callback

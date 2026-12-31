@@ -82,16 +82,18 @@
  
  fn dominant_axis(delta: Point<Pixels>) -> Axis {
      if delta.x.abs() <= delta.y.abs() {
-@@ -386,6 +387,8 @@
+@@ -386,6 +387,10 @@
      pub start_position: Point<Pixels>,
      /// The touch's current position.
      pub position: Point<Pixels>,
 +    /// Normalized touch force in `0.0..=1.0`, if the hardware reports it.
 +    pub force: Option<f32>,
++    /// Actual pen samples in delivery order, for a claimed drawing gesture.
++    pub stylus: crate::StylusBatch,
  }
  
  impl Sealed for TouchDragEvent {}
-@@ -524,8 +527,9 @@
+@@ -524,8 +529,9 @@
  /// [`ClickEvent::Touch`](crate::ClickEvent), which keeps every existing
  /// mouse-driven behavior (click listeners, caret placement, double-tap
  /// selection) working before elements grow a direct tap-delivery path.
@@ -103,7 +105,7 @@
  pub(crate) struct TouchGestureRecognizer {
      tuning: GestureTuning,
      state: TouchGestureState,
-@@ -547,6 +551,7 @@
+@@ -547,6 +553,7 @@
      },
      TouchDrag(TouchDragEvent),
      LongPress(LongPressEvent),
@@ -111,7 +113,7 @@
  }
  
  enum TouchGestureState {
-@@ -571,8 +576,26 @@
+@@ -571,6 +578,24 @@
      Caught(ActiveTouch),
      LongPressing(ActiveTouch),
      TouchDragging(ActiveTouch),
@@ -119,8 +121,8 @@
 +    /// Every active touch from a pinch that has ended, including the remaining
 +    /// pair finger and any extra contacts, must lift before a new gesture starts.
 +    Ignoring { touches: SmallVec<[TouchId; 4]> },
- }
- 
++}
++
 +struct Pinching {
 +    first: PinchTouch,
 +    second: PinchTouch,
@@ -133,21 +135,20 @@
 +struct PinchTouch {
 +    id: TouchId,
 +    position: Point<Pixels>,
-+}
-+
+ }
+ 
  struct ActiveTouch {
-     id: TouchId,
-     start_position: Point<Pixels>,
-@@ -586,6 +609,8 @@
+@@ -586,6 +611,9 @@
      /// Retained across stationary samples so prediction corrections cannot
      /// reverse a pan when integer browser coordinates repeat.
      last_movement: Point<Pixels>,
 +    /// The latest normalized force reported for this touch, if any.
 +    force: Option<f32>,
++    initial_stylus: crate::StylusBatch,
      velocity_tracker: VelocityTracker,
  }
  
-@@ -648,39 +673,131 @@
+@@ -648,38 +676,132 @@
                  } else {
                      false
                  };
@@ -193,6 +194,7 @@
 +                            emitted_position: event.position,
 +                            last_movement: Point::default(),
 +                            force: event.force,
++                            initial_stylus: event.stylus.clone(),
 +                            velocity_tracker,
                          };
 +                        if caught_fling {
@@ -217,7 +219,7 @@
 +                                touch_drag_offered: false,
 +                            };
 +                        }
-                     }
++                    }
 +                    TouchGestureState::Pinching(mut pinch) => {
 +                        if !pinch.active_touches.contains(&event.id) {
 +                            pinch.active_touches.push(event.id);
@@ -277,6 +279,7 @@
 +                                    start_position: touch.start_position,
 +                                    position: touch.last_position,
 +                                    force: touch.force,
++                                    stylus: crate::StylusBatch::None,
 +                                }));
 +                            }
 +                            TouchGestureState::Pending { .. } => {}
@@ -306,11 +309,10 @@
 +                            recognized.push(pinch_gesture(center, 0., TouchPhase::Started));
 +                        }
 +                        self.state = TouchGestureState::Pinching(pinch);
-+                    }
+                     }
                  }
              }
-             TouchPhase::Moved => match mem::replace(&mut self.state, TouchGestureState::Idle) {
-@@ -778,13 +895,48 @@
+@@ -778,12 +900,48 @@
                  }
                  TouchGestureState::TouchDragging(mut touch) if touch.id == event.id => {
                      touch.last_position = event.position;
@@ -320,9 +322,10 @@
                          start_position: touch.start_position,
                          position: event.position,
 +                        force: touch.force,
++                        stylus: event.stylus.clone(),
                      }));
                      self.state = TouchGestureState::TouchDragging(touch);
-                 }
++                }
 +                TouchGestureState::Pinching(mut pinch) => {
 +                    if event.id == pinch.first.id {
 +                        pinch.first.position = event.position;
@@ -355,11 +358,10 @@
 +                }
 +                TouchGestureState::Ignoring { touches } => {
 +                    self.state = TouchGestureState::Ignoring { touches };
-+                }
+                 }
                  other => self.state = other,
              },
-             TouchPhase::Ended => match mem::replace(&mut self.state, TouchGestureState::Idle) {
-@@ -900,13 +1052,21 @@
+@@ -900,12 +1058,21 @@
                          position: event.position,
                      }));
                  }
@@ -371,18 +373,18 @@
                          start_position: touch.start_position,
                          position: event.position,
 +                        force: touch.force,
++                        stylus: event.stylus.clone(),
                      }));
-                 }
++                }
 +                TouchGestureState::Pinching(pinch) => {
 +                    self.release_pinch(pinch, event.id, TouchPhase::Ended, &mut recognized);
 +                }
 +                TouchGestureState::Ignoring { touches } => {
 +                    self.release_ignored(touches, event.id);
-+                }
+                 }
                  other => self.state = other,
              },
-             TouchPhase::Cancelled => match mem::replace(&mut self.state, TouchGestureState::Idle) {
-@@ -927,19 +1087,65 @@
+@@ -927,17 +1094,64 @@
                          position: event.position,
                      }));
                  }
@@ -394,20 +396,21 @@
                          start_position: touch.start_position,
                          position: event.position,
 +                        force: touch.force,
++                        stylus: crate::StylusBatch::None,
                      }));
-                 }
++                }
 +                TouchGestureState::Pinching(pinch) => {
 +                    self.release_pinch(pinch, event.id, TouchPhase::Cancelled, &mut recognized);
 +                }
 +                TouchGestureState::Ignoring { touches } => {
 +                    self.release_ignored(touches, event.id);
-+                }
+                 }
                  other => self.state = other,
              },
          }
          recognized
-     }
- 
++    }
++
 +    fn release_pinch(
 +        &mut self,
 +        mut pinch: Pinching,
@@ -444,23 +447,24 @@
 +        } else {
 +            TouchGestureState::Ignoring { touches }
 +        };
-+    }
-+
+     }
+ 
      pub(crate) fn pending_long_press(&self) -> Option<(TouchId, Duration)> {
-         let TouchGestureState::Pending {
-             touch,
-@@ -1005,6 +1211,7 @@
+@@ -1005,6 +1219,8 @@
              phase: TouchPhase::Started,
              start_position: touch.start_position,
              position: touch.last_position,
 +            force: touch.force,
++            stylus: std::mem::take(&mut touch.initial_stylus),
          }))
      }
  
-@@ -1081,6 +1288,25 @@
+@@ -1079,6 +1295,25 @@
+         touch_phase,
+         source: ScrollSource::Touch,
      }
- }
- 
++}
++
 +fn pinch_pair(first: Point<Pixels>, second: Point<Pixels>) -> (Point<Pixels>, f32) {
 +    let dx = f32::from(second.x) - f32::from(first.x);
 +    let dy = f32::from(second.y) - f32::from(first.y);
@@ -478,12 +482,10 @@
 +        modifiers: Modifiers::default(),
 +        phase,
 +    })
-+}
-+
+ }
+ 
  /// Estimates the velocity a touch had at its newest sample.
- #[derive(Default)]
- struct VelocityTracker {
-@@ -1913,7 +2139,7 @@
+@@ -1913,7 +2148,7 @@
      }
  
      #[test]
@@ -492,7 +494,7 @@
          let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
          let now = Instant::now();
  
-@@ -1925,27 +2151,39 @@
+@@ -1925,27 +2160,39 @@
              &touch_event(TouchId(2), TouchPhase::Started, 200., 200.),
              now + Duration::from_millis(8),
          );
@@ -516,12 +518,13 @@
              now + Duration::from_millis(24),
          );
 -        assert!(recognized.is_empty());
+-
+-        // The first touch still resolves normally.
 +        let [RecognizedTouchGesture::Pinch(ended)] = recognized.as_slice() else {
 +            panic!("expected pinch end, got {recognized:?}");
 +        };
 +        assert_eq!(ended.phase, TouchPhase::Ended);
- 
--        // The first touch still resolves normally.
++
 +        // The first touch was left behind by the pinch and must lift silently.
          let recognized = recognizer.handle_event_at(
              &touch_event(TouchId(1), TouchPhase::Moved, 100., 150.),
@@ -540,7 +543,7 @@
      }
  
      #[test]
-@@ -2141,6 +2379,411 @@
+@@ -2141,6 +2388,411 @@
      }
  
      #[test]
@@ -952,7 +955,7 @@
      fn unclaimed_touch_drag_remains_a_pan_candidate() {
          let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
          let touch = TouchId(1);
-@@ -2319,6 +2962,13 @@
+@@ -2319,6 +2971,13 @@
          assert!(recognizer.offer_long_press(replacement_touch).is_some());
      }
  
@@ -966,10 +969,16 @@
      fn touch_event(id: TouchId, phase: TouchPhase, x: f32, y: f32) -> TouchEvent {
          TouchEvent {
              id,
-@@ -2328,4 +2978,17 @@
+@@ -2326,6 +2985,20 @@
+             position: point(px(x), px(y)),
+             predicted_position: None,
              force: None,
-         }
-     }
+-        }
+-    }
+-}
++            stylus: crate::StylusBatch::None,
++        }
++    }
 +
 +    fn touch_event_with_force(
 +        id: TouchId,
@@ -983,7 +992,52 @@
 +            ..touch_event(id, phase, x, y)
 +        }
 +    }
++}
+--- a/src/interactive.rs
++++ b/src/interactive.rs
+@@ -107,6 +107,33 @@
+ /// not reuse an identifier for a later touch.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+ pub struct TouchId(pub u64);
++
++/// One measured point from a high frequency stylus, in window coordinates.
++#[derive(Clone, Copy, Debug)]
++pub struct StylusPoint {
++    /// Precise pen position, separate from the ordinary UI hit-test point.
++    pub position: Point<Pixels>,
++    /// Time since device boot.
++    pub timestamp: std::time::Duration,
++    /// Normalized tip force.
++    pub force: Option<f32>,
++    /// Altitude above the screen plane in radians.
++    pub altitude: f64,
++    /// Clockwise from the positive horizontal axis, in radians.
++    pub azimuth: f64,
++}
++
++/// Actual device samples from one event, including the current point once.
++#[derive(Clone, Debug, Default)]
++pub enum StylusBatch {
++    /// Ordinary touch.
++    #[default]
++    None,
++    /// Complete samples in device order.
++    Points(std::sync::Arc<[StylusPoint]>),
++    /// Cancel the active stroke rather than joining across missing points.
++    Interrupted,
++}
+ 
+ /// A raw touch event from the platform.
+ ///
+@@ -134,6 +161,8 @@
+     pub predicted_position: Option<Point<Pixels>>,
+     /// Normalized touch force in `0.0..=1.0`, if the hardware reports it.
+     pub force: Option<f32>,
++    /// Optional high-resolution samples. Gesture classification uses only the touch.
++    pub stylus: StylusBatch,
  }
+ 
+ impl Sealed for TouchEvent {}
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -6869,6 +6869,12 @@
@@ -999,3 +1053,11 @@
              RecognizedTouchGesture::Tap { down, up } => {
                  self.mouse_position = up.position;
                  cx.propagate_event = true;
+@@ -11666,6 +11672,7 @@
+                         position: point(px(x), px(0.)),
+                         predicted_position: None,
+                         force: None,
++                        stylus: crate::StylusBatch::None,
+                     }
+                     .to_platform_input(),
+                     cx,

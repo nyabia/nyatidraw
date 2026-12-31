@@ -78,6 +78,13 @@ struct Canvas {
 }
 
 #[derive(Clone, Copy)]
+struct Contact {
+    timestamp_ns: u64,
+    pressure: f32,
+    tilt: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Copy)]
 enum Drag {
     Draw(StylusSample),
     Pan(MouseButton, Point<Pixels>),
@@ -90,6 +97,7 @@ struct TouchState {
     pinch: Cell<Option<CanvasPinch>>,
     hitbox: RefCell<Option<gpui_kit::Hitbox>>,
     pressure: Cell<TouchPressureMapper>,
+    time_origin: Cell<(Duration, u64)>,
 }
 
 #[cfg(target_os = "ios")]
@@ -416,40 +424,91 @@ impl DesktopCanvasHandle {
 
 #[cfg(target_os = "ios")]
 impl Canvas {
-    fn start_touch(&self, position: Point<Pixels>, force: Option<f32>) {
-        if self.input_blocked.get() || !self.visible.get() || self.drag.get().is_some() {
+    fn touch_drag(&self, event: &gpui_kit::TouchDragEvent) {
+        use gpui_kit::{StylusBatch, TouchPhase};
+        if event.phase == TouchPhase::Cancelled || self.input_blocked.get() || !self.visible.get() {
+            self.cancel_input();
             return;
         }
-        if self.ink.navigation_tool() {
-            self.drag.set(Some(Drag::Pan(MouseButton::Left, position)));
-        } else {
-            let pressure = self.resolve_touch_pressure(PointerPhase::Begin, force);
-            self.sample(position, PointerPhase::Begin, pressure, false, false);
+        if event.phase == TouchPhase::Started {
+            if self.drag.get().is_some() {
+                return;
+            }
+            if self.ink.navigation_tool() {
+                self.drag
+                    .set(Some(Drag::Pan(MouseButton::Left, event.position)));
+                return;
+            }
+        } else if matches!(self.drag.get(), Some(Drag::Pan(..))) {
+            if event.phase == TouchPhase::Ended {
+                self.end_drag(Some(event.position));
+            } else {
+                self.move_drag(event.position, self.mouse_contact());
+            }
+            return;
+        }
+        match &event.stylus {
+            StylusBatch::Points(samples) if !samples.is_empty() => {
+                if event.phase == TouchPhase::Started {
+                    self.touch
+                        .time_origin
+                        .set((samples[0].timestamp, self.now_ns()));
+                }
+                for (i, sample) in samples.iter().enumerate() {
+                    let phase = if i == 0 && event.phase == TouchPhase::Started {
+                        PointerPhase::Begin
+                    } else if i + 1 == samples.len() && event.phase == TouchPhase::Ended {
+                        PointerPhase::End
+                    } else {
+                        PointerPhase::Move
+                    };
+                    if phase != PointerPhase::Begin
+                        && !matches!(self.drag.get(), Some(Drag::Draw(_)))
+                    {
+                        break;
+                    }
+                    let (base, start_ns) = self.touch.time_origin.get();
+                    let elapsed = sample.timestamp.saturating_sub(base);
+                    let timestamp_ns = start_ns
+                        .saturating_add(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+                    if matches!(self.drag.get(), Some(Drag::Draw(last)) if timestamp_ns < last.timestamp_ns)
+                    {
+                        self.interrupt_stylus();
+                        break;
+                    }
+                    let contact = Contact {
+                        timestamp_ns,
+                        pressure: self.resolve_touch_pressure(phase, sample.force),
+                        tilt: nyatidraw_input::pen_tilt_degrees(sample.altitude, sample.azimuth),
+                    };
+                    self.sample(
+                        sample.position,
+                        phase,
+                        contact,
+                        NativeInputIntent::default(),
+                    );
+                }
+            }
+            StylusBatch::None => match event.phase {
+                TouchPhase::Started => self.sample(
+                    event.position,
+                    PointerPhase::Begin,
+                    self.mouse_contact(),
+                    NativeInputIntent::default(),
+                ),
+                TouchPhase::Moved => self.move_drag(event.position, self.mouse_contact()),
+                TouchPhase::Ended => self.end_drag(Some(event.position)),
+                TouchPhase::Cancelled => unreachable!(),
+            },
+            StylusBatch::Points(_) | StylusBatch::Interrupted => self.interrupt_stylus(),
         }
     }
 
-    fn move_touch(&self, position: Point<Pixels>, force: Option<f32>) {
-        if self.input_blocked.get() || !self.visible.get() {
-            return;
-        }
-        let pressure = match self.drag.get() {
-            Some(Drag::Draw(_)) => self.resolve_touch_pressure(PointerPhase::Move, force),
-            _ => 1.,
-        };
-        self.move_drag(position, pressure);
-    }
-
-    fn end_touch(&self, position: Point<Pixels>, cancelled: bool, force: Option<f32>) {
-        if cancelled {
-            self.end_drag(None);
-        } else if matches!(self.drag.get(), Some(Drag::Draw(_))) {
-            let pressure = self.resolve_touch_pressure(PointerPhase::End, force);
-            self.sample(position, PointerPhase::End, pressure, false, false);
-            self.drag.set(None);
-        } else {
-            self.end_drag(Some(position));
-        }
-        self.touch.pressure.set(TouchPressureMapper::default());
+    fn interrupt_stylus(&self) {
+        self.cancel_input();
+        self.ink.publish_activation_notice(
+            "펜 입력이 끊겨 이번 획을 취소했습니다. 다시 그려 주세요.".into(),
+        );
     }
 
     fn pinch_active(&self) -> bool {
@@ -572,9 +631,11 @@ impl Canvas {
             self.sample(
                 e.position,
                 PointerPhase::Begin,
-                1.,
-                e.modifiers.alt,
-                e.modifiers.shift,
+                self.mouse_contact(),
+                NativeInputIntent {
+                    temporary_picker: e.modifiers.alt,
+                    shift_at_begin: e.modifiers.shift,
+                },
             );
         }
     }
@@ -586,7 +647,7 @@ impl Canvas {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn move_drag(&self, position: Point<Pixels>, pressure: f32) {
+    fn move_drag(&self, position: Point<Pixels>, contact: Contact) {
         let Some(drag) = self.drag.get() else {
             return;
         };
@@ -595,7 +656,12 @@ impl Canvas {
         let local = self.coordinates.local(physical, self.origin.get(), scale);
         self.ink.set_brush_hover(Some(local));
         match drag {
-            Drag::Draw(_) => self.sample(position, PointerPhase::Move, pressure, false, false),
+            Drag::Draw(_) => self.sample(
+                position,
+                PointerPhase::Move,
+                contact,
+                NativeInputIntent::default(),
+            ),
             Drag::Pan(button, previous) => {
                 let delta = position - previous;
                 let _ = self
@@ -624,7 +690,7 @@ impl Canvas {
             self.end_drag(None);
             return;
         }
-        self.move_drag(e.position, 1.);
+        self.move_drag(e.position, self.mouse_contact());
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -657,6 +723,7 @@ impl Canvas {
         #[cfg(target_os = "ios")]
         {
             self.touch.active.set(false);
+            self.touch.pressure.set(TouchPressureMapper::default());
             self.touch.pinch.set(None);
         }
     }
@@ -664,7 +731,12 @@ impl Canvas {
     fn end_drag(&self, position: Option<Point<Pixels>>) {
         if let Some(Drag::Draw(last)) = self.drag.get() {
             if let Some(position) = position {
-                self.sample(position, PointerPhase::End, 1., false, false);
+                self.sample(
+                    position,
+                    PointerPhase::End,
+                    self.mouse_contact(),
+                    NativeInputIntent::default(),
+                );
             } else {
                 self.close_at(last, PointerPhase::Cancel);
             }
@@ -691,13 +763,20 @@ impl Canvas {
         u64::try_from(self.clock.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
+    fn mouse_contact(&self) -> Contact {
+        Contact {
+            timestamp_ns: self.now_ns(),
+            pressure: 1.,
+            tilt: None,
+        }
+    }
+
     fn sample(
         &self,
         position: Point<Pixels>,
         phase: PointerPhase,
-        pressure: f32,
-        alt: bool,
-        shift: bool,
+        contact: Contact,
+        intent: NativeInputIntent,
     ) {
         let view = self.ink.canvas_viewport_snapshot();
         if let Some(Drag::Draw(last)) = self.drag.get()
@@ -727,12 +806,12 @@ impl Canvas {
         self.send(
             StylusSample {
                 sequence: 0,
-                timestamp_ns: self.now_ns(),
+                timestamp_ns: contact.timestamp_ns,
                 device_id: u64::MAX,
                 phase,
                 position_document: point,
-                pressure,
-                tilt: None,
+                pressure: contact.pressure,
+                tilt: contact.tilt,
                 twist_radians: None,
                 tangential_pressure: None,
                 buttons: if phase == PointerPhase::End {
@@ -743,10 +822,7 @@ impl Canvas {
                 eraser: false,
                 viewport_revision: view.revision,
             },
-            NativeInputIntent {
-                temporary_picker: alt,
-                shift_at_begin: shift,
-            },
+            intent,
         );
     }
 

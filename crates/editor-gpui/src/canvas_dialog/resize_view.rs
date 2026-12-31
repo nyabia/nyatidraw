@@ -134,6 +134,12 @@ impl EditorView {
                     let [width, height] = preset.size;
                     let label = preset_label(preset);
                     resize_choice(("canvas-preset", index), 68., !controls.busy, selected)
+                        .border_1()
+                        .border_color(rgb(if selected {
+                            crate::theme::DIALOG_CHOICE_BORDER
+                        } else {
+                            crate::theme::FIELD_BORDER
+                        }))
                         .flex_1()
                         .min_w_0()
                         .accessibility_label(label.clone())
@@ -176,6 +182,8 @@ impl EditorView {
         let view = cx.weak_entity();
         let pen = self.host.pen_scroll().clone();
         let dropdown = resize_button("canvas-more-presets", ROW_HEIGHT, !controls.busy)
+            .border_1()
+            .border_color(rgb(crate::theme::FIELD_BORDER))
             .w(width)
             .px(px(8.))
             .accessibility_label(format!("캔버스 프리셋 더보기: {label}"))
@@ -248,6 +256,8 @@ impl EditorView {
                 .zip(controls.can_scale)
                 .map(|(((label, a11y_label), factor), enabled)| {
                     resize_button(label, ROW_HEIGHT, enabled)
+                        .border_1()
+                        .border_color(rgb(crate::theme::FIELD_BORDER))
                         .flex_1()
                         .min_w_0()
                         .label(label)

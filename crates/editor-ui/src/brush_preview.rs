@@ -3,6 +3,14 @@ use nyatidraw_brush::{BrushDab, BrushEvaluator, RoundBrushEvaluator, begin_round
 use nyatidraw_input::{PenButtons, Point, PointerPhase, PressurePreset, StylusSample};
 use nyatidraw_tiles::color::srgb8_to_linear_premultiplied;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Example {
+    #[default]
+    Mouse,
+    SlowMouse,
+    Pen(PressurePreset),
+}
+
 pub struct Sample {
     pub color: [u8; 4],
     pub erase: bool,
@@ -14,17 +22,22 @@ pub struct Sample {
 pub fn prepare(
     mut preset: nyatidraw_brush::BrushPreset,
     projection: &UiProjection,
-    curve: Option<PressurePreset>,
+    example: Example,
 ) -> Sample {
     // A display thumbnail, not a 1:1 ruler. Bound allocations and raster work.
     preset.size_px = preset.size_px.min(26.0);
+    let interval_ns = match example {
+        Example::SlowMouse => 60_000_000,
+        Example::Mouse if preset.material.taper.by_speed => 3_000_000,
+        Example::Mouse | Example::Pen(_) => 4_000_000,
+    };
     let sample = |index: u32| {
         let t = f64::from(index) / 48.0;
         #[allow(clippy::cast_possible_truncation)]
         let pressure = (0.015 + 0.985 * (t * std::f64::consts::PI).sin()) as f32;
         StylusSample {
             sequence: u64::from(index),
-            timestamp_ns: u64::from(index) * 4_000_000,
+            timestamp_ns: u64::from(index) * interval_ns,
             device_id: 0,
             phase: if index == 0 {
                 PointerPhase::Begin
@@ -37,7 +50,10 @@ pub fn prepare(
                 x: 15.0 + t * 130.0,
                 y: 24.0 + (t * std::f64::consts::TAU).sin() * 6.0,
             },
-            pressure: curve.map_or(1., |mapping| mapping.map(pressure)),
+            pressure: match example {
+                Example::Pen(mapping) => mapping.map(pressure),
+                Example::Mouse | Example::SlowMouse => 1.,
+            },
             tilt: None,
             twist_radians: None,
             tangential_pressure: None,

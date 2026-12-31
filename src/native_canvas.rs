@@ -65,7 +65,7 @@ use nyatidraw_api::{
 use nyatidraw_brush::{
     ArtistTip, BrushDab, BrushEvaluator, BrushPreset, BrushPresetId, BrushSnapshot, LiveDabLimits,
     ROUND_BRUSH_ENGINE_VERSION, ROUND_BRUSH_PRESET_SCHEMA_VERSION, RecordedStroke,
-    RoundBrushEvaluator, RoundBrushStroke, begin_round_stroke,
+    RoundBrushEvaluator, RoundBrushStroke, begin_round_stroke_at_scale,
 };
 use nyatidraw_document::{GroupNode, LayerNode, LayerTree, LayerTreeNode};
 use nyatidraw_editor::{
@@ -5041,10 +5041,11 @@ impl StrokePipeline {
                         let brush = drawing.preset_for_stroke(sample.eraser);
                         let color = drawing.stroke_color();
                         let gpu_color = drawing.gpu_color();
-                        let token = begin_round_stroke(
+                        let token = begin_round_stroke_at_scale(
                             &mut self.evaluator,
                             &brush,
                             sample,
+                            begin_view.map_or(1., |v| v.zoom),
                             &mut self.scratch_dabs,
                         );
                         let mut mask_work = nyatidraw_paint_cpu::MaskStrokeBudget::default();
@@ -9800,7 +9801,8 @@ mod tests {
         let end = sample(2, PointerPhase::End, 260.0, 196.0);
         let mut evaluator = RoundBrushEvaluator::new(0x4e41_5941_5449);
         let mut dabs = Vec::new();
-        let mut stroke = begin_round_stroke(&mut evaluator, &LIVE_BRUSH, begin, &mut dabs);
+        let mut stroke =
+            nyatidraw_brush::begin_round_stroke(&mut evaluator, &LIVE_BRUSH, begin, &mut dabs);
         dabs.clear();
         evaluator.push(&mut stroke, &[end], &mut dabs);
         dabs.clear();
@@ -10190,7 +10192,8 @@ mod tests {
             let end = sample(ordinal * 2 + 1, PointerPhase::End, 12.0, 10.0);
             let mut evaluator = RoundBrushEvaluator::new(1);
             let mut dabs = Vec::new();
-            let mut token = begin_round_stroke(&mut evaluator, &LIVE_BRUSH, begin, &mut dabs);
+            let mut token =
+                nyatidraw_brush::begin_round_stroke(&mut evaluator, &LIVE_BRUSH, begin, &mut dabs);
             evaluator.push(&mut token, &[end], &mut dabs);
             ClosedStrokeRequest {
                 result: None,

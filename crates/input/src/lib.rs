@@ -314,7 +314,8 @@ const NEUTRAL_TOUCH_PRESSURE: f32 = 1.0;
 ///
 /// `Some` identifies a pen contact; `None` is a finger or other touch without
 /// stylus force and keeps the neutral full pressure used by mouse input.
-/// Pen moves and releases that report zero reuse the last nonzero force.
+/// A measured zero during motion is meaningful. A release without a
+/// positive force retains the last contact, even when that contact was zero.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TouchPressureMapper {
     last_pen_force: Option<f32>,
@@ -329,27 +330,45 @@ impl TouchPressureMapper {
         force: Option<f32>,
         selected: PressurePreset,
     ) -> f32 {
-        let reported = force.map(|pressure| pressure.clamp(0.0, 1.0));
+        let reported = force.filter(|v| v.is_finite()).map(|v| v.clamp(0., 1.));
         if phase == PointerPhase::Begin {
             self.last_pen_force = reported;
-        } else if let Some(pressure) = reported
-            && (pressure > 0.0 || self.last_pen_force.is_none())
+        } else if let Some(value) = reported
+            && self.last_pen_force.is_some()
+            && (phase == PointerPhase::Move || value > 0.)
         {
-            self.last_pen_force = Some(pressure);
+            self.last_pen_force = Some(value);
         }
-
         let is_pen = self.last_pen_force.is_some();
-        let pressure = match (is_pen, reported) {
-            (true, Some(pressure)) if pressure > 0.0 || phase == PointerPhase::Begin => pressure,
-            (true, _) => self.last_pen_force.unwrap_or(0.0),
-            (false, _) => NEUTRAL_TOUCH_PRESSURE,
-        };
+        let pressure = self.last_pen_force.unwrap_or(NEUTRAL_TOUCH_PRESSURE);
         let effective = self.presets.process(phase, pressure, is_pen, selected);
         if matches!(phase, PointerPhase::End | PointerPhase::Cancel) {
             self.last_pen_force = None;
         }
         effective
     }
+}
+
+/// Convert altitude above the screen and clockwise azimuth from +X (radians)
+/// into the pen's X/Y tilt angles from the normal (degrees).
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn pen_tilt_degrees(altitude: f64, azimuth: f64) -> Option<[f32; 2]> {
+    if !altitude.is_finite() || !azimuth.is_finite() || altitude < 0. {
+        return None;
+    }
+    if altitude >= std::f64::consts::FRAC_PI_2 {
+        return Some([0.; 2]);
+    }
+    let (height, planar) = altitude.sin_cos();
+    let (y, x) = azimuth.sin_cos();
+    Some([x, y].map(|axis| {
+        if axis.abs() < 1e-12 {
+            0.
+        } else {
+            (axis * planar).atan2(height).to_degrees() as f32
+        }
+    }))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -448,13 +467,16 @@ mod tests {
         );
         selected = PressurePreset::Linear;
         assert_eq!(
-            mapper.process(PointerPhase::Move, Some(0.0), selected),
+            mapper.process(PointerPhase::Move, None, selected),
             PressurePreset::Softer.map(0.5)
         );
+        assert_eq!(mapper.process(PointerPhase::Move, Some(0.), selected), 0.);
+        assert_eq!(mapper.process(PointerPhase::End, Some(0.), selected), 0.);
         assert_eq!(
-            mapper.process(PointerPhase::End, Some(0.0), selected),
-            PressurePreset::Softer.map(0.5)
+            mapper.process(PointerPhase::Begin, Some(0.7), selected),
+            0.7
         );
+        assert_eq!(mapper.process(PointerPhase::End, Some(0.), selected), 0.7);
 
         // Non-pen touch keeps the full-pressure neutral value and never maps a preset.
         assert_eq!(
@@ -483,6 +505,27 @@ mod tests {
             mapper.process(PointerPhase::Begin, Some(1.0), PressurePreset::Softer),
             PressurePreset::Softer.map(1.0)
         );
+    }
+
+    #[test]
+    fn pen_tilt_preserves_the_measured_tip_direction_in_all_quadrants() {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        for (alt, az, expected) in [
+            (FRAC_PI_2, PI, [0., 0.]),
+            (FRAC_PI_4, 0., [45., 0.]),
+            (FRAC_PI_4, FRAC_PI_2, [0., 45.]),
+            (FRAC_PI_4, PI, [-45., 0.]),
+            (FRAC_PI_4, -FRAC_PI_2, [0., -45.]),
+            (0., PI, [-90., 0.]),
+        ] {
+            let tilt = pen_tilt_degrees(alt, az).unwrap();
+            assert!(
+                tilt.into_iter()
+                    .zip(expected)
+                    .all(|(actual, value)| (actual - value).abs() < 0.001)
+            );
+        }
+        assert!(pen_tilt_degrees(f64::NAN, 0.).is_none());
     }
 
     #[test]

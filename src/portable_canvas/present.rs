@@ -221,30 +221,25 @@ fn register_touch(touch: &std::rc::Rc<super::Canvas>, window: &mut Window) {
                 if !started_on_canvas {
                     return;
                 }
+                if canvas.drag.get().is_some() {
+                    return;
+                }
                 window.prevent_default();
-                cx.stop_propagation();
                 canvas.touch.active.set(true);
-                canvas.start_touch(event.position, event.force);
             }
             TouchPhase::Moved => {
                 if !canvas.touch.active.get() {
                     return;
                 }
-                cx.stop_propagation();
-                canvas.move_touch(event.position, event.force);
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
                 if !canvas.touch.active.replace(false) {
                     return;
                 }
-                cx.stop_propagation();
-                canvas.end_touch(
-                    event.position,
-                    event.phase == TouchPhase::Cancelled,
-                    event.force,
-                );
             }
         }
+        cx.stop_propagation();
+        canvas.touch_drag(event);
     });
     window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
         if !phase.bubble() {

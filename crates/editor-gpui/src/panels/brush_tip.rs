@@ -51,16 +51,22 @@ pub(super) fn button(ui: &mut PanelUi, p: &UiProjection, narrow: bool) -> impl I
         .map_or("붓끝", |(_, label)| *label);
     let open = ui.view.panels.brush_property_open == Some("붓끝");
     let view = ui.cx.weak_entity();
+    let width = (f32::from(ui.window.viewport_size().width) - 20.).clamp(250., 310.);
     let trigger = compact_ghost_button("brush-tip-button")
         .accessibility_label("모양과 질감 편집")
         .tooltip("붓끝 · 질감 · 간격과 혼색 · 나만의 도장")
         .disabled(busy(p))
         .selected(open)
-        .when(!narrow, |b| b.w_full())
-        .child(icon(IconName::Paintbrush))
+        .when(narrow, |b| b.child(icon(IconName::Paintbrush)))
         .when(!narrow, |b| {
-            b.child(format!("모양과 질감 · {shape}"))
-                .child(icon(IconName::ChevronDown))
+            b.w_full()
+                .px_0()
+                .min_h(px(if ui.view.compact_workspace { 42. } else { 28. }))
+                .child(artwork::property_choice(
+                    "모양과 질감",
+                    shape,
+                    IconName::ChevronRight,
+                ))
         });
     Popover::new("brush-tip-popover")
         .appearance(false)
@@ -85,31 +91,25 @@ pub(super) fn button(ui: &mut PanelUi, p: &UiProjection, narrow: bool) -> impl I
         })
         .p_0()
         .when(open, |pop| {
-            let scroll = ui.view.pen_scroll_target("brush-tip-scroll");
-            let controls = contents(ui, p)
-                .id("brush-tip-scroll")
-                .p_2()
-                .w(px(262.))
-                .text_sm()
-                .max_h((ui.window.viewport_size().height - px(128.)).min(px(492.)))
-                .track_scroll(scroll.handle())
-                .overflow_y_scroll();
-            pop.child(brush_picker::popup(
-                ui,
-                "모양과 질감",
-                262.,
-                scroll.vertical(controls),
-            ))
+            let controls = contents(ui, p, width);
+            pop.child(brush_picker::popup(ui, "모양과 질감", width, controls))
         })
 }
 
-fn contents(ui: &mut PanelUi, p: &UiProjection) -> Div {
+fn contents(ui: &mut PanelUi, p: &UiProjection, width: f32) -> Div {
     let mut tabs = crate::controls::switch_track(row().w_full());
     let tab = ui.view.panels.brush_tip.tab;
     for (value, label) in [
         (Tab::Shape, "모양"),
         (Tab::Paper, "질감"),
-        (Tab::Dynamics, "표현"),
+        (
+            Tab::Dynamics,
+            if p.drawing_tool == DrawingTool::Brush {
+                "간격·혼색"
+            } else {
+                "간격·농도"
+            },
+        ),
         (Tab::Stamp, "도장"),
     ] {
         tabs = tabs.child(
@@ -117,7 +117,8 @@ fn contents(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 compact_button(("tip-tab", value as usize))
                     .flex_1()
                     .min_w_0()
-                    .child(label),
+                    .min_h(px(if ui.view.compact_workspace { 38. } else { 26. }))
+                    .child(div().text_size(px(12.)).child(label)),
                 tab == value,
             )
             .on_click(ui.cx.listener(move |view, _, window, cx| {
@@ -129,13 +130,38 @@ fn contents(ui: &mut PanelUi, p: &UiProjection) -> Div {
     }
     let values = BrushPresetValues::from_projection(p);
     let m = values.settings.material;
+    let preview = artwork::brush_image(ui, p);
+    let sample = row()
+        .w_full()
+        .h(px(48.))
+        .flex_nowrap()
+        .justify_center()
+        .overflow_hidden()
+        .bg(rgb(artwork::sample_paper(p.brush_color, p.drawing_tool)))
+        .children(preview.map(|image| image.w_full().max_w(px(160.)).h(px(48.))));
+    let cell = ((width - 16. - 12.) / 3.).floor();
     let pane = match tab {
-        Tab::Shape => shapes(ui, values),
-        Tab::Paper => grain(ui, values),
+        Tab::Shape => shapes(ui, values, cell),
+        Tab::Paper => grain(ui, values, cell),
         Tab::Dynamics => dynamics(ui, values),
         Tab::Stamp => stamp_editor(ui, values),
     };
-    let mut body = column().child(tabs).child(pane);
+    let height = (ui.window.viewport_size().height - px(100.)).clamp(px(190.), px(566.));
+    let scroll_id = ("tip-options", tab as usize);
+    let scroll = ui.view.pen_scroll_target(scroll_id);
+    let pane = pane
+        .id(scroll_id)
+        .flex_1()
+        .min_h_0()
+        .track_scroll(scroll.handle())
+        .overflow_y_scroll();
+    let mut body = column()
+        .w(px(width))
+        .h(height)
+        .p_2()
+        .child(sample.flex_shrink_0())
+        .child(tabs.flex_shrink_0())
+        .child(scroll.vertical(pane));
     if tab != Tab::Stamp {
         body = body.child(
             ui.command_button(
@@ -149,9 +175,10 @@ fn contents(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 ),
                 m.without_taper() != BrushMaterial::PLAIN,
             )
+            .flex_shrink_0()
             .child(icon(IconName::RotateCcw))
-            .child("붓끝 초기화")
-            .tooltip("붓끝과 질감, 표현을 기본 원형으로 되돌립니다"),
+            .child("모양과 질감 초기화")
+            .tooltip("모양, 질감, 간격과 혼색을 기본 원형으로 되돌립니다"),
         );
     }
     body
@@ -169,37 +196,132 @@ fn with_shape(m: BrushMaterial, shape: TipShape) -> BrushMaterial {
         (true, false) if m.spacing >= 60 => 0,
         _ => m.spacing,
     };
+    let aspect = match (m.shape, shape, m.aspect) {
+        (TipShape::Flat, TipShape::Flat, old) => old,
+        (_, TipShape::Flat, 100) => 42,
+        (TipShape::Flat, _, 42) => 100,
+        _ => m.aspect,
+    };
     BrushMaterial {
         shape,
         spacing,
+        aspect,
         ..m
     }
 }
 
-fn shapes(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
+fn swatch(
+    ui: &mut PanelUi,
+    name: &'static str,
+    width: f32,
+    material: BrushMaterial,
+    command: EditorCommand,
+    selected: bool,
+) -> Button {
+    let mut sample = UiProjection::empty();
+    sample.drawing_tool = DrawingTool::Pen;
+    sample.brush_color = [20, 20, 20, 255];
+    sample.brush_size_tenths = 220;
+    sample.brush_opacity_u16 = u16::MAX;
+    sample.brush_settings = BrushSettings::for_tool(DrawingTool::Pen);
+    sample.brush_settings.material = material;
+    let image = artwork::sample_image(
+        ui,
+        &sample,
+        nyatidraw_editor_ui::brush_preview::Example::Mouse,
+    );
+    ui.command_button(name, command, !busy(&ui.view.projection))
+        .accessibility_label(name)
+        .w(px(width))
+        .h(px(51.))
+        .flex_shrink_0()
+        .p_0()
+        .selected(selected)
+        .toggled(selected)
+        .child(
+            column()
+                .w_full()
+                .gap(px(2.))
+                .items_center()
+                .child(
+                    row()
+                        .w_full()
+                        .h(px(27.))
+                        .justify_center()
+                        .overflow_hidden()
+                        .bg(rgb(0xf4f4f4))
+                        .children(image.map(|image| image.w_full().h(px(27.)))),
+                )
+                .child(
+                    row()
+                        .gap(px(2.))
+                        .flex_nowrap()
+                        .when(selected, |r| r.child(icon(IconName::Check)))
+                        .child(div().text_size(px(12.)).child(name)),
+                ),
+        )
+}
+
+fn shapes(ui: &mut PanelUi, values: BrushPresetValues, width: f32) -> Div {
     let m = values.settings.material;
-    let mut buttons = row();
+    let mut buttons = row().gap(px(5.));
     for &(shape, name) in SHAPES {
-        let next = with_shape(m, shape);
-        buttons = buttons.child(ui.button(name, apply(values, next), m.shape == shape, true));
+        let preview = BrushMaterial {
+            shape,
+            aspect: with_shape(BrushMaterial::PLAIN, shape).aspect,
+            spacing: 110,
+            stamp: m.stamp,
+            ..BrushMaterial::PLAIN
+        };
+        buttons = buttons.child(swatch(
+            ui,
+            name,
+            width,
+            preview,
+            apply(values, with_shape(m, shape)),
+            m.shape == shape,
+        ));
     }
-    let mut directions = row();
+    buttons = buttons.child(
+        compact_button("edit-tip-stamp")
+            .w(px(width))
+            .h(px(51.))
+            .p_0()
+            .child(
+                column()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(icon(IconName::Pencil))
+                    .child(div().text_xs().child("도장 편집")),
+            )
+            .on_click(ui.cx.listener(|view, _, window, cx| {
+                view.panels.brush_tip.tab = Tab::Stamp;
+                window.focus(&view.focus, cx);
+                cx.notify();
+            })),
+    );
+    let mut directions = crate::controls::switch_track(row().w_full());
     for (direction, name) in [
         (TipDirection::Fixed, "고정"),
         (TipDirection::Path, "획 방향"),
         (TipDirection::Tilt, "펜 기울기"),
         (TipDirection::Random, "무작위"),
     ] {
-        directions = directions.child(ui.button(
-            name,
-            apply(values, BrushMaterial { direction, ..m }),
-            m.direction == direction,
-            true,
-        ));
+        let button = ui
+            .command_button(
+                name,
+                apply(values, BrushMaterial { direction, ..m }),
+                !busy(&ui.view.projection),
+            )
+            .flex_1()
+            .min_w_0()
+            .min_h(px(if ui.view.compact_workspace { 38. } else { 26. }))
+            .child(div().text_size(px(12.)).child(name));
+        directions = directions.child(crate::controls::segment(button, m.direction == direction));
     }
     column()
         .child(buttons)
-        .child(ui.heading("방향"))
+        .child(ui.heading("붓끝 방향"))
         .child(directions)
         .child(ui.integer_slider(
             "회전",
@@ -218,7 +340,7 @@ fn shapes(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
             },
         ))
         .child(ui.integer_slider(
-            "두께 비율",
+            "붓끝 두께",
             m.aspect.into(),
             1..=100,
             "%",
@@ -235,9 +357,9 @@ fn shapes(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
         ))
 }
 
-fn grain(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
+fn grain(ui: &mut PanelUi, values: BrushPresetValues, width: f32) -> Div {
     let m = values.settings.material;
-    let mut buttons = row();
+    let mut buttons = row().gap(px(5.));
     for (grain, name) in [
         (Grain::Smooth, "없음"),
         (Grain::Paper, "종이"),
@@ -251,16 +373,29 @@ fn grain(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
         } else {
             m.depth
         };
-        buttons = buttons.child(ui.button(
+        let preview = BrushMaterial {
+            grain,
+            depth: if grain == Grain::Smooth { 0 } else { 95 },
+            scale: 2,
+            ..BrushMaterial::PLAIN
+        };
+        buttons = buttons.child(swatch(
+            ui,
             name,
+            width,
+            preview,
             apply(values, BrushMaterial { grain, depth, ..m }),
             m.grain == grain,
-            true,
         ));
     }
     let enabled = m.grain != Grain::Smooth;
     column()
         .child(buttons)
+        .child(div().text_xs().child(if enabled {
+            "강도를 높이면 종이 결이 더 드러납니다."
+        } else {
+            "질감을 고르면 강도와 크기를 조절할 수 있습니다."
+        }))
         .child(ui.integer_slider(
             "질감 강도",
             m.depth.into(),
@@ -298,8 +433,13 @@ fn grain(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
 fn dynamics(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
     let m = values.settings.material;
     let mut body = column()
-        .child(
-            ui.integer_slider("간격", m.spacing.into(), 0..=255, "%", true, move |n| {
+        .child(ui.integer_slider(
+            "자국 간격",
+            m.spacing.into(),
+            0..=255,
+            "%",
+            true,
+            move |n| {
                 apply(
                     values,
                     BrushMaterial {
@@ -307,16 +447,21 @@ fn dynamics(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
                         ..m
                     },
                 )
-            }),
-        )
-        .when(m.spacing == 0, |d| {
-            d.child("간격 0은 도구의 기본 간격입니다.")
-        })
+            },
+        ))
         .child(
-            ui.integer_slider("물감량", m.flow.into(), 1..=100, "%", true, move |n| {
-                apply(values, BrushMaterial { flow: n as u8, ..m })
-            }),
+            div()
+                .text_xs()
+                .child("0은 기본 간격입니다. 넓히면 자국이 하나씩 보입니다."),
         )
+        .child(ui.integer_slider(
+            "자국 하나의 농도",
+            m.flow.into(),
+            1..=100,
+            "%",
+            true,
+            move |n| apply(values, BrushMaterial { flow: n as u8, ..m }),
+        ))
         .child(ui.integer_slider(
             "흩뿌리기",
             m.scatter.into(),
@@ -334,7 +479,7 @@ fn dynamics(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
             },
         ))
         .child(ui.integer_slider(
-            "크기 변화",
+            "무작위 크기 변화",
             m.size_jitter.into(),
             0..=95,
             "%",
@@ -367,9 +512,11 @@ fn dynamics(ui: &mut PanelUi, values: BrushPresetValues) -> Div {
                     )
                 },
             ))
-            .when(m.pickup > 0, |d| {
-                d.child("가볍게 누를수록 같은 레이어의 밑색을 많이 섞습니다.")
-            });
+            .child(
+                div()
+                    .text_xs()
+                    .child("0은 혼색 끔. 가볍게 누를수록 같은 레이어의 색을 더 섞습니다."),
+            );
     }
     body
 }

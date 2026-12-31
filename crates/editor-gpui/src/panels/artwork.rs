@@ -3,7 +3,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu, PopupMenuItem},
     popover::Popover,
 };
-use nyatidraw_editor_ui::brush_library::BrushShelf;
+use nyatidraw_editor_ui::{brush_library::BrushShelf, brush_preview::Example};
 
 const TOOLS: [(ToolCommand, &str, IconName, &str); 14] = [
     (
@@ -306,14 +306,23 @@ pub(super) fn preset_sample(
     brush_image(ui, &projection)
 }
 
-fn brush_image(ui: &mut PanelUi, p: &UiProjection) -> Option<Img> {
+fn preview_example(ui: &PanelUi, p: &UiProjection) -> Example {
+    match ui.view.panels.brush_example {
+        Example::Pen(_) => Example::Pen(ui.view.host.pressure_preset()),
+        Example::SlowMouse if p.brush_settings.material.taper.by_speed => Example::SlowMouse,
+        _ => Example::Mouse,
+    }
+}
+
+pub(super) fn brush_image(ui: &mut PanelUi, p: &UiProjection) -> Option<Img> {
+    sample_image(ui, p, preview_example(ui, p))
+}
+
+pub(super) fn sample_image(ui: &mut PanelUi, p: &UiProjection, example: Example) -> Option<Img> {
     let key = (
         BrushPresetValues::from_projection(p),
         p.brush_color,
-        ui.view
-            .panels
-            .pressure_example
-            .then(|| ui.view.host.pressure_preset()),
+        example,
     );
     let panels = &mut ui.view.panels;
     if let Some((_, image)) = panels
@@ -477,7 +486,10 @@ pub(super) fn presets(ui: &mut PanelUi, p: &UiProjection) -> Div {
             .gap(px(4.))
             .flex_shrink_0()
     });
-    if p.drawing_tool == DrawingTool::Fill {
+    if p.drawing_tool == DrawingTool::Fill
+        && (is_panel_rail(ui) || ui.view.compact_workspace)
+        && !matches!(p.raster_target, Some(RasterEditTarget::Mask { .. }))
+    {
         return panel.child(source_choices(ui, p, true));
     }
     let current = BrushPresetValues::from_projection(p);
@@ -803,9 +815,8 @@ fn brush_mode_menu(ui: &PanelUi, p: &UiProjection) -> impl IntoElement {
         .min_h(px(if ui.view.compact_workspace { 44. } else { 30. }))
         .when(!is_panel_rail(ui), |b| {
             b.w_full()
-                .child(div().flex_1().text_left().child("합성 모드"))
-                .child(name)
-                .child(icon(IconName::ChevronDown))
+                .px_0()
+                .child(property_choice("합성 모드", name, IconName::ChevronDown))
         })
         .when(is_panel_rail(ui), |b| {
             b.min_w(px(48.)).h(px(40.)).px_0().child(
@@ -928,7 +939,11 @@ fn taper_controls(ui: &PanelUi, p: &UiProjection) -> Div {
     };
     let mut ends = crate::controls::switch_track(row().flex_1().min_w(px(142.)));
     for (start, end) in [(Off, Off), (length, Off), (Off, length), (length, length)] {
-        let next = StrokeTaper { start, end };
+        let next = StrokeTaper {
+            start,
+            end,
+            by_speed: taper.by_speed && (start != Off || end != Off),
+        };
         let label = taper_label(next);
         ends = ends.child(select(label, next, label == taper_label(taper)));
     }
@@ -939,10 +954,28 @@ fn taper_controls(ui: &PanelUi, p: &UiProjection) -> Div {
             let next = StrokeTaper {
                 start: if taper.start == Off { Off } else { span },
                 end: if taper.end == Off { Off } else { span },
+                by_speed: taper.by_speed,
             };
             lengths = lengths.child(select(label, next, next == taper));
         }
-        controls = controls.child(row().child("길이").child(lengths));
+        let mut values = BrushPresetValues::from_projection(p);
+        values.settings.material.taper.by_speed = !taper.by_speed;
+        let toggle = ui
+            .option_toggle(
+                "속도 반영",
+                EditorCommand::Tool(ToolCommand::ApplyBrushPreset(values)),
+                taper.by_speed,
+                !busy(p),
+            )
+            .tooltip("천천히 멈추면 굵기를 유지하고 빠르게 그을수록 더 가늘어집니다.");
+        controls = controls.child(row().child("길이").child(lengths)).child(
+            row().child(toggle).child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xeeeeee))
+                    .child("빠를수록 가늘게"),
+            ),
+        );
     }
     controls
 }
@@ -1105,22 +1138,27 @@ pub(super) fn properties(ui: &mut PanelUi, p: &UiProjection) -> Div {
         }
         DrawingTool::Wand | DrawingTool::Eyedropper => column().child(source_choices(ui, p, false)),
         DrawingTool::Fill => fill_controls(ui, p),
-        DrawingTool::Gradient => column().child(ui.heading("그라데이션 끝 색")).child(
-            row().children(
-                [
-                    (GradientMode::ForegroundToTransparent, "투명"),
-                    (GradientMode::ForegroundToBackground, "배경색"),
-                ]
-                .map(|(mode, label)| {
-                    ui.button(
-                        label,
-                        EditorCommand::Tool(ToolCommand::SetGradientMode(mode)),
-                        p.edit_settings.gradient_mode == mode,
-                        true,
-                    )
-                }),
-            ),
-        ),
+        DrawingTool::Gradient => {
+            column()
+                .child(ui.heading("그라데이션 끝 색"))
+                .child(option_strip(
+                    ui,
+                    [
+                        (
+                            GradientMode::ForegroundToTransparent,
+                            "투명",
+                            "전경색에서 투명하게",
+                        ),
+                        (
+                            GradientMode::ForegroundToBackground,
+                            "배경색",
+                            "전경색에서 배경색으로",
+                        ),
+                    ],
+                    p.edit_settings.gradient_mode,
+                    ToolCommand::SetGradientMode,
+                ))
+        }
         DrawingTool::Lasso | DrawingTool::RectangleSelection => column(),
     };
     if p.drawing_tool == DrawingTool::Wand {
@@ -1139,23 +1177,17 @@ pub(super) fn properties(ui: &mut PanelUi, p: &UiProjection) -> Div {
     ) {
         panel = panel
             .child(ui.heading("선택 조합"))
-            .child(
-                row().children(
-                    [
-                        (SelectionMode::Replace, "새로 선택"),
-                        (SelectionMode::Add, "추가"),
-                        (SelectionMode::Subtract, "빼기"),
-                    ]
-                    .map(|(mode, label)| {
-                        ui.button(
-                            label,
-                            EditorCommand::Tool(ToolCommand::SetSelectionMode(mode)),
-                            p.edit_settings.selection_mode == mode,
-                            true,
-                        )
-                    }),
-                ),
-            )
+            .child(option_strip(
+                ui,
+                [
+                    (SelectionMode::Replace, "새로", "새로 선택"),
+                    (SelectionMode::Add, "추가", "선택에 추가"),
+                    (SelectionMode::Subtract, "빼기", "선택에서 빼기"),
+                ],
+                p.edit_settings.selection_mode,
+                ToolCommand::SetSelectionMode,
+            ))
+            .child(property_divider())
             .child(selection(ui, p));
     }
     panel
@@ -1178,8 +1210,14 @@ pub(super) fn sample_paper(color: [u8; 4], tool: DrawingTool) -> u32 {
 }
 
 fn stroke_example(ui: &mut PanelUi, p: &UiProjection) -> Div {
-    let pressure = ui.view.panels.pressure_example;
-    let label = if pressure { "필압" } else { "마우스" };
+    let example = preview_example(ui, p);
+    let by_speed = p.brush_settings.material.taper.by_speed;
+    let (heading, label) = match example {
+        Example::Pen(_) => ("미리보기", "필압"),
+        Example::SlowMouse => ("마우스", "천천히"),
+        Example::Mouse if by_speed => ("마우스", "빠르게"),
+        Example::Mouse => ("미리보기", "마우스"),
+    };
     let preview = brush_image(ui, p);
     let host = ui.view.host.clone();
     let view = ui.cx.weak_entity();
@@ -1194,7 +1232,7 @@ fn stroke_example(ui: &mut PanelUi, p: &UiProjection) -> Div {
             column()
                 .gap_0()
                 .items_center()
-                .child(div().text_size(px(11.)).child("미리보기"))
+                .child(div().text_size(px(11.)).child(heading))
                 .child(
                     row()
                         .flex_nowrap()
@@ -1205,14 +1243,28 @@ fn stroke_example(ui: &mut PanelUi, p: &UiProjection) -> Div {
         )
         .dropdown_menu(move |mut menu, _, cx| {
             host.pen_scroll().block_stock_popup(cx);
-            for (use_pressure, title) in [(false, "마우스 예시"), (true, "필압 예시")] {
+            for (input, title) in [
+                (
+                    Example::Mouse,
+                    if by_speed {
+                        "마우스 · 빠르게"
+                    } else {
+                        "마우스 예시"
+                    },
+                ),
+                (Example::SlowMouse, "마우스 · 천천히"),
+                (Example::Pen(host.pressure_preset()), "필압 예시"),
+            ] {
+                if input == Example::SlowMouse && !by_speed {
+                    continue;
+                }
                 let target = view.clone();
                 menu = menu.item(
                     PopupMenuItem::new(title)
-                        .checked(pressure == use_pressure)
+                        .checked(example == input)
                         .on_click(move |_, window, cx| {
                             let _ = target.update(cx, |v, cx| {
-                                v.panels.pressure_example = use_pressure;
+                                v.panels.brush_example = input;
                                 window.focus(&v.focus, cx);
                                 cx.notify();
                             });
@@ -1240,6 +1292,23 @@ fn stroke_example(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 .children(preview.map(|image| image.w_full().max_w(px(160.)).h(px(48.)))),
         )
         .child(examples)
+}
+
+fn property_divider() -> Div {
+    div()
+        .w_full()
+        .h(px(1.))
+        .flex_shrink_0()
+        .bg(rgb(theme::ACTION_SEPARATOR))
+}
+
+pub(super) fn property_choice(label: &'static str, value: &'static str, arrow: IconName) -> Div {
+    row()
+        .w_full()
+        .flex_nowrap()
+        .child(div().flex_1().text_left().child(label))
+        .child(div().min_w_0().truncate().child(value))
+        .child(icon(arrow))
 }
 
 fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
@@ -1295,9 +1364,6 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
             panel = panel.child(opacity).child(hardness);
         }
     }
-    if !wet {
-        panel = panel.child(taper_controls(ui, p));
-    }
     panel = panel.child(ui.number_slider(
         "손떨림 보정",
         target,
@@ -1306,6 +1372,10 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
         true,
         |n| EditorCommand::Tool(ToolCommand::SetSmoothing(n as u8)),
     ));
+    if !wet {
+        panel = panel.child(property_divider()).child(taper_controls(ui, p));
+    }
+    panel = panel.child(property_divider()).gap(px(5.));
     if can_select_brush_mode(p) {
         panel = panel.child(brush_mode_menu(ui, p));
     }
@@ -1313,19 +1383,34 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
         panel = panel.child(brush_tip::button(ui, p, false));
     }
     let open = ui.view.panels.brush_options_open;
+    let active = match (b.size_pressure, !coloring && b.opacity_pressure, wet) {
+        (true, true, true) => "크기 · 강도",
+        (true, true, false) => "크기 · 불투명도",
+        (true, false, _) => "크기",
+        (false, true, true) => "강도",
+        (false, true, false) => "불투명도",
+        (false, false, _) => "끔",
+    };
     panel = panel.child(
         compact_ghost_button("brush-extra-options")
+            .w_full()
+            .px_0()
+            .min_h(px(if ui.view.compact_workspace { 42. } else { 28. }))
             .accessibility_label("필압 설정")
-            .child(
-                row()
-                    .flex_nowrap()
-                    .child(icon(if open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    }))
-                    .child("필압 설정"),
-            )
+            .tooltip("펜에 힘을 줄 때 바뀌는 항목과 가장 약하게 누를 때의 값을 고릅니다.")
+            .child(property_choice(
+                if ui.panel_width < 205. {
+                    "필압"
+                } else {
+                    "필압 설정"
+                },
+                active,
+                if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+            ))
             .on_click(ui.cx.listener(move |v, _, window, cx| {
                 v.panels.brush_options_open = !open;
                 window.focus(&v.focus, cx);
@@ -1342,50 +1427,72 @@ fn brush_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
     if wet {
         panel = panel.child("현재 레이어의 기존 색에만 작용합니다. 전경색은 사용하지 않습니다.");
     }
-    panel
-        .child(
-            row()
-                .child(ui.button(
-                    "크기 필압",
-                    EditorCommand::Tool(ToolCommand::SetSizePressure(!b.size_pressure)),
-                    b.size_pressure,
-                    true,
-                ))
-                .when(!coloring, |d| {
-                    d.child(ui.button(
-                        if wet {
-                            "강도 필압"
-                        } else {
-                            "농도 필압"
-                        },
-                        EditorCommand::Tool(ToolCommand::SetOpacityPressure(!b.opacity_pressure)),
-                        b.opacity_pressure,
-                        true,
-                    ))
-                }),
-        )
-        .child(ui.number_slider(
+    let mut pressure = column().gap_1().child(row().child(ui.option_toggle(
+        "크기에 필압 적용",
+        EditorCommand::Tool(ToolCommand::SetSizePressure(!b.size_pressure)),
+        b.size_pressure,
+        true,
+    )));
+    if b.size_pressure {
+        pressure = pressure.child(ui.number_slider(
             "최소 크기",
             target,
             percent(b.size_minimum_u16),
             NumberScale::Percent { min: 0 },
-            b.size_pressure,
+            true,
             |n| EditorCommand::Tool(ToolCommand::SetSizeMinimumU16(ratio(n))),
-        ))
-        .when(!coloring, |d| {
-            d.child(ui.number_slider(
+        ));
+    }
+    if !coloring {
+        pressure = pressure.child(row().child(ui.option_toggle(
+            if wet {
+                "강도에 필압 적용"
+            } else {
+                "불투명도에 필압 적용"
+            },
+            EditorCommand::Tool(ToolCommand::SetOpacityPressure(!b.opacity_pressure)),
+            b.opacity_pressure,
+            true,
+        )));
+        if b.opacity_pressure {
+            pressure = pressure.child(ui.number_slider(
                 if wet {
                     "최소 강도"
                 } else {
-                    "최소 농도"
+                    "최소 불투명도"
                 },
                 target,
                 percent(b.opacity_minimum_u16),
                 NumberScale::Percent { min: 0 },
-                b.opacity_pressure,
+                true,
                 |n| EditorCommand::Tool(ToolCommand::SetOpacityMinimumU16(ratio(n))),
-            ))
-        })
+            ));
+        }
+    }
+    panel.child(pressure)
+}
+
+fn option_strip<T: Copy + Eq, const N: usize>(
+    ui: &PanelUi,
+    choices: [(T, &'static str, &'static str); N],
+    current: T,
+    command: impl Fn(T) -> ToolCommand,
+) -> Div {
+    let narrow = ui.panel_width < 176. && !ui.view.compact_workspace;
+    let body = if narrow { column().gap_0() } else { row() };
+    crate::controls::switch_track(body.w_full())
+        .when(narrow, |d| d.rounded_md())
+        .children(choices.map(|(value, label, description)| {
+            let button = ui
+                .command_button(description, EditorCommand::Tool(command(value)), true)
+                .tooltip(description)
+                .accessibility_label(description)
+                .min_w_0()
+                .when(!narrow, |b| b.flex_1())
+                .min_h(px(if ui.view.compact_workspace { 40. } else { 26. }))
+                .child(div().text_size(px(12.)).child(label));
+            crate::controls::segment(button, value == current)
+        }))
 }
 
 fn source_choices(ui: &PanelUi, p: &UiProjection, fill: bool) -> Div {
@@ -1394,27 +1501,22 @@ fn source_choices(ui: &PanelUi, p: &UiProjection, fill: bool) -> Div {
     } else {
         p.edit_settings.source
     };
-    column().child(ui.heading("참조 범위")).child(
-        row().children(
-            [
-                (EditSource::ActiveLayer, "현재 레이어"),
-                (EditSource::ReferenceLayers, "참조 레이어"),
-                (EditSource::AllVisible, "보이는 레이어"),
-            ]
-            .map(|(source, label)| {
-                ui.button(
-                    label,
-                    EditorCommand::Tool(if fill {
-                        ToolCommand::SetFillSource(source)
-                    } else {
-                        ToolCommand::SetEditSource(source)
-                    }),
-                    source == current,
-                    true,
-                )
-            }),
-        ),
-    )
+    column().child(ui.heading("참조 범위")).child(option_strip(
+        ui,
+        [
+            (EditSource::ActiveLayer, "현재", "현재 레이어"),
+            (EditSource::ReferenceLayers, "참조", "참조로 지정한 레이어"),
+            (EditSource::AllVisible, "보이는 층", "보이는 모든 레이어"),
+        ],
+        current,
+        |source| {
+            if fill {
+                ToolCommand::SetFillSource(source)
+            } else {
+                ToolCommand::SetEditSource(source)
+            }
+        },
+    ))
 }
 
 fn fill_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
@@ -1502,14 +1604,14 @@ fn fill_controls(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 !alpha_lock,
                 |n| EditorCommand::Tool(ToolCommand::SetFillExpansion(n as u8)),
             ))
-            .child(ui.button(
+            .child(ui.option_toggle(
                 "최소 1px 빈틈 보정",
                 EditorCommand::Tool(ToolCommand::SetFillAntialias(!edit.fill.antialias)),
                 edit.fill.antialias,
                 !alpha_lock,
             ));
     }
-    panel.child(
+    panel.child(property_divider()).child(
         row()
             .child(ui.button(
                 if mask_selected {
@@ -1630,6 +1732,7 @@ fn selection(ui: &mut PanelUi, p: &UiProjection) -> Div {
                 !busy(p) && (!needs || p.edit.has_selection),
             )
         })))
+        .child(property_divider())
         .child(ui.heading("선택 경계 반경 (px)"))
         .child(ui.field_input(
             "선택 경계 반경 (px)",

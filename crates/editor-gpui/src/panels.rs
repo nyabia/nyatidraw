@@ -425,7 +425,7 @@ pub(crate) struct PanelState {
     last_frame: Option<FrameId>,
     requested: Option<(u64, u64, Vec<FrameId>)>,
     sampled: BTreeMap<Option<LayerId>, PanelSlot>,
-    pressure_example: bool,
+    brush_example: nyatidraw_editor_ui::brush_preview::Example,
     pending_samples: Vec<BrushSampleKey>,
     preset_samples: Vec<(BrushSampleKey, Option<Arc<RenderImage>>)>,
 }
@@ -447,7 +447,7 @@ struct PanelSlot {
 type BrushSampleKey = (
     BrushPresetValues,
     [u8; 4],
-    Option<nyatidraw_input::PressurePreset>,
+    nyatidraw_editor_ui::brush_preview::Example,
 );
 
 impl PanelState {
@@ -730,6 +730,25 @@ impl PanelUi<'_, '_> {
         let label = label.into();
         crate::controls::named_button(self.command_button(label.clone(), command, enabled), label)
             .selected(selected)
+    }
+
+    fn option_toggle(
+        &self,
+        label: &'static str,
+        command: EditorCommand,
+        checked: bool,
+        enabled: bool,
+    ) -> Button {
+        self.command_button(label, command, enabled)
+            .min_h(px(if self.view.compact_workspace {
+                38.
+            } else {
+                26.
+            }))
+            .accessibility_label(label)
+            .toggled(checked)
+            .child(crate::controls::check_mark(checked))
+            .child(label)
     }
 
     fn command_button(

@@ -4,6 +4,8 @@
 
 ## 드로잉 후속 검토
 
+- [x] [속도에 따라 획 끝을 조절하는 선택 사항](../decisions/ADR-0087-speed-taper.md)을 추가했다. 고정형과 속도형의 점, 짧은 선, 손을 뗄 때의 끝 모양과 확대율에 따른 재생을 검사했다.
+- [ ] 짧은 글씨와 긴 선화를 실제로 그려 속도에 따른 끝 모양의 조절 감각을 확인한다.
 - [ ] 보정 기능은 보류한다. 현재 색조·채도·명도 및 밝기·대비로 해결하기 어려운 그림을 먼저 모은 후 [Krita의 보정 필터](https://docs.krita.org/en/reference_manual/filters/adjust.html)를 참고해 레벨과 곡선의 우선순위를 정한다.
 - [ ] [Outlink](../decisions/ADR-0069-outlink.md)로 iPad Safari에서 QR 연결, Apple Pencil 입력, PC PNG 수신을 확인한다.
 

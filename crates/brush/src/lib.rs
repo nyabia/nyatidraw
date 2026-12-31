@@ -26,7 +26,18 @@ pub const MATERIAL_ENGINE_VERSION: u32 = 10;
 pub const TAPERED_ENGINE_VERSION: u32 = 11;
 pub const TAPERED_PENCIL_ENGINE_VERSION: u32 = 12;
 pub const TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION: u32 = 13;
-pub const MAX_BRUSH_ENGINE_VERSION: u32 = TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION;
+pub const SPEED_TAPER_ENGINE_VERSION: u32 = 14;
+pub const SPEED_TAPER_PENCIL_ENGINE_VERSION: u32 = 15;
+pub const SPEED_TAPER_CONTINUOUS_PENCIL_ENGINE_VERSION: u32 = 16;
+pub const MAX_BRUSH_ENGINE_VERSION: u32 = SPEED_TAPER_CONTINUOUS_PENCIL_ENGINE_VERSION;
+
+#[must_use]
+pub const fn records_taper_scale(engine: u32) -> bool {
+    matches!(
+        engine,
+        SPEED_TAPER_ENGINE_VERSION..=SPEED_TAPER_CONTINUOUS_PENCIL_ENGINE_VERSION
+    )
+}
 
 #[must_use]
 pub const fn records_material(engine: u32) -> bool {
@@ -74,10 +85,14 @@ impl BrushPreset {
     pub fn material_matches_engine(&self) -> bool {
         let material = self.material;
         material.valid()
+            && material.taper.by_speed == records_taper_scale(self.engine_version)
             && match self.engine_version {
                 MATERIAL_ENGINE_VERSION => !material.taper.active(),
-                TAPERED_ENGINE_VERSION => material.taper.active(),
-                TAPERED_PENCIL_ENGINE_VERSION | TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION => {
+                TAPERED_ENGINE_VERSION | SPEED_TAPER_ENGINE_VERSION => material.taper.active(),
+                TAPERED_PENCIL_ENGINE_VERSION
+                | TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION
+                | SPEED_TAPER_PENCIL_ENGINE_VERSION
+                | SPEED_TAPER_CONTINUOUS_PENCIL_ENGINE_VERSION => {
                     material.taper.active() && material.without_taper() == BrushMaterial::PLAIN
                 }
                 _ => material == BrushMaterial::PLAIN,
@@ -172,6 +187,8 @@ pub struct RecordedStroke {
     pub sample_count: u64,
     pub first_sample_sequence: u64,
     pub last_sample_sequence: u64,
+    /// Display pixels per 1000 document pixels. Zero for engines that ignore speed.
+    pub taper_scale_milli: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -316,6 +333,14 @@ impl RoundBrushStroke {
         }
     }
 
+    #[allow(clippy::cast_precision_loss)]
+    fn available_dabs(&self, limits: LiveDabLimits) -> f64 {
+        limits
+            .per_stroke
+            .saturating_sub(self.emitted_dabs)
+            .min(limits.per_segment) as f64
+    }
+
     fn exceeds_budget(&self, added: usize, limits: LiveDabLimits) -> bool {
         added as u64 > limits.per_segment
             || self
@@ -374,6 +399,7 @@ impl BrushEvaluator for RoundBrushEvaluator {
             sample_count: token.sample_count,
             first_sample_sequence: token.first_sample_sequence,
             last_sample_sequence: token.last_input.sequence,
+            taper_scale_milli: token.tail.as_ref().map_or(0, |tail| tail.scale_milli()),
         }
     }
 }
@@ -385,7 +411,21 @@ pub fn begin_round_stroke(
     first: StylusSample,
     out: &mut Vec<BrushDab>,
 ) -> RoundBrushStroke {
+    begin_round_stroke_at_scale(evaluator, preset, first, 1., out)
+}
+
+/// Capture the same view scale used by the input path. Replay never reads a live viewport.
+pub fn begin_round_stroke_at_scale(
+    evaluator: &mut RoundBrushEvaluator,
+    preset: &BrushPreset,
+    first: StylusSample,
+    scale: f64,
+    out: &mut Vec<BrushDab>,
+) -> RoundBrushStroke {
     let mut token = evaluator.begin(preset, first);
+    if let Some(tail) = &mut token.tail {
+        tail.set_scale(scale);
+    }
     token.emit(token.contact(first, 0, [0.; 2]), 0., out);
     token
 }
@@ -410,7 +450,8 @@ pub fn replay_round_stroke(
             recorded.brush_engine_version,
         ));
     }
-    if !valid_preset(&preset) {
+    if !valid_preset(&preset) || (recorded.taper_scale_milli != 0) != preset.material.taper.by_speed
+    {
         return Err(RoundBrushReplayError::InvalidPreset);
     }
     if recorded.preset_id != preset.id || recorded.preset_schema_version != preset.schema_version {
@@ -451,6 +492,9 @@ pub fn replay_round_stroke(
         contact_started: first.pressure > 0.0
             || (!preset.size_pressure && !preset.opacity_pressure),
     };
+    if let Some(tail) = &mut token.tail {
+        tail.set_scale(f64::from(recorded.taper_scale_milli) / 1000.);
+    }
     token.emit(token.contact(first, 0, [0.; 2]), 0., out);
     let mut evaluator = RoundBrushEvaluator::default();
     evaluator.push(&mut token, remaining, out);
@@ -502,19 +546,20 @@ fn resample_segment(
         return;
     }
 
+    if let Some(tail) = &mut token.tail {
+        tail.observe_segment(
+            remaining,
+            next.timestamp_ns.saturating_sub(start.timestamp_ns),
+        );
+    }
     let spacing = f64::from(segment_spacing_px(&token.preset, start, next));
-    if let Some(limits) = limits {
-        let projected = projected_dabs(remaining, token.distance_since_dab, spacing);
-        #[allow(clippy::cast_precision_loss)]
-        let available = limits
-            .per_stroke
-            .saturating_sub(token.emitted_dabs)
-            .min(limits.per_segment) as f64;
-        if projected > available {
-            token.evaluation_failed = true;
-            token.last_input = next;
-            return;
-        }
+    if let Some(limits) = limits
+        && projected_dabs(remaining, token.distance_since_dab, spacing)
+            > token.available_dabs(limits)
+    {
+        token.evaluation_failed = true;
+        token.last_input = next;
+        return;
     }
     let segment_start = out.len();
     let mut segment_progress = 0.0_f64;
@@ -804,6 +849,89 @@ mod tests {
     }
 
     #[test]
+    fn speed_taper_preserves_short_marks_and_replays_the_visible_tip_at_any_zoom() {
+        use nyatidraw_api::{StrokeTaper, TaperLength};
+        let brush = BrushPreset {
+            spacing_ratio: 0.1,
+            ..preset()
+        }
+        .with_material(BrushMaterial {
+            taper: StrokeTaper {
+                start: TaperLength::Medium,
+                end: TaperLength::Medium,
+                by_speed: true,
+            },
+            ..BrushMaterial::PLAIN
+        });
+        let render = |scale: f64, points: &[(f64, u64)]| {
+            let samples: Vec<_> = points
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, millis))| {
+                    let phase = if i == 0 {
+                        PointerPhase::Begin
+                    } else if i + 1 == points.len() {
+                        PointerPhase::End
+                    } else {
+                        PointerPhase::Move
+                    };
+                    StylusSample {
+                        timestamp_ns: millis * 1_000_000,
+                        phase,
+                        ..sample(i as u64 + 1, x / scale, 1.)
+                    }
+                })
+                .collect();
+            let mut evaluator = RoundBrushEvaluator::default();
+            let mut ink = Vec::new();
+            let mut token =
+                begin_round_stroke_at_scale(&mut evaluator, &brush, samples[0], scale, &mut ink);
+            let (end, moves) = samples[1..].split_last().unwrap();
+            evaluator.push(&mut token, moves, &mut ink);
+            let mut preview = ink.clone();
+            let mut predicted = Vec::new();
+            assert!(evaluator.preview_dabs(
+                &token,
+                &[],
+                &mut predicted,
+                LiveDabLimits {
+                    per_segment: 4096,
+                    per_stroke: 8192
+                }
+            ));
+            preview.extend(predicted);
+            evaluator.push(&mut token, &[*end], &mut ink);
+            let record = evaluator.end(token, &mut ink);
+            assert_eq!(ink, preview, "stationary release changed the last preview");
+            let mut replayed = Vec::new();
+            replay_round_stroke(
+                &BrushSnapshot { preset: brush },
+                &record,
+                &samples,
+                &mut replayed,
+            )
+            .unwrap();
+            assert_eq!(ink, replayed);
+            [
+                ink.first().unwrap().radius_px,
+                ink.last().unwrap().radius_px,
+            ]
+        };
+        for scale in [0.16, 1., 2.] {
+            let slow = render(scale, &[(0., 0), (50., 1000), (100., 2000), (100., 2010)]);
+            let fast = render(scale, &[(0., 0), (50., 50), (100., 100), (100., 152)]);
+            let changing = render(scale, &[(0., 0), (50., 50), (100., 1050), (100., 1058)]);
+            assert_eq!(slow, [5., 5.]);
+            assert_eq!(fast, [0.25, 0.25]);
+            assert!(changing[0] < 0.5 && changing[1] > 4.9);
+        }
+        assert_eq!(render(1., &[(0., 0), (0., 1)]), [5., 5.]);
+        assert_eq!(render(1., &[(0., 0), (2., 1), (2., 4)]), [5., 5.]);
+        let middle = render(1., &[(0., 0), (20., 0), (80., 200), (80., 220)]);
+        assert!(middle.iter().all(|r| (1.5..4.).contains(r)));
+    }
+
+    #[test]
     fn taper_keeps_taps_and_never_changes_the_last_preview_on_release_or_replay() {
         use nyatidraw_api::{
             StrokeTaper,
@@ -821,7 +949,11 @@ mod tests {
         for base in [pen, pencil] {
             for (start, end) in [(Off, Long), (Short, Off), (Medium, Short)] {
                 let preset = base.with_material(BrushMaterial {
-                    taper: StrokeTaper { start, end },
+                    taper: StrokeTaper {
+                        start,
+                        end,
+                        by_speed: false,
+                    },
                     ..BrushMaterial::PLAIN
                 });
                 let mut path = [

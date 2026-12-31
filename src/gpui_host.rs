@@ -825,14 +825,14 @@ impl EditorHost for DesktopHost {
     fn brush_preview(
         &self,
         projection: &UiProjection,
-        curve: Option<nyatidraw_input::PressurePreset>,
+        example: nyatidraw_editor_ui::brush_preview::Example,
         cx: &mut App,
     ) -> Option<nyatidraw_editor_gpui::PreviewTask> {
         let device = self.ink.sample_device()?;
         let sample = nyatidraw_editor_ui::brush_preview::prepare(
             crate::native_canvas::preset_for_ui_preview(projection),
             projection,
-            curve,
+            example,
         );
         Some(
             cx.background_executor()

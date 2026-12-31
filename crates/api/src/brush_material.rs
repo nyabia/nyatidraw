@@ -28,24 +28,29 @@ brush_options!(TaperLength, Off, Short, Medium, Long);
 pub struct StrokeTaper {
     pub start: TaperLength,
     pub end: TaperLength,
+    pub by_speed: bool,
 }
 
 impl StrokeTaper {
     pub const NONE: Self = Self {
         start: TaperLength::Off,
         end: TaperLength::Off,
+        by_speed: false,
     };
 
     #[must_use]
     pub fn active(self) -> bool {
-        self != Self::NONE
+        self.start != TaperLength::Off || self.end != TaperLength::Off
     }
 
     // Old records store just the two-bit direction. The high bit marks an
     // extended tag, so old readers reject it instead of dropping the taper.
     fn direction_tag(self, direction: TipDirection) -> u8 {
         if self.active() {
-            0x80 | ((self.end as u8) << 4) | ((self.start as u8) << 2) | direction as u8
+            0x80 | (u8::from(self.by_speed) << 6)
+                | ((self.end as u8) << 4)
+                | ((self.start as u8) << 2)
+                | direction as u8
         } else {
             direction as u8
         }
@@ -56,6 +61,7 @@ impl StrokeTaper {
         let taper = Self {
             start: TaperLength::from_tag((tag >> 2) & 3)?,
             end: TaperLength::from_tag((tag >> 4) & 3)?,
+            by_speed: tag & 0x40 != 0,
         };
         (taper.direction_tag(direction) == tag).then_some((direction, taper))
     }
@@ -151,7 +157,7 @@ impl BrushMaterial {
     #[must_use]
     pub fn valid_for(self, tool: DrawingTool, mode: BrushMode) -> bool {
         self == Self::PLAIN
-            || (tool == DrawingTool::Pencil && self.without_taper() == Self::PLAIN)
+            || (tool == DrawingTool::Pencil && self.valid() && self.without_taper() == Self::PLAIN)
             || (self.valid()
                 && !mode.is_wet()
                 && matches!(
@@ -163,7 +169,8 @@ impl BrushMaterial {
 
     #[must_use]
     pub fn valid(self) -> bool {
-        (1..=100).contains(&self.aspect)
+        (!self.taper.by_speed || self.taper.active())
+            && (1..=100).contains(&self.aspect)
             && (1..=16).contains(&self.scale)
             && (1..=100).contains(&self.flow)
             && self.depth <= 100

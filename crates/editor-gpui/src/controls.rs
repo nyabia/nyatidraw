@@ -128,6 +128,29 @@ pub(super) fn separator(vertical_bar: bool) -> Div {
         .when(!vertical_bar, |d| d.h(px(1.)).w(px(20.)).my(px(3.)))
 }
 
+pub(super) fn check_mark(checked: bool) -> Div {
+    div()
+        .size(px(14.))
+        .flex_shrink_0()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(rgb(if checked {
+            theme::ACTIVE_TAB_LINE
+        } else {
+            theme::FIELD_BORDER
+        }))
+        .bg(rgb(if checked {
+            theme::ACTIVE_PANEL
+        } else {
+            theme::DIALOG_SURFACE
+        }))
+        .text_center()
+        .text_color(rgb(theme::FOREGROUND))
+        .text_size(px(12.))
+        .line_height(px(12.))
+        .when(checked, |d| d.child("✓"))
+}
+
 pub(super) fn switch_track(container: Div) -> Div {
     container
         .flex_nowrap()

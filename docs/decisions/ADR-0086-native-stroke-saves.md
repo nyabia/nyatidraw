@@ -1,6 +1,6 @@
 # ADR-0086. 네이티브 브러시 획을 묶어 저장한다
 
-**로컬 채택** · [GPU 잉크](ADR-0072-gpu-ink.md)의 확정 픽셀과 기존 NTDR 형식을 유지한다. [0005](ADR-0005-stroke-materialization.md)의 획별 커밋 순서와 [0018](ADR-0018-asynchronous-history-and-layers.md)의 저장 대기 중 이력 이동 방식을 갱신한다. 웹의 [저장 Worker](ADR-0062-worker-ntdr-recovery.md)에는 적용하지 않는다.
+**0.1.46 채택** · [GPU 잉크](ADR-0072-gpu-ink.md)의 확정 픽셀과 기존 NTDR 형식을 유지한다. [0005](ADR-0005-stroke-materialization.md)의 획별 커밋 순서와 [0018](ADR-0018-asynchronous-history-and-layers.md)의 저장 대기 중 이력 이동 방식을 갱신한다. 웹의 [저장 Worker](ADR-0062-worker-ntdr-recovery.md)에는 적용하지 않는다.
 
 ## 결정
 

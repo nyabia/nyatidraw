@@ -40,6 +40,7 @@ pub(super) fn register(list: &mut Vec<Tool>) {
             "spacing": integer(0,255),
             "taper_start": choices(&["off","short","medium","long"]),
             "taper_end": choices(&["off","short","medium","long"]),
+            "taper_by_speed": {"type":"boolean","description":"Vary taper strength by motion. Programmatic points are 1 ms apart at 100% zoom."},
             "flow": integer(1,100),
             "depth": integer(0,100),
             "grain_scale": integer(1,16),
@@ -80,6 +81,7 @@ fn list_brushes(_: &mut Endpoint, snapshot: &Snapshot, _: &Value) -> Result<Outp
         "mode":format!("{:?}",p.settings.mode),"pickup":p.settings.material.pickup,
         "taperStart":format!("{:?}",p.settings.material.taper.start).to_ascii_lowercase(),
         "taperEnd":format!("{:?}",p.settings.material.taper.end).to_ascii_lowercase(),
+        "taperBySpeed":p.settings.material.taper.by_speed,
         "blend":format!("{:?}",p.settings.blend_mode).to_ascii_lowercase(),
         "hardness":(p.tool != DrawingTool::Pencil).then_some((u32::from(p.settings.hardness_u16) * 100 + 32767) / 65535),
         "pressureSize":p.settings.size_pressure,"pressureOpacity":p.settings.mode != BrushMode::Coloring && p.settings.opacity_pressure
@@ -103,6 +105,12 @@ fn material(args: &Value, material: &mut BrushMaterial) -> Result<(), String> {
                 _ => return Err(format!("Unknown {key}")),
             };
         }
+    }
+    material.taper.by_speed = args["taper_by_speed"]
+        .as_bool()
+        .unwrap_or(material.taper.active() && material.taper.by_speed);
+    if material.taper.by_speed && !material.taper.active() {
+        return Err("Choose taper_start or taper_end before enabling taper_by_speed.".into());
     }
     if let Some(name) = args["tip"].as_str() {
         material.shape = match name {

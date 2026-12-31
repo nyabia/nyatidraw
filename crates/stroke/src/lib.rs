@@ -384,6 +384,9 @@ fn hash_legacy_commit(commit: &StrokeCommit) -> ObjectHash {
     payload.extend_from_slice(&commit.recorded.sample_count.to_le_bytes());
     payload.extend_from_slice(&commit.recorded.first_sample_sequence.to_le_bytes());
     payload.extend_from_slice(&commit.recorded.last_sample_sequence.to_le_bytes());
+    if nyatidraw_brush::records_taper_scale(commit.recorded.brush_engine_version) {
+        payload.extend_from_slice(&commit.recorded.taper_scale_milli.to_le_bytes());
+    }
     payload.extend_from_slice(&commit.color.0);
     payload.extend_from_slice(
         &u64::try_from(commit.samples.len())

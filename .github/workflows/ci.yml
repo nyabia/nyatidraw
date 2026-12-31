@@ -7,14 +7,85 @@ on:
   pull_request:
     paths-ignore: ['docs/**', 'site/**', '**.md', 'tools/build-site.ps1', '.github/workflows/pages.yml']
   workflow_dispatch:
+    inputs:
+      ipad:
+        description: Build only the iPad device and simulator applications
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-ci-${{ github.event.pull_request.number || github.ref }}
+  group: desktop-ci-${{ github.event.pull_request.number || github.ref }}-${{ inputs.ipad || false }}
   cancel-in-progress: true
 
 jobs:
   desktop:
+    if: ${{ !inputs.ipad }}
     uses: ./.github/workflows/desktop-build.yml
+
+  ipad:
+    if: inputs.ipad
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_IPAD_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Apple targets
+        run: |
+          rustup toolchain install stable --no-self-update --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim
+          rustc --version
+          xcodebuild -version
+          sh ios/prepare-vendor.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ipad
+          cache-on-failure: false
+      - name: Link device executable and assemble unsigned Xcode bundle
+        run: |
+          sh ios/build-ipad.sh
+          xcodebuild -project ios/NyatiDraw.xcodeproj -target NyatiDraw -configuration Release \
+            -sdk iphoneos CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/device" build
+          test -x "$RUNNER_TEMP/device/NyatiDraw.app/nyatidraw"
+          plutil -lint "$RUNNER_TEMP/device/NyatiDraw.app/Info.plist"
+      - name: Build Apple Silicon simulator bundle
+        run: |
+          sh ios/package-simulator.sh
+          app=target/aarch64-apple-ios-sim/ipad/NyatiDraw.app
+          plutil -lint "$app/Info.plist"
+          codesign --verify --strict "$app"
+      - name: Check simulator launch where a runtime is available
+        timeout-minutes: 6
+        run: |
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next((d["udid"] for r in sorted(devices, reverse=True) if ".iOS-" in r for d in devices[r] if d["name"].startswith("iPad")), ""))')
+          if [ -z "$device" ]; then
+            echo "::warning::No iPad simulator installed. The two builds were checked without launching."
+            exit 0
+          fi
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" target/aarch64-apple-ios-sim/ipad/NyatiDraw.app
+          xcrun simctl launch --stdout="$RUNNER_TEMP/startup.out" --stderr="$RUNNER_TEMP/startup.err" "$device" dev.nyatidraw.app
+          sleep 12
+          xcrun simctl io "$device" screenshot "$RUNNER_TEMP/ipad.png"
+          xcrun simctl terminate "$device" dev.nyatidraw.app
+      - name: Simulator diagnostics
+        if: always()
+        run: |
+          for file in "$RUNNER_TEMP/startup.out" "$RUNNER_TEMP/startup.err"; do
+            if [ -e "$file" ]; then tail -80 "$file"; fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ipad-simulator-preview
+          path: ${{ runner.temp }}/ipad.png
+          if-no-files-found: ignore
+          retention-days: 1

@@ -335,6 +335,7 @@ pub const ANIMATION_TRACKS_SCHEMA_FLAG: u64 = 0x20_0000;
 pub const ARTIST_BRUSH_SCHEMA_FLAG: u64 = 0x80_0000;
 pub const MATERIAL_BRUSH_SCHEMA_FLAG: u64 = 0x200_0000;
 pub const TAPERED_BRUSH_SCHEMA_FLAG: u64 = 0x800_0000;
+pub const SPEED_TAPER_SCHEMA_FLAG: u64 = 0x1000_0000;
 
 #[must_use]
 pub const fn brush_replay_schema_flags(engine: u32) -> u64 {
@@ -373,13 +374,19 @@ pub const fn brush_replay_schema_flags(engine: u32) -> u64 {
     } else {
         0
     };
-    configurable | pencil | onset | contact | artist_brush | material
+    let speed = if nyatidraw_brush::records_taper_scale(engine) {
+        SPEED_TAPER_SCHEMA_FLAG
+    } else {
+        0
+    };
+    configurable | pencil | onset | contact | artist_brush | material | speed
 }
 /// The authenticated stroke tiles can differ from a software brush replay.
 pub const RENDERED_INK_SCHEMA_FLAG: u64 = 0x100_0000;
 pub const ASSISTED_HISTORY_SCHEMA_FLAG: u64 = 0x400_0000;
 pub const SCHEMA_CAPABILITY_FLAGS: u64 = RENDERED_INK_SCHEMA_FLAG
     | TAPERED_BRUSH_SCHEMA_FLAG
+    | SPEED_TAPER_SCHEMA_FLAG
     | ASSISTED_HISTORY_SCHEMA_FLAG
     | MATERIAL_BRUSH_SCHEMA_FLAG
     | COMPRESSED_TILE_SCHEMA_FLAG

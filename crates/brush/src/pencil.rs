@@ -18,7 +18,9 @@ pub const fn pencil_grain_version(engine: u32) -> Option<u8> {
         CONTINUOUS_PENCIL_ENGINE_VERSION
         | PENCIL_ENGINE_VERSION
         | crate::TAPERED_PENCIL_ENGINE_VERSION
-        | crate::TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION => Some(PENCIL_GRAIN_VERSION),
+        | crate::TAPERED_CONTINUOUS_PENCIL_ENGINE_VERSION
+        | crate::SPEED_TAPER_PENCIL_ENGINE_VERSION
+        | crate::SPEED_TAPER_CONTINUOUS_PENCIL_ENGINE_VERSION => Some(PENCIL_GRAIN_VERSION),
         _ => None,
     }
 }
@@ -117,7 +119,9 @@ pub(super) fn dab_for(preset: &BrushPreset, sample: StylusSample) -> BrushDab {
     let kind = PencilKind::from_preset_id(preset.id).unwrap_or(PencilKind::Mechanical2H);
     let modern = matches!(
         preset.engine_version,
-        PENCIL_ENGINE_VERSION | crate::TAPERED_PENCIL_ENGINE_VERSION
+        PENCIL_ENGINE_VERSION
+            | crate::TAPERED_PENCIL_ENGINE_VERSION
+            | crate::SPEED_TAPER_PENCIL_ENGINE_VERSION
     );
     let (size_response, tone_response) = if !modern {
         (pressure, pressure)

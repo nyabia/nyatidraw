@@ -99,6 +99,8 @@ nyatidraw mcp scene.ntdr --show --asset pose.png --asset fabric.png
 
 0.1.45부터 `draw_stroke`에서 `taper_start`와 `taper_end`는 획의 시작과 끝이 가늘어지는 길이입니다. 각각 `off`, `short`, `medium`, `long`을 받습니다. 생략하면 해당 붓의 값을 따릅니다. `list_brushes` 결과에서는 `taperStart`와 `taperEnd`로 확인합니다.
 
+0.1.46부터는 가늘게 할 쪽을 정하고 `taper_by_speed: true`를 함께 주면 빠른 구간에서 더 가늘어집니다. MCP 경로는 배율 100%에서 점 간격을 1ms로 해석합니다. 시작과 끝이 모두 `off`인 상태에서 `true`를 보내면 오류를 반환합니다. `list_brushes`에서 `taperBySpeed`로 확인합니다.
+
 예를 들어 다음은 `draw_stroke`로 현재 레이어에 지름 40px의 그림자를 그립니다. `revision`은 직전 응답에서 받은 값을 넣으세요.
 
 ```json
