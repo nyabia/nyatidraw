@@ -1,0 +1,23 @@
+--- a/src/ios/events.rs
++++ b/src/ios/events.rs
+@@ -7,7 +7,7 @@
+ use objc2_core_foundation::CGPoint;
+ use objc2_ui_kit::{
+     UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
+-    UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UIView,
++    UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UITouchType, UIView,
+ };
+ 
+ /// A release faster than this, in points per second toward going back, commits
+@@ -119,7 +119,11 @@
+     }
+ }
+ 
++/// Normalizes Apple Pencil force into `0..=1`, leaving other touches without force.
+ pub fn touch_force(touch: &UITouch) -> Option<f32> {
++    if touch.r#type() != UITouchType::Pencil {
++        return None;
++    }
+     let maximum_force = touch.maximumPossibleForce();
+     if maximum_force <= 0.0 {
+         return None;

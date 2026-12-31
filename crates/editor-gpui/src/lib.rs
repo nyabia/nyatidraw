@@ -885,14 +885,17 @@ impl Render for EditorView {
             .bg(rgb(theme::WORKSPACE))
             .text_color(rgb(theme::FOREGROUND))
             .text_size(px(12.));
-        if self.compact_workspace {
+        // The full iPad workspace also extends under the system bars.
+        if self.compact_workspace || cfg!(target_os = "ios") {
             let safe_area = window.insets().safe_area;
             root = root
                 .pt(safe_area.top)
                 .pb(safe_area.bottom)
                 .pl(safe_area.left)
-                .pr(safe_area.right)
-                .child(self.compact_workspace(window, cx));
+                .pr(safe_area.right);
+        }
+        if self.compact_workspace {
+            root = root.child(self.compact_workspace(window, cx));
         } else {
             root = root
                 .when(self.host.panel_visible("toolbar"), |d| {

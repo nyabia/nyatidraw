@@ -792,6 +792,13 @@ pub enum ViewportCommand {
         logical_x: i32,
         logical_y: i32,
     },
+    /// Pointer-centered multiplicative zoom in logical child-window coordinates.
+    /// A factor of `1_000_000` leaves zoom unchanged.
+    ZoomByAt {
+        factor_ppm: u32,
+        logical_x: i32,
+        logical_y: i32,
+    },
     /// Center-anchored 45 degree clockwise increments; negative values rotate left.
     RotateQuarterSteps(i8),
     /// Absolute clockwise view angle, preserving the viewport-center document anchor.

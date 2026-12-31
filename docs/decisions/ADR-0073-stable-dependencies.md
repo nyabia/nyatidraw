@@ -2,6 +2,8 @@
 
 > [후속 결정 0079](ADR-0079-linux-gpui-canvas.md)에서 Linux의 GPUI 기능 선택과 자식 창 표시 방식을 변경했다.
 
+> [iPad 개발 빌드](../../ios/README.md)는 기존 잠금 파일에서 `gpui_platform 0.3.0`, `objc2 0.6.5`와 `objc2-{core-foundation,foundation,quartz-core,ui-kit} 0.3.2`를 직접 사용한다. iOS 빌드에서만 `gpui 0.3.0`, `gpui-macros 0.3.0`, `gpui-pre-macros 0.3.16`, `gpui_platform_ios 0.3.0`, `wgpu-hal 31.0.1`의 소스를 교체한다. 공통 의존성 그래프와 원본 체크섬을 보존한다.
+
 도구 체인은 [ADR-0071](ADR-0071-one-executable.md)대로 최신 Rust stable을 따른다. 소스에서 설치할 때와 CI에서 같은 버전을 사용하도록 직접 의존성은 매니페스트에, 전체 그래프는 `Cargo.lock`과 `site-docs/package-lock.json`에 고정한다. 아래는 이번 변경의 기준 버전이다.
 
 ## 데스크톱과 웹

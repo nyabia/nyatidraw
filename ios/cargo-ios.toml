@@ -1,0 +1,7 @@
+paths = [
+    "vendor/gpui",
+    "vendor/gpui-macros",
+    "vendor/gpui-pre-macros",
+    "vendor/gpui_platform_ios",
+    "vendor/wgpu-hal",
+]

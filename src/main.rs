@@ -9,7 +9,7 @@ macro_rules! println {
 
 mod artwork_clipboard;
 mod cli;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))]
 #[path = "portable_canvas.rs"]
 mod desktop_canvas;
 #[cfg(windows)]
@@ -47,7 +47,7 @@ mod transform_worker;
 mod updates;
 mod workspace_appearance;
 
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "ios"))]
 pub(crate) fn elapsed_since_launch() -> u128 {
     use std::{sync::OnceLock, time::Instant};
     static START: OnceLock<Instant> = OnceLock::new();
@@ -96,7 +96,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 fn main() -> Result<(), String> {
     if let Some(result) = cli::dispatch() {
         return result;

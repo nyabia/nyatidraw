@@ -607,6 +607,21 @@ impl WebUiBackend {
                     },
                     1.25_f64.powi(i32::from(steps)),
                 ),
+                ViewportCommand::ZoomByAt {
+                    factor_ppm,
+                    logical_x,
+                    logical_y,
+                } => {
+                    if factor_ppm != 0 {
+                        runtime.zoom_at(
+                            Point {
+                                x: f64::from(logical_x),
+                                y: f64::from(logical_y),
+                            },
+                            f64::from(factor_ppm) / 1_000_000.0,
+                        );
+                    }
+                }
                 ViewportCommand::PanBy {
                     logical_x,
                     logical_y,

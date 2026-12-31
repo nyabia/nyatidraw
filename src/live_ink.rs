@@ -1572,6 +1572,15 @@ impl LiveInkBridge {
         self.queue_transfer(crate::outlink::Transfer::SaveAs(path))
     }
 
+    #[cfg(any(target_os = "ios", all(test, feature = "save-probe")))]
+    pub(crate) fn queue_switch(
+        &self,
+        path: std::path::PathBuf,
+        new_canvas: Option<nyatidraw_api::CanvasSpec>,
+    ) -> Result<(), String> {
+        self.queue_transfer(crate::outlink::Transfer::Switch { path, new_canvas })
+    }
+
     pub(crate) fn queue_transfer(&self, path: crate::outlink::Transfer) -> Result<(), String> {
         if self.protocol_snapshot().0.edit.transform.is_some() {
             return Err("변형을 확정하거나 취소한 뒤 저장하세요.".into());

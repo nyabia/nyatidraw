@@ -1,0 +1,13 @@
+--- a/src/metal/adapter.rs
++++ b/src/metal/adapter.rs
+@@ -872,7 +872,9 @@
+         //
+         // Devices that crash on the probe instead of failing it are excluded up
+         // front; see `render_icb_probe_allowed`.
+-        let probe_allowed = render_icb_probe_allowed(is_virtual, os_type, argument_buffers);
++        // The iOS simulator responds to the selector but aborts when an ICB is created.
++        let probe_allowed =
++            !cfg!(target_abi = "sim") && render_icb_probe_allowed(is_virtual, os_type, argument_buffers);
+         let indirect_command_buffers_rendering = probe_allowed
+             && available!(
+                 macos = 10.15,

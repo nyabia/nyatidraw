@@ -8,6 +8,8 @@ use gpui_kit::{
     Point, ScrollEvent, Window, div, prelude::*, px,
 };
 use nyatidraw_editor_gpui::PenScroll;
+#[cfg(target_os = "ios")]
+use nyatidraw_input::TouchPressureMapper;
 use nyatidraw_input::{PenButtons, PointerPhase, StylusSample};
 use std::{
     cell::{Cell, RefCell},
@@ -21,11 +23,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "macos")]
-#[path = "portable_canvas/macos.rs"]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[path = "portable_canvas/apple.rs"]
 mod platform;
 #[cfg_attr(target_os = "linux", path = "portable_canvas/linux.rs")]
-#[cfg_attr(target_os = "macos", path = "portable_canvas/present.rs")]
+#[cfg_attr(
+    any(target_os = "macos", target_os = "ios"),
+    path = "portable_canvas/present.rs"
+)]
 mod present;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -43,7 +48,7 @@ struct Graphics {
 
 #[derive(Default)]
 struct Mailbox {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     surface: present::SurfaceState,
     reopen: AtomicBool,
     stopped: AtomicBool,
@@ -64,6 +69,8 @@ struct Canvas {
     visible: Cell<bool>,
     input_blocked: Cell<bool>,
     drag: Cell<Option<Drag>>,
+    #[cfg(target_os = "ios")]
+    touch: TouchState,
     coordinates: PointerSpace,
     motion_trace: Option<RefCell<MotionTrace>>,
     sequence: Cell<u64>,
@@ -76,11 +83,35 @@ enum Drag {
     Pan(MouseButton, Point<Pixels>),
 }
 
+#[cfg(target_os = "ios")]
+#[derive(Default)]
+struct TouchState {
+    active: Cell<bool>,
+    pinch: Cell<Option<CanvasPinch>>,
+    hitbox: RefCell<Option<gpui_kit::Hitbox>>,
+    pressure: Cell<TouchPressureMapper>,
+}
+
+#[cfg(target_os = "ios")]
+#[derive(Clone, Copy)]
+struct CanvasPinch {
+    last_center: Point<Pixels>,
+    pan_remainder: [f32; 2],
+    scale: f64,
+    applied_scale: f64,
+}
+
+#[cfg(target_os = "ios")]
+const MIN_PINCH_SCALE: f64 = 1.0 / 128.0;
+#[cfg(target_os = "ios")]
+const MAX_PINCH_SCALE: f64 = 128.0;
+
 #[derive(Clone, Copy)]
 enum PointerSpace {
     Wayland,
     X11,
     AppKit,
+    UiKit,
     Other,
 }
 
@@ -91,6 +122,7 @@ impl PointerSpace {
             Ok(RawWindowHandle::Wayland(_)) => Self::Wayland,
             Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)) => Self::X11,
             Ok(RawWindowHandle::AppKit(_)) => Self::AppKit,
+            Ok(RawWindowHandle::UiKit(_)) => Self::UiKit,
             _ => Self::Other,
         }
     }
@@ -100,6 +132,7 @@ impl PointerSpace {
             Self::Wayland => "wayland",
             Self::X11 => "x11",
             Self::AppKit => "appkit",
+            Self::UiKit => "uikit",
             Self::Other => "unknown",
         }
     }
@@ -170,14 +203,18 @@ impl Drop for Canvas {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         self.pending.surface.release_replacement();
     }
 }
 
 impl DesktopCanvasHandle {
     pub(crate) fn create(ink: &LiveInkBridge, window: &Window, cx: &App) -> Result<Self, String> {
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag canvas-create-before-view");
         let (output, target) = present::View::new(ink, window, cx)?;
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag canvas-create-after-view");
         let (wake, rx) = sync_channel(1);
         let notify = wake.clone();
         ink.set_redraw_notifier(Arc::new(move || {
@@ -200,6 +237,8 @@ impl DesktopCanvasHandle {
                 bridge.notify_ui();
             })
             .map_err(|e| e.to_string())?;
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag canvas-create-after-spawn");
         let coordinates = PointerSpace::new(window);
         Ok(Self(Rc::new(Canvas {
             ink: ink.clone(),
@@ -213,6 +252,8 @@ impl DesktopCanvasHandle {
             visible: Cell::new(true),
             input_blocked: Cell::new(false),
             drag: Cell::default(),
+            #[cfg(target_os = "ios")]
+            touch: TouchState::default(),
             coordinates,
             motion_trace: std::env::var_os("NAYATI_MOUSE_INPUT_TRACE").map(|_| {
                 RefCell::new(MotionTrace {
@@ -238,6 +279,17 @@ impl DesktopCanvasHandle {
     pub(crate) fn save_as(&self, path: PathBuf) -> Result<(), String> {
         crate::save_as::validate_target(&path)?;
         self.0.ink.queue_save_as(path)?;
+        self.wake_for_command();
+        Ok(())
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn switch_project(
+        &self,
+        path: PathBuf,
+        new_canvas: Option<nyatidraw_api::CanvasSpec>,
+    ) -> Result<(), String> {
+        self.0.ink.queue_switch(path, new_canvas)?;
         self.wake_for_command();
         Ok(())
     }
@@ -285,7 +337,7 @@ impl DesktopCanvasHandle {
 
     pub(crate) fn set_dock_drag(&self, active: bool) {
         if self.0.input_blocked.replace(active) != active && active {
-            self.0.end_drag(None);
+            self.0.cancel_input();
             self.0.ink.set_brush_hover(None);
         }
     }
@@ -297,10 +349,10 @@ impl DesktopCanvasHandle {
             return;
         }
         if !visible {
-            canvas.end_drag(None);
+            canvas.cancel_input();
             canvas.ink.set_brush_hover(None);
             canvas.pending.hidden.store(true, Ordering::Release);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             canvas.output.hide(&canvas.pending.surface);
         }
         canvas.placement.set(None);
@@ -310,7 +362,7 @@ impl DesktopCanvasHandle {
     pub(crate) fn element(&self, window: &mut Window, _: &mut App) -> AnyElement {
         let state = &self.0;
         if !window.is_window_active() {
-            state.end_drag(None);
+            state.cancel_input();
         }
         let mut area = div().size_full().flex().flex_col().overflow_hidden();
         if state.ink.workspace_failed()
@@ -362,6 +414,120 @@ impl DesktopCanvasHandle {
     }
 }
 
+#[cfg(target_os = "ios")]
+impl Canvas {
+    fn start_touch(&self, position: Point<Pixels>, force: Option<f32>) {
+        if self.input_blocked.get() || !self.visible.get() || self.drag.get().is_some() {
+            return;
+        }
+        if self.ink.navigation_tool() {
+            self.drag.set(Some(Drag::Pan(MouseButton::Left, position)));
+        } else {
+            let pressure = self.resolve_touch_pressure(PointerPhase::Begin, force);
+            self.sample(position, PointerPhase::Begin, pressure, false, false);
+        }
+    }
+
+    fn move_touch(&self, position: Point<Pixels>, force: Option<f32>) {
+        if self.input_blocked.get() || !self.visible.get() {
+            return;
+        }
+        let pressure = match self.drag.get() {
+            Some(Drag::Draw(_)) => self.resolve_touch_pressure(PointerPhase::Move, force),
+            _ => 1.,
+        };
+        self.move_drag(position, pressure);
+    }
+
+    fn end_touch(&self, position: Point<Pixels>, cancelled: bool, force: Option<f32>) {
+        if cancelled {
+            self.end_drag(None);
+        } else if matches!(self.drag.get(), Some(Drag::Draw(_))) {
+            let pressure = self.resolve_touch_pressure(PointerPhase::End, force);
+            self.sample(position, PointerPhase::End, pressure, false, false);
+            self.drag.set(None);
+        } else {
+            self.end_drag(Some(position));
+        }
+        self.touch.pressure.set(TouchPressureMapper::default());
+    }
+
+    fn pinch_active(&self) -> bool {
+        self.touch.pinch.get().is_some()
+    }
+
+    fn start_pinch(&self, position: Point<Pixels>) {
+        if self.input_blocked.get() || !self.visible.get() || self.drag.get().is_some() {
+            self.touch.pinch.set(None);
+            return;
+        }
+        self.touch.pinch.set(Some(CanvasPinch {
+            last_center: position,
+            pan_remainder: [0.; 2],
+            scale: 1.,
+            applied_scale: 1.,
+        }));
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn move_pinch(&self, position: Point<Pixels>, delta: f32) {
+        if self.input_blocked.get() || !self.visible.get() {
+            self.touch.pinch.set(None);
+            return;
+        }
+        let Some(mut pinch) = self.touch.pinch.get() else {
+            return;
+        };
+        let center_delta = position - pinch.last_center;
+        pinch.last_center = position;
+        let mut pan = [0i32; 2];
+        for (axis, delta) in [center_delta.x, center_delta.y].into_iter().enumerate() {
+            let total = pinch.pan_remainder[axis] + f32::from(delta);
+            let whole = total.trunc();
+            pinch.pan_remainder[axis] = total - whole;
+            pan[axis] = whole as i32;
+        }
+        if pan != [0, 0] {
+            let _ = self
+                .ink
+                .push_native_viewport(nyatidraw_api::ViewportCommand::PanBy {
+                    logical_x: pan[0],
+                    logical_y: pan[1],
+                });
+        }
+        pinch.scale *= 1.0 + f64::from(delta);
+        let desired_scale = pinch.scale.clamp(MIN_PINCH_SCALE, MAX_PINCH_SCALE);
+        let factor = desired_scale / pinch.applied_scale;
+        let factor_ppm = (factor * 1_000_000.0)
+            .round()
+            .clamp(1.0, f64::from(u32::MAX)) as u32;
+        pinch.applied_scale = (pinch.applied_scale * f64::from(factor_ppm) / 1_000_000.0)
+            .clamp(MIN_PINCH_SCALE, MAX_PINCH_SCALE);
+        if factor_ppm != 1_000_000 {
+            let local = position - self.origin.get();
+            let _ = self
+                .ink
+                .push_native_viewport(nyatidraw_api::ViewportCommand::ZoomByAt {
+                    factor_ppm,
+                    logical_x: f32::from(local.x).round() as i32,
+                    logical_y: f32::from(local.y).round() as i32,
+                });
+        }
+        self.touch.pinch.set(Some(pinch));
+    }
+
+    fn end_pinch(&self) {
+        self.touch.pinch.set(None);
+    }
+
+    fn resolve_touch_pressure(&self, phase: PointerPhase, force: Option<f32>) -> f32 {
+        let mut mapper = self.touch.pressure.get();
+        let pressure = mapper.process(phase, force, self.ink.pressure_preset());
+        self.touch.pressure.set(mapper);
+        pressure
+    }
+}
+
 impl Canvas {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn frame(&self, bounds: Bounds<Pixels>, window: &Window) {
@@ -369,7 +535,7 @@ impl Canvas {
         let [w, h] = [bounds.size.width, bounds.size.height]
             .map(|v| (f32::from(v) * scale).round().max(1.) as u32);
         if self.origin.replace(bounds.origin) != bounds.origin {
-            self.end_drag(None);
+            self.cancel_input();
         }
         let placement = Placement {
             origin: [bounds.origin.x, bounds.origin.y].map(f32::from),
@@ -378,7 +544,7 @@ impl Canvas {
         };
         if self.visible.get() {
             let moved = self.placement.replace(Some(placement)) != Some(placement);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             let moved = self
                 .output
                 .position(window, &self.pending.surface, placement, moved);
@@ -389,10 +555,10 @@ impl Canvas {
             }
         }
         if self.ink.publish_canvas_surface(w, h, f64::from(scale)) {
-            self.end_drag(None);
+            self.cancel_input();
             self.ink.request_redraw();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         self.pending.surface.publish_view(&self.ink);
     }
 
@@ -406,6 +572,7 @@ impl Canvas {
             self.sample(
                 e.position,
                 PointerPhase::Begin,
+                1.,
                 e.modifiers.alt,
                 e.modifiers.shift,
             );
@@ -418,6 +585,30 @@ impl Canvas {
         }
     }
 
+    #[allow(clippy::cast_possible_truncation)]
+    fn move_drag(&self, position: Point<Pixels>, pressure: f32) {
+        let Some(drag) = self.drag.get() else {
+            return;
+        };
+        let scale = self.ink.canvas_viewport_snapshot().scale;
+        let physical = self.coordinates.physical(position, scale);
+        let local = self.coordinates.local(physical, self.origin.get(), scale);
+        self.ink.set_brush_hover(Some(local));
+        match drag {
+            Drag::Draw(_) => self.sample(position, PointerPhase::Move, pressure, false, false),
+            Drag::Pan(button, previous) => {
+                let delta = position - previous;
+                let _ = self
+                    .ink
+                    .push_native_viewport(nyatidraw_api::ViewportCommand::PanBy {
+                        logical_x: f32::from(delta.x).round() as i32,
+                        logical_y: f32::from(delta.y).round() as i32,
+                    });
+                self.drag.set(Some(Drag::Pan(button, position)));
+            }
+        }
+    }
+
     fn button(&self) -> Option<MouseButton> {
         self.drag.get().map(|drag| match drag {
             Drag::Draw(_) => MouseButton::Left,
@@ -425,7 +616,6 @@ impl Canvas {
         })
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn motion(&self, e: &MouseMoveEvent) {
         if self.input_blocked.get() || !self.visible.get() {
             return;
@@ -434,24 +624,7 @@ impl Canvas {
             self.end_drag(None);
             return;
         }
-        let scale = self.ink.canvas_viewport_snapshot().scale;
-        let physical = self.coordinates.physical(e.position, scale);
-        let local = self.coordinates.local(physical, self.origin.get(), scale);
-        self.ink.set_brush_hover(Some(local));
-        match self.drag.get() {
-            Some(Drag::Draw(_)) => self.sample(e.position, PointerPhase::Move, false, false),
-            Some(Drag::Pan(button, previous)) => {
-                let delta = e.position - previous;
-                let _ = self
-                    .ink
-                    .push_native_viewport(nyatidraw_api::ViewportCommand::PanBy {
-                        logical_x: f32::from(delta.x).round() as i32,
-                        logical_y: f32::from(delta.y).round() as i32,
-                    });
-                self.drag.set(Some(Drag::Pan(button, e.position)));
-            }
-            None => {}
-        }
+        self.move_drag(e.position, 1.);
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -479,10 +652,19 @@ impl Canvas {
         let _ = self.ink.push_native_viewport(command);
     }
 
+    fn cancel_input(&self) {
+        self.end_drag(None);
+        #[cfg(target_os = "ios")]
+        {
+            self.touch.active.set(false);
+            self.touch.pinch.set(None);
+        }
+    }
+
     fn end_drag(&self, position: Option<Point<Pixels>>) {
         if let Some(Drag::Draw(last)) = self.drag.get() {
             if let Some(position) = position {
-                self.sample(position, PointerPhase::End, false, false);
+                self.sample(position, PointerPhase::End, 1., false, false);
             } else {
                 self.close_at(last, PointerPhase::Cancel);
             }
@@ -500,6 +682,8 @@ impl Canvas {
             },
             NativeInputIntent::default(),
         );
+        #[cfg(target_os = "ios")]
+        self.touch.pressure.set(TouchPressureMapper::default());
         self.drag.set(None);
     }
 
@@ -507,7 +691,14 @@ impl Canvas {
         u64::try_from(self.clock.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    fn sample(&self, position: Point<Pixels>, phase: PointerPhase, alt: bool, shift: bool) {
+    fn sample(
+        &self,
+        position: Point<Pixels>,
+        phase: PointerPhase,
+        pressure: f32,
+        alt: bool,
+        shift: bool,
+    ) {
         let view = self.ink.canvas_viewport_snapshot();
         if let Some(Drag::Draw(last)) = self.drag.get()
             && view.revision != last.viewport_revision
@@ -540,7 +731,7 @@ impl Canvas {
                 device_id: u64::MAX,
                 phase,
                 position_document: point,
-                pressure: 1.,
+                pressure,
                 tilt: None,
                 twist_radians: None,
                 tangential_pressure: None,
@@ -645,7 +836,7 @@ fn render_worker(
             continue;
         }
         if mailbox.hidden.load(Ordering::Acquire) {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             if presenter.capture_if_requested(ink, mailbox, &device, &queue, &mut canvas) {
                 continue;
             }
@@ -666,7 +857,7 @@ fn render_worker(
         }
         #[cfg(target_os = "linux")]
         presenter.show(ink, display, scale)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         presenter.show(ink, mailbox, &device, &queue, &display, scale)?;
     }
     canvas.suspend();

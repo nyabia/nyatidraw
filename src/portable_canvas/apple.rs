@@ -1,8 +1,13 @@
 use super::Placement;
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSView;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+#[cfg(target_os = "ios")]
+use objc2_quartz_core::CALayer;
 use objc2_quartz_core::{CAMetalLayer, CATransaction};
+#[cfg(target_os = "ios")]
+use objc2_ui_kit::UIView;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 pub(super) struct Child(Retained<CAMetalLayer>);
@@ -13,15 +18,29 @@ impl Child {
         instance: &wgpu::Instance,
     ) -> Result<(Self, wgpu::Surface<'static>), String> {
         let handle = HasWindowHandle::window_handle(window).map_err(|e| e.to_string())?;
-        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-            return Err("캔버스에 연결할 macOS 창이 없습니다.".into());
+        let raw = handle.as_raw();
+        #[cfg(target_os = "macos")]
+        let parent = {
+            let RawWindowHandle::AppKit(appkit) = raw else {
+                return Err("캔버스에 연결할 macOS 창이 없습니다.".into());
+            };
+            // GPUI creates and places this child on the main thread while the NSView is alive.
+            let view = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+            if view.layer().is_none() {
+                view.setWantsLayer(true);
+            }
+            view.layer()
+                .ok_or("macOS 창의 레이어가 없습니다.".to_owned())?
         };
-        // GPUI creates and places this child on the main thread while the NSView is alive.
-        let view = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
-        if view.layer().is_none() {
-            view.setWantsLayer(true);
-        }
-        let parent = view.layer().ok_or("macOS 창의 레이어가 없습니다.")?;
+        #[cfg(target_os = "ios")]
+        let parent: Retained<CALayer> = {
+            let RawWindowHandle::UiKit(uikit) = raw else {
+                return Err("캔버스에 연결할 iOS 창이 없습니다.".into());
+            };
+            // GPUI creates and places this child on the main thread while the UIView is alive.
+            let view = unsafe { uikit.ui_view.cast::<UIView>().as_ref() };
+            view.layer()
+        };
         let child = Self(CAMetalLayer::new());
         child.0.setHidden(true);
         parent.addSublayer(&child.0);
@@ -35,11 +54,18 @@ impl Child {
     }
 
     pub(super) fn position(&self, placement: Placement) {
-        let Some(parent) = self.0.superlayer() else {
-            return;
+        #[cfg(target_os = "macos")]
+        let parent = match self.0.superlayer() {
+            Some(parent) => parent,
+            None => return,
         };
+        #[cfg(target_os = "ios")]
+        if self.0.superlayer().is_none() {
+            return;
+        }
         let [x, y] = placement.origin.map(f64::from);
         let [width, height] = placement.size.map(f64::from);
+        #[cfg(target_os = "macos")]
         let y = if parent.isGeometryFlipped() {
             y
         } else {

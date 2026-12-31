@@ -106,7 +106,10 @@ enum ProjectAccess {
 
 fn lock_backend(file: File, access: ProjectAccess) -> Result<Arc<FileBackend>, TryLockError> {
     // Take the same nonblocking lock as older editors before redb can wait on
-    // a Windows query byte inside another editor's whole-file lock.
+    // a Windows query byte inside another editor's whole-file lock. Apple's
+    // flock and open file description locks share one conflict namespace, so
+    // taking std's lock would block redb's own range lock on the same file.
+    #[cfg(not(target_vendor = "apple"))]
     match access {
         ProjectAccess::Reader => file.try_lock_shared()?,
         ProjectAccess::Writer => file.try_lock()?,
@@ -115,7 +118,8 @@ fn lock_backend(file: File, access: ProjectAccess) -> Result<Arc<FileBackend>, T
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     {
         use std::ops::Bound::Unbounded;
-        // flock and redb 5's open file description locks are independent.
+        // Linux keeps flock and open file description locks independent;
+        // taking redb's range lock covers both there and on Apple.
         let acquired = match access {
             ProjectAccess::Reader => backend.try_lock_shared_range(Unbounded, Unbounded),
             ProjectAccess::Writer => backend.try_lock_range(Unbounded, Unbounded),

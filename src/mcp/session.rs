@@ -67,6 +67,8 @@ impl Endpoint {
         .map_err(|e| format!("GPU unavailable: {e}"))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("NyatiDraw MCP"),
+            #[cfg(target_os = "ios")]
+            required_limits: adapter.limits(),
             ..Default::default()
         }))
         .map_err(|e| format!("GPU unavailable: {e}"))?;

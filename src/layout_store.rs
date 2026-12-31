@@ -341,7 +341,7 @@ pub(crate) fn application_data() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn application_data() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join("Library/Application Support"))
 }

@@ -29,7 +29,7 @@ nyatidraw-tiles.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
 
-[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "ios"))'.dependencies]
 async-channel.workspace = true
 gpui-kit.workspace = true
 nyatidraw-editor-gpui.workspace = true
@@ -37,6 +37,8 @@ nyatidraw-editor-ui.workspace = true
 nyatidraw-input-platform.workspace = true
 raw-window-handle.workspace = true
 image.workspace = true
+
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
 rfd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -48,6 +50,14 @@ objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSView", "NSResponder", "objc2-quartz-core", "std"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["CFCGTypes", "std"] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "std"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["runtime_shaders"] }
+objc2 = "=0.6.5"
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["CFCGTypes", "std"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSSet", "NSObject", "NSString", "NSURL"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "std"] }
+objc2-ui-kit = { version = "=0.3.2", default-features = false, features = ["std", "objc2-quartz-core", "objc2-core-foundation", "UIResponder", "UIView", "UIApplication", "UIScene", "UIWindow", "UIWindowScene", "UIViewController", "UIDocumentPickerViewController"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.192"
@@ -88,6 +98,7 @@ embed-resource = "=3.0.12"
 [workspace]
 resolver = "3"
 default-members = ["."]
+exclude = ["vendor/gpui", "vendor/gpui-macros", "vendor/gpui-pre-macros", "vendor/gpui_platform_ios", "vendor/wgpu-hal"]
 members = [
     ".",
     "web/editor",
@@ -158,6 +169,26 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "=0.4.80"
 windows = "=0.101.0"
 zstd = { version = "=0.14.5", default-features = false }
+
+# Keep debug checks, but avoid unoptimized GPUI layout frames exhausting
+# the iPad main thread stack during the initial dock/layer render.
+[profile.ipad]
+inherits = "dev"
+
+[profile.ipad.package."nyatidraw"]
+opt-level = 1
+
+[profile.ipad.package."nyatidraw-editor-gpui"]
+opt-level = 1
+
+[profile.ipad.package."gpui"]
+opt-level = 1
+
+[profile.ipad.package."gpui-component"]
+opt-level = 1
+
+[profile.ipad.package."gpui_platform_ios"]
+opt-level = 1
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

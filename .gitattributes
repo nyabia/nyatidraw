@@ -1,0 +1,2 @@
+ios/*.sh text eol=lf
+ios/vendor-patches/*.patch text eol=lf whitespace=-blank-at-eol

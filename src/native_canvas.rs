@@ -624,6 +624,11 @@ fn absolute_activation_path(path: PathBuf) -> PathBuf {
 
 enum TransferOutcome {
     Copy(PathBuf),
+    #[cfg(any(target_os = "ios", all(test, feature = "save-probe")))]
+    Switch {
+        path: PathBuf,
+        new_canvas: Option<CanvasSpec>,
+    },
     Resume(Arc<LockedProjectFile>, Option<String>),
 }
 type SaveAsWorker = (
@@ -926,12 +931,16 @@ impl SharedGpuCanvas {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     drop(state); // Joins artwork, durable writer, and independent PNG work.
                     if live_ink.workspace_failed() || live_ink.project_save_pending() {
-                        Err("원본 프로젝트 저장에 실패해 다른 이름으로 저장을 중단했습니다".into())
+                        Err("원본 프로젝트를 저장하지 못해 파일 작업을 중단했습니다.".into())
                     } else {
                         match transfer {
                             crate::outlink::Transfer::SaveAs(path) => {
                                 crate::save_as::copy_closed_project(&source, &path)
                                     .map(|()| TransferOutcome::Copy(path))
+                            }
+                            #[cfg(any(target_os = "ios", all(test, feature = "save-probe")))]
+                            crate::outlink::Transfer::Switch { path, new_canvas } => {
+                                Ok(TransferOutcome::Switch { path, new_canvas })
                             }
                             crate::outlink::Transfer::Outlink(link) => {
                                 let (owner, warning) = link.host(
@@ -1021,23 +1030,37 @@ impl SharedGpuCanvas {
                 }
                 return;
             }
-            Ok(TransferOutcome::Copy(path)) => Ok(path),
+            Ok(TransferOutcome::Copy(path)) => Ok((
+                ProjectLocation::Explicit {
+                    path,
+                    bootstrap_png: None,
+                },
+                None::<String>,
+            )),
+            #[cfg(any(target_os = "ios", all(test, feature = "save-probe")))]
+            Ok(TransferOutcome::Switch { path, new_canvas }) => (|| {
+                let target = ProjectLocation::from_positional_path(path)
+                    .ok_or_else(|| "열 수 있는 파일은 .ntdr 또는 .png입니다.".to_owned())?;
+                let new_spec = new_canvas.map(|canvas| {
+                    format!(
+                        "{},{},{}",
+                        canvas.width_px, canvas.height_px, canvas.pixels_per_inch,
+                    )
+                });
+                Ok((target, new_spec))
+            })(),
             Err(error) => Err(error),
         };
-        let target = result.and_then(|path| {
-            let target = ProjectLocation::Explicit {
-                path,
-                bootstrap_png: None,
-            };
+        let target = result.and_then(|(target, new_spec)| {
             let open_copy = || {
-                let (drawing, file) = project_open::Drawing::acquire(&target, None)
+                let (drawing, file) = project_open::Drawing::acquire(&target, new_spec.as_deref())
                     .map_err(project_open::describe)?;
                 let canvas =
                     ActiveCanvas::with_drawing(device, queue, &self.live_ink, &target, drawing)?;
                 Ok::<_, String>((file, canvas))
             };
             let (file, canvas) = open_copy()
-                .map_err(|error| format!("저장한 복사본을 열지 못했습니다 (원본 유지): {error}"))?;
+                .map_err(|error| format!("문서를 열지 못했습니다 (원본 유지): {error}"))?;
             Ok((target, file, canvas))
         });
         let failure = if let Ok((target, file, canvas)) = target {
@@ -2550,6 +2573,28 @@ impl ActiveCanvas {
                                 y: f64::from(logical_y),
                             },
                             steps,
+                        );
+                    }
+                    ViewportCommand::ZoomByAt {
+                        factor_ppm,
+                        logical_x,
+                        logical_y,
+                    } => {
+                        if factor_ppm == 0 {
+                            return Err(CommandRejectReason::InvalidViewport);
+                        }
+                        self.view.ensure_initialized(
+                            width,
+                            height,
+                            scale,
+                            [self.canvas_spec.width_px, self.canvas_spec.height_px],
+                        );
+                        self.view.zoom_by_at(
+                            Point {
+                                x: f64::from(logical_x),
+                                y: f64::from(logical_y),
+                            },
+                            f64::from(factor_ppm) / 1_000_000.0,
                         );
                     }
                     ViewportCommand::RotateQuarterSteps(_)
@@ -4270,6 +4315,17 @@ impl RendererView {
     fn zoom_at(&mut self, focus: Point, steps: i8) {
         let next_zoom = (self.zoom * 1.25_f64.powi(i32::from(steps)))
             .clamp(ViewportTransform::MIN_ZOOM, ViewportTransform::MAX_ZOOM);
+        self.change_at(
+            focus,
+            next_zoom,
+            self.rotation_radians,
+            self.mirrored_horizontal,
+        );
+    }
+
+    fn zoom_by_at(&mut self, focus: Point, factor: f64) {
+        let next_zoom =
+            (self.zoom * factor).clamp(ViewportTransform::MIN_ZOOM, ViewportTransform::MAX_ZOOM);
         self.change_at(
             focus,
             next_zoom,
@@ -7821,6 +7877,30 @@ pub(crate) fn system_timestamp_ns() -> u64 {
 mod tests {
     use super::*;
     use nyatidraw_tiles::TILE_EDGE;
+
+    #[test]
+    fn continuous_zoom_by_at_preserves_anchor_and_clamps_limits() {
+        // Product risk: pinch zoom must keep the artwork point under the
+        // gesture centroid fixed and must not leave the valid viewport range.
+        let focus = Point { x: 140.0, y: 95.0 };
+        let mut view = RendererView {
+            pan: Point { x: 30.0, y: -20.0 },
+            zoom: 1.25,
+            rotation_radians: 0.25,
+            mirrored_horizontal: true,
+            initialized: true,
+        };
+        let anchor = view.mapping().logical_to_document(focus).unwrap();
+        view.zoom_by_at(focus, 1.6);
+        assert!((view.zoom - 2.0).abs() < 1e-12);
+        let anchored = view.mapping().logical_to_document(focus).unwrap();
+        assert!((anchored.x - anchor.x).abs() < 1e-9);
+        assert!((anchored.y - anchor.y).abs() < 1e-9);
+        view.zoom_by_at(focus, 1_000.0);
+        assert_eq!(view.zoom, ViewportTransform::MAX_ZOOM);
+        view.zoom_by_at(focus, 1e-9);
+        assert_eq!(view.zoom, ViewportTransform::MIN_ZOOM);
+    }
 
     #[test]
     fn flipped_pen_eraser_snapshot_preserves_the_next_painted_stroke() {

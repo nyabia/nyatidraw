@@ -308,6 +308,50 @@ impl LivePressureMapper {
     }
 }
 
+const NEUTRAL_TOUCH_PRESSURE: f32 = 1.0;
+
+/// Resolves a touch's optional normalized pen force into effective pressure.
+///
+/// `Some` identifies a pen contact; `None` is a finger or other touch without
+/// stylus force and keeps the neutral full pressure used by mouse input.
+/// Pen moves and releases that report zero reuse the last nonzero force.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TouchPressureMapper {
+    last_pen_force: Option<f32>,
+    presets: LivePressureMapper,
+}
+
+impl TouchPressureMapper {
+    #[must_use]
+    pub fn process(
+        &mut self,
+        phase: PointerPhase,
+        force: Option<f32>,
+        selected: PressurePreset,
+    ) -> f32 {
+        let reported = force.map(|pressure| pressure.clamp(0.0, 1.0));
+        if phase == PointerPhase::Begin {
+            self.last_pen_force = reported;
+        } else if let Some(pressure) = reported
+            && (pressure > 0.0 || self.last_pen_force.is_none())
+        {
+            self.last_pen_force = Some(pressure);
+        }
+
+        let is_pen = self.last_pen_force.is_some();
+        let pressure = match (is_pen, reported) {
+            (true, Some(pressure)) if pressure > 0.0 || phase == PointerPhase::Begin => pressure,
+            (true, _) => self.last_pen_force.unwrap_or(0.0),
+            (false, _) => NEUTRAL_TOUCH_PRESSURE,
+        };
+        let effective = self.presets.process(phase, pressure, is_pen, selected);
+        if matches!(phase, PointerPhase::End | PointerPhase::Cancel) {
+            self.last_pen_force = None;
+        }
+        effective
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PenButtons(pub u32);
 
@@ -384,6 +428,60 @@ mod tests {
         assert_eq!(
             mapper.process(PointerPhase::Begin, 0.5, true, PressurePreset::Softer),
             PressurePreset::Softer.map(0.5)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn touch_pressure_tracks_pen_force_and_keeps_finger_neutral() {
+        let mut mapper = TouchPressureMapper::default();
+        let mut selected = PressurePreset::Softer;
+
+        // A zero-force pen contact is valid input, not hover.
+        assert_eq!(
+            mapper.process(PointerPhase::Begin, Some(0.0), selected),
+            0.0
+        );
+        assert_eq!(
+            mapper.process(PointerPhase::Move, Some(0.5), selected),
+            PressurePreset::Softer.map(0.5)
+        );
+        selected = PressurePreset::Linear;
+        assert_eq!(
+            mapper.process(PointerPhase::Move, Some(0.0), selected),
+            PressurePreset::Softer.map(0.5)
+        );
+        assert_eq!(
+            mapper.process(PointerPhase::End, Some(0.0), selected),
+            PressurePreset::Softer.map(0.5)
+        );
+
+        // Non-pen touch keeps the full-pressure neutral value and never maps a preset.
+        assert_eq!(
+            mapper.process(PointerPhase::Begin, None, PressurePreset::Softer),
+            1.0
+        );
+        assert_eq!(
+            mapper.process(PointerPhase::Move, None, PressurePreset::Softer),
+            1.0
+        );
+        assert_eq!(
+            mapper.process(PointerPhase::End, None, PressurePreset::Softer),
+            1.0
+        );
+
+        // Cancelling clears the pen stroke so the next contact starts fresh.
+        assert_eq!(
+            mapper.process(PointerPhase::Begin, Some(0.4), PressurePreset::Linear),
+            PressurePreset::Linear.map(0.4)
+        );
+        assert_eq!(
+            mapper.process(PointerPhase::Cancel, Some(0.0), PressurePreset::Linear),
+            PressurePreset::Linear.map(0.4)
+        );
+        assert_eq!(
+            mapper.process(PointerPhase::Begin, Some(1.0), PressurePreset::Softer),
+            PressurePreset::Softer.map(1.0)
         );
     }
 

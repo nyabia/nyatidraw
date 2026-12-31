@@ -7,6 +7,8 @@ use crate::{
     texture_presenter::{Backdrop, BackdropRequest, CanvasFrame, TexturePresenter},
 };
 use gpui_kit::{App, IntoElement, Styled, Window, canvas};
+#[cfg(target_os = "ios")]
+use gpui_kit::{HitboxBehavior, PinchEvent, TouchDragEvent, TouchPhase};
 use nyatidraw_input::ViewportTransform;
 use std::{
     cell::RefCell,
@@ -115,9 +117,12 @@ impl Target {
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .map_err(|e| e.to_string())?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            #[cfg(target_os = "ios")]
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .map_err(|e| e.to_string())?;
         let output = Output::new(&adapter, &device, surface, mailbox)?;
         Ok((
             Graphics {
@@ -165,10 +170,17 @@ impl DesktopCanvasHandle {
 }
 
 pub(super) fn element(draw: DesktopCanvasHandle) -> impl IntoElement {
+    #[cfg(target_os = "ios")]
+    let touch = draw.0.clone();
     canvas(
         move |bounds, window, cx| {
             let state = &draw.0;
             state.frame(bounds, window);
+            #[cfg(target_os = "ios")]
+            state
+                .touch
+                .hitbox
+                .replace(Some(window.insert_hitbox(bounds, HitboxBehavior::Normal)));
             let mut backdrop = state.output.backdrop.borrow_mut();
             if state.visible.get() {
                 backdrop.clear(window, cx);
@@ -177,9 +189,104 @@ pub(super) fn element(draw: DesktopCanvasHandle) -> impl IntoElement {
                 backdrop.prepaint(bounds, &draw, &state.ink, window, cx)
             }
         },
-        backdrop::paint,
+        move |bounds, frame, window, cx| {
+            #[cfg(target_os = "ios")]
+            register_touch(&touch, window);
+            backdrop::paint(bounds, frame, window, cx)
+        },
     )
     .size_full()
+}
+
+#[cfg(target_os = "ios")]
+fn register_touch(touch: &std::rc::Rc<super::Canvas>, window: &mut Window) {
+    let canvas = touch.clone();
+    let pinching = touch.clone();
+    window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+        if !phase.bubble() {
+            return;
+        }
+        match event.phase {
+            TouchPhase::Started => {
+                if window.default_prevented() || canvas.input_blocked.get() || !canvas.visible.get()
+                {
+                    return;
+                }
+                let started_on_canvas = canvas
+                    .touch
+                    .hitbox
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|hitbox| hitbox.is_hovered_at(event.start_position, window));
+                if !started_on_canvas {
+                    return;
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                canvas.touch.active.set(true);
+                canvas.start_touch(event.position, event.force);
+            }
+            TouchPhase::Moved => {
+                if !canvas.touch.active.get() {
+                    return;
+                }
+                cx.stop_propagation();
+                canvas.move_touch(event.position, event.force);
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if !canvas.touch.active.replace(false) {
+                    return;
+                }
+                cx.stop_propagation();
+                canvas.end_touch(
+                    event.position,
+                    event.phase == TouchPhase::Cancelled,
+                    event.force,
+                );
+            }
+        }
+    });
+    window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+        if !phase.bubble() {
+            return;
+        }
+        match event.phase {
+            TouchPhase::Started => {
+                if window.default_prevented()
+                    || pinching.input_blocked.get()
+                    || !pinching.visible.get()
+                {
+                    return;
+                }
+                let started_on_canvas = pinching
+                    .touch
+                    .hitbox
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|hitbox| hitbox.is_hovered_at(event.position, window));
+                if !started_on_canvas {
+                    return;
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                pinching.start_pinch(event.position);
+            }
+            TouchPhase::Moved => {
+                if !pinching.pinch_active() {
+                    return;
+                }
+                cx.stop_propagation();
+                pinching.move_pinch(event.position, event.delta);
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if !pinching.pinch_active() {
+                    return;
+                }
+                cx.stop_propagation();
+                pinching.end_pinch();
+            }
+        }
+    });
 }
 
 pub(super) struct Output {

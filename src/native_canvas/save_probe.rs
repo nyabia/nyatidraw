@@ -531,7 +531,12 @@ fn retry_and_copy_preserve_failed_strokes_and_new_pending_edits() {
         return;
     }
     let (device, queue, _) = open_gpu();
-    for closing in [false, true] {
+    let new_canvas = CanvasSpec {
+        width_px: 384,
+        height_px: 256,
+        ..CanvasSpec::DEFAULT
+    };
+    for (closing, switch) in [(false, false), (true, false), (false, true)] {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("recovery.ntdr");
         let copy = scratch.path().join("copy.ntdr");
@@ -556,8 +561,12 @@ fn retry_and_copy_preserve_failed_strokes_and_new_pending_edits() {
         stroke(canvas, &ink, 1, Duration::ZERO, false);
         let second = format!("{:032x}", canvas.committed_tiles.root().id.0);
         assert!(ink.project_save_pending());
-        ink.queue_transfer(crate::outlink::Transfer::SaveAs(copy.clone()))
-            .unwrap();
+        if switch {
+            std::fs::File::create_new(&copy).unwrap();
+            ink.queue_switch(copy.clone(), Some(new_canvas)).unwrap();
+        } else {
+            ink.queue_save_as(copy.clone()).unwrap();
+        }
         shared
             .save_as(
                 &device,
@@ -573,12 +582,20 @@ fn retry_and_copy_preserve_failed_strokes_and_new_pending_edits() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(shared.project_location.path(), copy);
+        assert_eq!(
+            shared.project_location.path().canonicalize().unwrap(),
+            copy.canonicalize().unwrap()
+        );
         assert!(!ink.project_save_pending() && !ink.workspace_failed());
         drop(shared);
         let roots = [first, second];
-        for saved in [&path, &copy] {
-            verify_in_new_process(saved, &roots, &roots[1], &roots[1], "save");
+        verify_in_new_process(&path, &roots, &roots[1], &roots[1], "save");
+        if switch {
+            let fresh = ProjectDb::open(&copy).unwrap();
+            assert_eq!(fresh.load_canvas_spec().unwrap(), new_canvas);
+            assert!(fresh.load_reopened().unwrap().is_none());
+        } else {
+            verify_in_new_process(&copy, &roots, &roots[1], &roots[1], "save");
         }
     }
 }

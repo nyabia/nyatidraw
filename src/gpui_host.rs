@@ -2,10 +2,21 @@
 pub(crate) mod backdrop;
 mod close;
 
+#[cfg(target_os = "ios")]
+use objc2::runtime::NSObjectProtocol;
+#[cfg(target_os = "ios")]
+use objc2::{DefinedClass as _, MainThreadOnly as _};
+#[cfg(target_os = "ios")]
+use objc2_foundation::NSObject;
+#[cfg(target_os = "ios")]
+use objc2_ui_kit::UIDocumentPickerDelegate;
+#[cfg(not(target_os = "ios"))]
+use std::path::Path;
+#[cfg(not(target_os = "ios"))]
+use std::process::{Command, Stdio};
 use std::{
     cell::{Cell, RefCell},
-    path::Path,
-    process::{Command, Stdio},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
 };
@@ -43,17 +54,35 @@ use crate::{
 pub(crate) const NEW_CANVAS_SPEC_ENV: &str = "NAYATI_NEW_CANVAS_SPEC";
 
 pub(crate) fn launch() -> Result<(), String> {
+    #[cfg(all(target_os = "ios", debug_assertions))]
+    eprintln!("nyati-diag launch-enter");
     let error = Rc::new(RefCell::new(None));
     let launch_error = error.clone();
-    gpui_kit::application().run(move |cx| {
+    #[cfg(target_os = "ios")]
+    let app = gpui_platform::application();
+    #[cfg(not(target_os = "ios"))]
+    let app = gpui_kit::application();
+    app.run(move |cx| {
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag callback-enter");
         gpui_kit::init(cx);
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag kit-init-done");
         #[cfg(not(target_os = "linux"))]
         nyatidraw_editor_gpui::install_overlay_surfaces(cx);
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag overlays-done");
         let live_ink = LiveInkBridge::with_capacity(512, LayerId(1));
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag live-ink-done");
         crate::mcp::start_visible_session(&live_ink);
         #[cfg(windows)]
         crate::updates::initialize(live_ink.clone());
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag mcp-done");
         let legacy_heights = live_ink.enable_layout_persistence();
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag layout-done");
         let display_id = pointer_display(cx);
         let options = WindowOptions {
             display_id,
@@ -69,8 +98,14 @@ pub(crate) fn launch() -> Result<(), String> {
             ..Default::default()
         };
         let startup_error = launch_error.clone();
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag before-open-window");
         let opened = cx.open_window(options, move |window, cx| {
+            #[cfg(all(target_os = "ios", debug_assertions))]
+            eprintln!("nyati-diag window-build-enter");
             let host = DesktopHost::new(window, cx, live_ink, legacy_heights);
+            #[cfg(all(target_os = "ios", debug_assertions))]
+            eprintln!("nyati-diag host-new-done ok={}", host.is_ok());
             let content: gpui_kit::AnyView = match host {
                 Ok(host) => Rc::new(host).start(window, cx).into(),
                 Err(reason) => {
@@ -80,6 +115,8 @@ pub(crate) fn launch() -> Result<(), String> {
             };
             cx.new(|cx| gpui_kit::base::Root::new(content, window, cx))
         });
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag open-window-returned");
         cx.spawn(async move |cx| {
             if let Err(error) = opened.await {
                 launch_error
@@ -150,6 +187,7 @@ struct DesktopHost {
     backdrop: Rc<RefCell<backdrop::Backdrop>>,
     link: RefCell<Option<Arc<crate::outlink::Link>>>,
     close: RefCell<Option<close::CloseScreen>>,
+    #[cfg(not(target_os = "ios"))]
     dialog: rfd::AsyncFileDialog,
     dialog_open: Rc<Cell<bool>>,
     app: AsyncApp,
@@ -193,6 +231,7 @@ impl DesktopHost {
             #[cfg(windows)]
             backdrop: Rc::default(),
             close: RefCell::default(),
+            #[cfg(not(target_os = "ios"))]
             dialog: rfd::AsyncFileDialog::new().set_parent(window),
             dialog_open: Rc::default(),
             app: cx.to_async(),
@@ -221,7 +260,11 @@ impl DesktopHost {
         self.canvas.start_render_worker();
         #[cfg(unix)]
         self.canvas.install_close_handler(window, cx);
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag start-before-println");
         println!("desktop-shell event=gpui-editor-ready");
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        eprintln!("nyati-diag start-after-println");
         editor
     }
 
@@ -273,102 +316,152 @@ impl DesktopHost {
             return Err("파일 선택 창이 열려 있습니다.".into());
         }
         let busy = self.dialog_open.clone();
-        let dialog = self.dialog.clone();
         let canvas = self.canvas.clone();
         let ink = self.ink.clone();
         let epoch = ink.project_epoch();
+        #[cfg(not(target_os = "ios"))]
+        let dialog = self.dialog.clone();
+        #[cfg(target_os = "ios")]
+        let picked = match ios_select_path(action) {
+            Ok(selection) => selection,
+            Err(reason) => {
+                busy.set(false);
+                return Err(reason);
+            }
+        };
         self.app
             .spawn(async move |cx| {
-                let file = select_path(dialog, action).await;
-                let result = async {
-                    let Some(file) = file else {
-                        return Ok(());
-                    };
-                    let mut path = file.path().to_owned();
-                    if ink.is_closing()
-                        || (action != FileAction::Open && epoch != ink.project_epoch())
-                    {
-                        return Err("그림이 바뀌어 파일 작업을 취소했습니다.".to_owned());
-                    }
-                    match action {
-                        FileAction::Open => launch_drawing(&path, None),
-                        FileAction::SaveAs => {
-                            if path.extension().is_none() {
-                                path.set_extension("ntdr");
+                #[cfg(target_os = "ios")]
+                let file = match picked {
+                    IosSelection::Ready(path) => path,
+                    IosSelection::Picker(receiver) => match receiver.recv().await {
+                        Ok(path) if action == FileAction::Open => {
+                            match path.map(ios_stage_picked_document).transpose() {
+                                Ok(path) => path,
+                                Err(error) => {
+                                    ink.publish_activation_notice(error);
+                                    busy.set(false);
+                                    return;
+                                }
                             }
-                            if !path
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("ntdr"))
-                                || path.exists()
-                                || path.with_extension("png").exists()
-                            {
-                                return Err("새 .ntdr 파일 이름을 선택해주세요.".into());
-                            }
-                            canvas.save_as(path)
                         }
-                        FileAction::ExportPng | FileAction::ExportSizedPng(_) => {
-                            if path.extension().is_none() {
-                                path.set_extension("png");
-                            }
-                            crate::scaled_export::validate_target(&path)?;
-                            let dimensions = ink.protocol_snapshot().0.canvas;
-                            let size = if let FileAction::ExportSizedPng(size) = action {
-                                size
-                            } else {
-                                [dimensions.width_px, dimensions.height_px]
-                            };
-                            send(
-                                &ink,
-                                EditorCommand::Project(ProjectCommand::ExportScaledPng {
-                                    path,
-                                    size,
-                                    project_epoch: epoch,
-                                }),
-                            )
+                        Ok(path) => path,
+                        Err(_) => {
+                            ink.publish_activation_notice("문서 선택 창을 닫지 못했습니다.".into());
+                            busy.set(false);
+                            return;
                         }
-                        FileAction::ExportSpriteSheet => {
-                            let directory = path.with_extension("frames");
-                            crate::sprite_export::validate_target(&directory)?;
-                            send(
-                                &ink,
-                                EditorCommand::Project(ProjectCommand::ExportSpriteSheet {
-                                    directory,
-                                    columns: None,
-                                    project_epoch: epoch,
-                                }),
-                            )
-                        }
-                        FileAction::ImportLayer => {
-                            let import = cx
-                                .background_executor()
-                                .spawn(
-                                    async move { crate::image_import::decode_import(&path, epoch) },
-                                )
-                                .await?;
-                            if epoch != ink.project_epoch() || ink.is_closing() {
-                                return Err("그림이 바뀌어 이미지 가져오기를 취소했습니다.".into());
-                            }
-                            send(
-                                &ink,
-                                EditorCommand::Edit(EditCommand::FreeTransform(
-                                    TransformCommand::ImportRaster(import),
-                                )),
-                            )
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-                .await;
+                    },
+                };
+                #[cfg(not(target_os = "ios"))]
+                let file = select_path(dialog, action)
+                    .await
+                    .map(|file| file.path().to_owned());
+                finish_file_action(cx, action, file, canvas, ink, epoch).await;
                 busy.set(false);
-                if let Err(reason) = result {
-                    ink.publish_activation_notice(reason);
-                }
             })
             .detach();
         Ok(())
     }
 }
 
+async fn finish_file_action(
+    cx: &AsyncApp,
+    action: FileAction,
+    file: Option<PathBuf>,
+    canvas: DesktopCanvasHandle,
+    ink: LiveInkBridge,
+    epoch: u64,
+) {
+    let result = async {
+        let Some(mut path) = file else {
+            return Ok(());
+        };
+        if ink.is_closing() || (action != FileAction::Open && epoch != ink.project_epoch()) {
+            return Err("그림이 바뀌어 파일 작업을 취소했습니다.".to_owned());
+        }
+        match action {
+            FileAction::Open => {
+                #[cfg(target_os = "ios")]
+                {
+                    canvas.switch_project(path, None)
+                }
+                #[cfg(not(target_os = "ios"))]
+                {
+                    launch_drawing(&path, None)
+                }
+            }
+            FileAction::SaveAs => {
+                if path.extension().is_none() {
+                    path.set_extension("ntdr");
+                }
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ntdr"))
+                    || path.exists()
+                    || path.with_extension("png").exists()
+                {
+                    return Err("새 .ntdr 파일 이름을 선택해주세요.".into());
+                }
+                canvas.save_as(path)
+            }
+            FileAction::ExportPng | FileAction::ExportSizedPng(_) => {
+                if path.extension().is_none() {
+                    path.set_extension("png");
+                }
+                crate::scaled_export::validate_target(&path)?;
+                let dimensions = ink.protocol_snapshot().0.canvas;
+                let size = if let FileAction::ExportSizedPng(size) = action {
+                    size
+                } else {
+                    [dimensions.width_px, dimensions.height_px]
+                };
+                send(
+                    &ink,
+                    EditorCommand::Project(ProjectCommand::ExportScaledPng {
+                        path,
+                        size,
+                        project_epoch: epoch,
+                    }),
+                )
+            }
+            FileAction::ExportSpriteSheet => {
+                let directory = path.with_extension("frames");
+                crate::sprite_export::validate_target(&directory)?;
+                send(
+                    &ink,
+                    EditorCommand::Project(ProjectCommand::ExportSpriteSheet {
+                        directory,
+                        columns: None,
+                        project_epoch: epoch,
+                    }),
+                )
+            }
+            FileAction::ImportLayer => {
+                let import = cx
+                    .background_executor()
+                    .spawn(async move { crate::image_import::decode_import(&path, epoch) })
+                    .await?;
+                if epoch != ink.project_epoch() || ink.is_closing() {
+                    return Err("그림이 바뀌어 이미지 가져오기를 취소했습니다.".into());
+                }
+                send(
+                    &ink,
+                    EditorCommand::Edit(EditCommand::FreeTransform(
+                        TransformCommand::ImportRaster(import),
+                    )),
+                )
+            }
+            _ => unreachable!(),
+        }
+    }
+    .await;
+    if let Err(reason) = result {
+        ink.publish_activation_notice(reason);
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
 fn launch_drawing(path: &Path, new_canvas: Option<CanvasSpec>) -> Result<(), String> {
     let executable = std::env::current_exe()
         .map_err(|error| format!("NyatiDraw 실행 파일을 찾지 못했습니다: {error}"))?;
@@ -397,7 +490,7 @@ fn launch_drawing(path: &Path, new_canvas: Option<CanvasSpec>) -> Result<(), Str
         .map_err(|error| format!("새 창에서 {} 열기 실패: {error}", path.display()))
 }
 
-fn new_drawing(canvas: CanvasSpec) -> Result<(), String> {
+fn reserve_new_drawing(canvas: CanvasSpec) -> Result<PathBuf, String> {
     let pixels = u64::from(canvas.width_px) * u64::from(canvas.height_px);
     let edge_limit = wgpu::Limits::default().max_texture_dimension_2d;
     if canvas.validate().is_err()
@@ -407,10 +500,210 @@ fn new_drawing(canvas: CanvasSpec) -> Result<(), String> {
     {
         return Err("새 그림 크기가 출력 한도를 넘거나 잘못되었습니다.".into());
     }
-    let path = crate::sketchbook::reserve_new_drawing()?;
-    launch_drawing(&path, Some(canvas))
+    crate::sketchbook::reserve_new_drawing()
 }
 
+#[cfg(target_os = "ios")]
+enum IosSelection {
+    Ready(Option<PathBuf>),
+    Picker(async_channel::Receiver<Option<PathBuf>>),
+}
+
+#[cfg(target_os = "ios")]
+struct DocumentPickerDelegateIvars {
+    callback: RefCell<Option<async_channel::Sender<Option<PathBuf>>>>,
+}
+
+#[cfg(target_os = "ios")]
+objc2::define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[name = "NyatiDocumentPickerDelegate"]
+    #[ivars = DocumentPickerDelegateIvars]
+    struct DocumentPickerDelegate;
+
+    unsafe impl NSObjectProtocol for DocumentPickerDelegate {}
+    unsafe impl UIDocumentPickerDelegate for DocumentPickerDelegate {}
+
+    impl DocumentPickerDelegate {
+        #[unsafe(method(documentPicker:didPickDocumentsAtURLs:))]
+        fn did_pick_documents(
+            &self,
+            _picker: &objc2_ui_kit::UIDocumentPickerViewController,
+            urls: &objc2_foundation::NSArray<objc2_foundation::NSURL>,
+        ) {
+            let path = urls
+                .firstObject()
+                .and_then(|url| url.path())
+                .map(|path| PathBuf::from(path.to_string()));
+            self.finish(path);
+        }
+
+        #[unsafe(method(documentPickerWasCancelled:))]
+        fn was_cancelled(&self, _picker: &objc2_ui_kit::UIDocumentPickerViewController) {
+            self.finish(None);
+        }
+    }
+);
+
+#[cfg(target_os = "ios")]
+impl DocumentPickerDelegate {
+    fn new(
+        main_thread: objc2::MainThreadMarker,
+        callback: async_channel::Sender<Option<PathBuf>>,
+    ) -> objc2::rc::Retained<Self> {
+        let this = Self::alloc(main_thread).set_ivars(DocumentPickerDelegateIvars {
+            callback: RefCell::new(Some(callback)),
+        });
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+
+    fn finish(&self, path: Option<PathBuf>) {
+        if let Some(callback) = self.ivars().callback.borrow_mut().take() {
+            let _ = callback.try_send(path);
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+thread_local! {
+    static IOS_DOCUMENT_PICKER_DELEGATE: RefCell<Option<objc2::rc::Retained<DocumentPickerDelegate>>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "ios")]
+fn ios_present_document_picker() -> Result<async_channel::Receiver<Option<PathBuf>>, String> {
+    use objc2::MainThreadMarker;
+    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2_foundation::{NSArray, NSString};
+    #[allow(deprecated)]
+    use objc2_ui_kit::UIDocumentPickerMode;
+    use objc2_ui_kit::{
+        UIApplication, UIDocumentPickerViewController, UIViewController, UIWindowScene,
+    };
+
+    let main_thread =
+        MainThreadMarker::new().ok_or("문서 선택 창은 메인 스레드에서 열어야 합니다.")?;
+    let application = UIApplication::sharedApplication(main_thread);
+    let mut root_controller: Option<objc2::rc::Retained<UIViewController>> = None;
+    for scene in application.connectedScenes().iter() {
+        let Some(scene) = scene.downcast_ref::<UIWindowScene>() else {
+            continue;
+        };
+        if let Some(window) = scene.keyWindow().or_else(|| scene.windows().firstObject())
+            && let Some(root) = window.rootViewController()
+        {
+            root_controller = Some(root);
+            break;
+        }
+    }
+    #[allow(deprecated)]
+    if root_controller.is_none() {
+        root_controller = application
+            .keyWindow()
+            .and_then(|window| window.rootViewController());
+    }
+    let root = root_controller.ok_or("문서 선택 창을 표시할 화면을 찾지 못했습니다.")?;
+
+    let (sender, receiver) = async_channel::bounded(1);
+    let delegate = DocumentPickerDelegate::new(main_thread, sender);
+    #[allow(deprecated)]
+    let picker = UIDocumentPickerViewController::initWithDocumentTypes_inMode(
+        UIDocumentPickerViewController::alloc(main_thread),
+        &NSArray::from_slice(&[&*NSString::from_str("public.data")]),
+        UIDocumentPickerMode::Import,
+    );
+    picker.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    IOS_DOCUMENT_PICKER_DELEGATE.with(|slot| {
+        *slot.borrow_mut() = Some(delegate);
+    });
+    unsafe {
+        let _: () = objc2::msg_send![
+            &*root,
+            presentViewController: &*picker,
+            animated: true,
+            completion: Option::<&AnyObject>::None
+        ];
+    }
+    Ok(receiver)
+}
+
+#[cfg(target_os = "ios")]
+fn ios_stage_picked_document(path: PathBuf) -> Result<PathBuf, String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(extension.as_deref(), Some("ntdr" | "png")) {
+        return Ok(path);
+    }
+    let home = std::env::home_dir().ok_or_else(|| "앱 문서 폴더를 찾지 못했습니다.".to_owned())?;
+    let directory = home.join("Documents").join("NyatiDraw");
+    std::fs::create_dir_all(&directory).map_err(|error| format!("앱 문서 폴더: {error}"))?;
+    if let (Ok(parent), Ok(staged)) = (
+        std::fs::canonicalize(path.parent().unwrap_or_else(|| std::path::Path::new(""))),
+        std::fs::canonicalize(&directory),
+    ) && parent == staged
+    {
+        return Ok(path);
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| "선택한 파일 이름을 읽지 못했습니다.".to_owned())?;
+    let extension = extension.as_deref().unwrap_or_default();
+    let target = (1..=100_000)
+        .map(|index| {
+            let suffix = if index == 1 {
+                String::new()
+            } else {
+                format!(" {index}")
+            };
+            directory.join(format!("{stem}{suffix}.{extension}"))
+        })
+        .find(|target| !target.exists() && !target.with_extension("png").exists())
+        .ok_or_else(|| "가져올 파일 이름을 만들지 못했습니다.".to_owned())?;
+    std::fs::copy(&path, &target)
+        .map_err(|error| format!("문서를 복사하지 못했습니다: {error}"))?;
+    Ok(target)
+}
+
+#[cfg(target_os = "ios")]
+fn ios_select_path(action: FileAction) -> Result<IosSelection, String> {
+    match action {
+        FileAction::Open | FileAction::ImportLayer => {
+            return ios_present_document_picker().map(IosSelection::Picker);
+        }
+        FileAction::SaveAs
+        | FileAction::ExportPng
+        | FileAction::ExportSizedPng(_)
+        | FileAction::ExportSpriteSheet => {}
+        _ => unreachable!(),
+    }
+    let home = std::env::home_dir().ok_or_else(|| "앱 문서 폴더를 찾지 못했습니다.".to_owned())?;
+    let directory = home.join("Documents").join("NyatiDraw");
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let extension = match action {
+        FileAction::SaveAs => "ntdr",
+        FileAction::ExportPng | FileAction::ExportSizedPng(_) => "png",
+        FileAction::ExportSpriteSheet => "frames",
+        _ => unreachable!(),
+    };
+    (1..)
+        .map(|index| {
+            let suffix = if index == 1 {
+                String::new()
+            } else {
+                format!(" {index}")
+            };
+            directory.join(format!("NyatiDraw{suffix}.{extension}"))
+        })
+        .find(|path| !path.exists() && !path.with_extension("png").exists())
+        .ok_or_else(|| "새 파일 이름을 만들지 못했습니다.".to_owned())
+        .map(|path| IosSelection::Ready(Some(path)))
+}
+
+#[cfg(not(target_os = "ios"))]
 async fn select_path(dialog: rfd::AsyncFileDialog, action: FileAction) -> Option<rfd::FileHandle> {
     match action {
         FileAction::Open => {
@@ -562,7 +855,14 @@ impl EditorHost for DesktopHost {
         if matches.next().is_some() {
             return Err("이름이 같은 경로가 있습니다. 파일 열기를 사용해주세요.".into());
         }
-        launch_drawing(&path, None)
+        #[cfg(target_os = "ios")]
+        {
+            self.canvas.switch_project(path, None)
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            launch_drawing(&path, None)
+        }
     }
 
     fn pen_scroll(&self) -> &PenScroll {
@@ -922,7 +1222,17 @@ impl EditorHost for DesktopHost {
 
     fn file_action(&self, action: FileAction) -> Result<(), String> {
         match action {
-            FileAction::New(canvas) => new_drawing(canvas),
+            FileAction::New(canvas) => {
+                let path = reserve_new_drawing(canvas)?;
+                #[cfg(target_os = "ios")]
+                {
+                    self.canvas.switch_project(path, Some(canvas))
+                }
+                #[cfg(not(target_os = "ios"))]
+                {
+                    launch_drawing(&path, Some(canvas))
+                }
+            }
             FileAction::Save => send(&self.ink, EditorCommand::Project(ProjectCommand::Save)),
             FileAction::CopyPng => send(&self.ink, EditorCommand::Project(ProjectCommand::CopyPng)),
             other => self.select_file(other),

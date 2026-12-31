@@ -123,6 +123,11 @@ impl Source {
 
 pub(crate) enum Transfer {
     SaveAs(PathBuf),
+    #[cfg(any(target_os = "ios", all(test, feature = "save-probe")))]
+    Switch {
+        path: PathBuf,
+        new_canvas: Option<nyatidraw_api::CanvasSpec>,
+    },
     Outlink(Arc<Link>),
 }
 

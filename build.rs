@@ -37,6 +37,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NYATIDRAW_WEB_BUNDLE");
     let mut code = String::from("&[");
     let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        code.push(']');
+        fs::write(out.join("editor_assets.rs"), code).unwrap();
+        return;
+    }
     if let Some(bundle) = env::var_os("NYATIDRAW_WEB_BUNDLE") {
         let dir = Path::new(&bundle);
         println!("cargo:rerun-if-changed={}", dir.display());
