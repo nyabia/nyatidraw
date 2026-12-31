@@ -14,7 +14,7 @@ fn span(length: TaperLength, diameter: f64) -> f64 {
 
 #[derive(Clone, Debug)]
 struct Motion {
-    scale_milli: u16,
+    scale_milli: u32,
     pending_distance: f64,
     pending_ns: u64,
     onset_ms: f64,
@@ -119,11 +119,11 @@ impl Tail {
             && scale.is_finite()
             && scale > 0.
         {
-            motion.scale_milli = (scale * 1000.).round().clamp(1., f64::from(u16::MAX)) as u16;
+            motion.scale_milli = (scale * 1000.).round().clamp(1., f64::from(u32::MAX)) as u32;
         }
     }
 
-    pub(super) fn scale_milli(&self) -> u16 {
+    pub(super) fn scale_milli(&self) -> u32 {
         self.motion.as_ref().map_or(0, |motion| motion.scale_milli)
     }
 

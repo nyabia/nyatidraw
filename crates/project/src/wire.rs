@@ -1496,7 +1496,7 @@ fn decode_recorded_stroke(decoder: &mut Decoder<'_>) -> Result<RecordedStroke, W
         first_sample_sequence: decoder.u64()?,
         last_sample_sequence: decoder.u64()?,
         taper_scale_milli: if nyatidraw_brush::records_taper_scale(brush_engine_version) {
-            let scale = u16::from_le_bytes(decoder.array()?);
+            let scale = decoder.u32()?;
             if scale == 0 {
                 return Err(WireError::InvalidData("invalid taper scale"));
             }
@@ -1947,7 +1947,7 @@ mod project_head_compatibility_tests {
                 &mut evaluator,
                 &preset,
                 samples[0],
-                0.16,
+                nyatidraw_input::ViewportTransform::MAX_ZOOM,
                 &mut dabs,
             );
             evaluator.push(&mut token, &samples[1..], &mut dabs);
@@ -1974,7 +1974,7 @@ mod project_head_compatibility_tests {
             assert_eq!(
                 reopened.recorded.taper_scale_milli,
                 if preset.material.taper.by_speed {
-                    160
+                    100_000
                 } else {
                     0
                 }

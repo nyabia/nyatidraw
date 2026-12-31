@@ -188,7 +188,7 @@ pub struct RecordedStroke {
     pub first_sample_sequence: u64,
     pub last_sample_sequence: u64,
     /// Display pixels per 1000 document pixels. Zero for engines that ignore speed.
-    pub taper_scale_milli: u16,
+    pub taper_scale_milli: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -925,6 +925,18 @@ mod tests {
             assert_eq!(fast, [0.25, 0.25]);
             assert!(changing[0] < 0.5 && changing[1] > 4.9);
         }
+        assert_eq!(
+            render(
+                nyatidraw_input::ViewportTransform::MAX_ZOOM,
+                &[
+                    (0., 0),
+                    (5_000., 6_250),
+                    (10_000., 12_500),
+                    (10_000., 12_512),
+                ]
+            ),
+            [0.25, 0.25]
+        );
         assert_eq!(render(1., &[(0., 0), (0., 1)]), [5., 5.]);
         assert_eq!(render(1., &[(0., 0), (2., 1), (2., 4)]), [5., 5.]);
         let middle = render(1., &[(0., 0), (20., 0), (80., 200), (80., 220)]);
