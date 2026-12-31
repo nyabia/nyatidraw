@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 const MIN_SPLIT_PER_MILLE: u16 = 1;
 const MAX_SPLIT_PER_MILLE: u16 = 999;
 const MAX_DOCK_DEPTH: usize = 16;
+const CANVAS_SHARE: u16 = 755;
+const PROPERTIES_SHARE: u16 = 175;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SizeDock {
@@ -103,6 +105,33 @@ pub enum DockNode {
         first: Box<Self>,
         second: Box<Self>,
     },
+}
+
+impl DockNode {
+    /// Vertical resizes and tab switches leave the column widths unchanged.
+    #[must_use]
+    pub fn uses_default_column_width(&self) -> bool {
+        let Self::Split {
+            axis: DockAxis::Horizontal,
+            first_per_mille,
+            first,
+            second,
+        } = self
+        else {
+            return false;
+        };
+        let starts_with = |group: &Self, panel| matches!(group, Self::Split { first, .. } if **first == Self::Panel(panel));
+        match *first_per_mille {
+            CANVAS_SHARE => {
+                **first == Self::Panel(PanelKind::Canvas)
+                    && starts_with(second, PanelKind::Navigator)
+            }
+            PROPERTIES_SHARE => {
+                starts_with(first, PanelKind::Brush) && starts_with(second, PanelKind::BrushSizes)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,7 +251,7 @@ impl DockTree {
         let canvas = split(
             Horizontal,
             if sizes == SizeDock::BesideCanvas {
-                755
+                CANVAS_SHARE
             } else {
                 820
             },
@@ -253,7 +282,7 @@ impl DockTree {
             ),
             SizeDock::BesideCanvas => split(
                 Horizontal,
-                175,
+                PROPERTIES_SHARE,
                 properties(),
                 split(Horizontal, 26, rail, canvas),
             ),

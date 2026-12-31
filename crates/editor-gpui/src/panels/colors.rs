@@ -3,6 +3,8 @@ use gpui_kit::component::popover::Popover;
 use std::time::Duration;
 
 const RECENT_EDGE: f32 = 32.;
+const SWATCH_GAP: f32 = 3.;
+const SWATCH_COLUMN_HEIGHT: f32 = 3. * RECENT_EDGE + 2. * SWATCH_GAP;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum ColorMode {
@@ -444,7 +446,7 @@ pub(super) fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
     } else {
         (ui.panel_width, ui.panel_height)
     };
-    let collapsed = rail || width < 180. || height < 128.;
+    let collapsed = rail || width < 180. || height < SWATCH_COLUMN_HEIGHT;
     let mut chips = if ui.narrow_rail {
         row().flex_nowrap()
     } else {
@@ -456,10 +458,10 @@ pub(super) fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
     ] {
         let button = chip(id, color, label)
             .when(ui.narrow_rail, |button| {
-                button.w(px(((width - 3.) / 2.).clamp(16., 28.)))
+                button.w(px(((width - SWATCH_GAP) / 2.).clamp(16., 28.)))
             })
             .when(ui.horizontal_rail, |button| {
-                button.h(px(((height - 3.) / 2.).clamp(16., 28.)))
+                button.h(px(((height - SWATCH_GAP) / 2.).clamp(16., 28.)))
             })
             .selected(!collapsed && ui.view.panels.color_background == background);
         let child = if collapsed {
@@ -505,14 +507,14 @@ pub(super) fn colors(ui: &mut PanelUi, p: &UiProjection, quick: bool) -> Div {
         .size(px(RECENT_EDGE))
         .tooltip("전경/배경 색상 교환 (X)")
         .child(icon(IconName::ArrowLeftRight));
-    let pair = chips.gap(px(3.)).flex_shrink_0();
+    let pair = chips.gap(px(SWATCH_GAP)).flex_shrink_0();
     let controls = if ui.horizontal_rail {
         row().flex_nowrap()
     } else {
         column()
     };
     let controls = controls
-        .gap(px(3.))
+        .gap(px(SWATCH_GAP))
         .items_center()
         .flex_shrink_0()
         .child(pair)

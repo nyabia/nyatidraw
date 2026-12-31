@@ -440,7 +440,7 @@ impl EditorView {
                     return self.dock_subtree(first, id * 2, extent, window, cx);
                 }
                 let horizontal = *axis == DockAxis::Horizontal;
-                let ratio = self
+                let resize = self
                     .resizing
                     .or_else(|| {
                         self.pending_dock_resize.as_ref().and_then(|pending| {
@@ -448,15 +448,22 @@ impl EditorView {
                                 .then_some((pending.split, pending.ratio))
                         })
                     })
-                    .filter(|(key, _)| *key == id)
-                    .map_or(*first_per_mille, |(_, ratio)| ratio);
+                    .filter(|(key, _)| *key == id);
+                let ratio = resize.map_or(*first_per_mille, |(_, ratio)| ratio);
                 let length = if horizontal {
                     extent.width
                 } else {
                     extent.height
                 };
                 let room = (length - DIVIDER_WIDTH).max(0.);
-                let offset = split_offset(room, ratio, min_first, min_second);
+                let mut offset = split_offset(room, ratio, min_first, min_second);
+                if !self.compact_dock && resize.is_none() && node.uses_default_column_width() {
+                    let min = self.dock_min_width(first, false).max(min_first);
+                    let max = room - self.dock_min_width(second, false).max(min_second);
+                    if min <= max {
+                        offset = offset.clamp(min, max);
+                    }
+                }
                 let (first_extent, second_extent) = if horizontal {
                     (
                         size(offset, extent.height),
