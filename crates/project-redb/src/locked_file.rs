@@ -26,6 +26,23 @@ pub struct LockedProjectFile {
 #[derive(Debug)]
 struct SessionBackend(Arc<FileBackend>);
 
+#[cfg(feature = "diagnostic")]
+pub mod project_io {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) static BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WRITES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static SYNCS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static SYNC_NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static COMMITS: AtomicU64 = AtomicU64::new(0);
+
+    /// File backend totals for an isolated scratch process, excluding allocator resizing.
+    #[must_use]
+    pub fn counts() -> [u64; 5] {
+        [&BYTES, &WRITES, &SYNCS, &SYNC_NS, &COMMITS].map(|n| n.load(Ordering::Relaxed))
+    }
+}
+
 impl StorageBackend for SessionBackend {
     fn len(&self) -> Result<u64, BackendError> {
         self.0.len()
@@ -37,10 +54,29 @@ impl StorageBackend for SessionBackend {
         self.0.set_len(len)
     }
     fn sync_data(&self) -> Result<(), BackendError> {
-        self.0.sync_data()
+        #[cfg(feature = "diagnostic")]
+        let start = std::time::Instant::now();
+        self.0.sync_data()?;
+        #[cfg(feature = "diagnostic")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            project_io::SYNC_NS.fetch_add(
+                u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Relaxed,
+            );
+            project_io::SYNCS.fetch_add(1, Relaxed);
+        }
+        Ok(())
     }
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
-        self.0.write(offset, data)
+        self.0.write(offset, data)?;
+        #[cfg(feature = "diagnostic")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            project_io::BYTES.fetch_add(data.len() as u64, Relaxed);
+            project_io::WRITES.fetch_add(1, Relaxed);
+        }
+        Ok(())
     }
 }
 

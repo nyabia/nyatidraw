@@ -203,6 +203,7 @@ type PanelRequests = std::collections::BTreeMap<
 >;
 
 struct LiveInkInner {
+    save_state: crate::native_canvas::SaveState,
     panel_requests: Mutex<PanelRequests>,
     sample_device: Mutex<Option<Arc<SampleDevice>>>,
     canvas_input_mode: AtomicU8,
@@ -315,6 +316,7 @@ struct RawInputState {
     begins: VecDeque<BeginMetadata>,
     admission_layer: LayerId,
     admitted_active: bool,
+    last_gesture_end: Option<std::time::Instant>,
     admitted_temporary_picker: bool,
     temporary_read_pending: Option<(u64, u64)>,
     edit_paused: bool,
@@ -460,6 +462,7 @@ impl LiveInkBridge {
         let (canvas_input_mode, canvas_input_mode_writable) = crate::input_preferences::load();
         Self {
             inner: Arc::new(LiveInkInner {
+                save_state: crate::native_canvas::SaveState::default(),
                 canvas_input_mode: AtomicU8::new(canvas_input_mode as u8),
                 canvas_input_mode_writable,
                 pressure_preset: AtomicU8::new(pressure_preset as u8),
@@ -477,6 +480,7 @@ impl LiveInkBridge {
                     begins: VecDeque::with_capacity(capacity.saturating_mul(2)),
                     admission_layer: initial_layer,
                     admitted_active: false,
+                    last_gesture_end: None,
                     admitted_temporary_picker: false,
                     temporary_read_pending: None,
                     edit_paused: false,
@@ -675,6 +679,7 @@ impl LiveInkBridge {
             });
         } else if matches!(sample.phase, PointerPhase::End | PointerPhase::Cancel) {
             raw.admitted_active = false;
+            raw.last_gesture_end = Some(std::time::Instant::now());
             raw.temporary_read_pending = (sample.phase == PointerPhase::End
                 && raw.admitted_temporary_picker)
                 .then_some((sample.device_id, sample.sequence));
@@ -1100,6 +1105,7 @@ impl LiveInkBridge {
             raw.begins.clear();
             raw.performance_batch_start = None;
             raw.discontinuity = None;
+            raw.last_gesture_end = None;
             raw.admitted_active = false;
             raw.admitted_temporary_picker = false;
             raw.temporary_read_pending = None;
@@ -1233,6 +1239,12 @@ impl LiveInkBridge {
         };
         if changed {
             self.notify_ui();
+            if matches!(
+                incoming,
+                ExportStatus::Current { .. } | ExportStatus::Failed { .. }
+            ) {
+                self.request_redraw();
+            }
         }
     }
 
@@ -1517,6 +1529,35 @@ impl LiveInkBridge {
         self.request_redraw();
         self.notify_ui();
         published
+    }
+
+    pub(crate) fn save_state(&self) -> &crate::native_canvas::SaveState {
+        &self.inner.save_state
+    }
+
+    pub(crate) fn can_retry_project_save(&self) -> bool {
+        self.workspace_failed() && !self.is_saving_as() && self.save_state().can_retry()
+    }
+
+    pub(crate) fn png_outdated(&self) -> bool {
+        self.inner
+            .protocol
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .projection
+            .dirty
+    }
+
+    pub(crate) fn project_save_pending(&self) -> bool {
+        self.save_state().pending()
+    }
+
+    pub(crate) fn autosave_input(&self) -> (bool, Option<std::time::Instant>) {
+        let raw = self.raw_input();
+        (
+            raw.admitted_active || !raw.queue.is_empty() || !raw.pending_transitions.is_empty(),
+            raw.last_gesture_end,
+        )
     }
 
     pub(crate) fn workspace_failed(&self) -> bool {

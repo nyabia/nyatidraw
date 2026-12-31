@@ -88,7 +88,8 @@ mod windows {
             false,
             "event=raw-input-staged-before-drain",
         )?;
-        require_log(&first, "durability=redb-immediate")?;
+        require_log(&first, "durability=queued")?;
+        require_log(&first, "event=stroke-group-saved")?;
         require_log(
             &first,
             "event=input-close-drain samples=96 invented_end=false",

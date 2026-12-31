@@ -1,6 +1,7 @@
 //! Scratch-only PNG pairing, process-kill and failed-Close desktop acceptance.
 //! Set `NAYATI_DESKTOP_SMOKE_BINARY` to exercise the DX release bundle.
 //! `--document-locks` runs only the paired-PNG and failed-Close cases.
+//! `--storage-only` exercises storage and restart without the browser drag fixture.
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -82,11 +83,14 @@ mod windows_probe {
 
     fn run_cases(executable: &Path, root: &Path) -> Result<()> {
         let document_locks = std::env::args().any(|argument| argument == "--document-locks");
-        if !document_locks {
+        let storage_only = std::env::args().any(|argument| argument == "--storage-only");
+        if !document_locks && !storage_only {
             layer_history_case(executable, &root.join("layer-history"))?;
             if std::env::args().any(|argument| argument == "--layers-only") {
                 return Ok(());
             }
+        }
+        if !document_locks {
             history_branches_case(executable, &root.join("history-branches"))?;
             initial_import_history_case(executable, &root.join("initial-history"))?;
         }
@@ -108,7 +112,7 @@ mod windows_probe {
             return Ok(());
         }
         println!(
-            "desktop-export-recovery-smoke status=passed png_pair=absent-zero-valid-invalid same_pair=locked different_pair=independent crash_boundaries=4 supersession=encoded-old-job-discarded failed_close=reopened-and-retried physical_pen_proof=false power_loss_proof=false"
+            "desktop-export-recovery-smoke status=passed storage_only={storage_only} png_pair=absent-zero-valid-invalid same_pair=locked different_pair=independent crash_boundaries=4 supersession=encoded-old-job-discarded failed_close=reopened-and-retried physical_pen_proof=false power_loss_proof=false"
         );
         Ok(())
     }
@@ -383,8 +387,12 @@ mod windows_probe {
         }
         drop(session);
         drop(db);
+        let all_branches = format!(
+            "candidates={:?} after=None more=false",
+            (2..=67).collect::<Vec<_>>()
+        );
         for (probe, selected, marker) in [
-            ("page", 1, "more=true"),
+            ("page", 1, all_branches.as_str()),
             (
                 "page:65",
                 1,
@@ -397,7 +405,7 @@ mod windows_probe {
                 "history-prepare:History(UnknownRedoCandidate",
             ),
             ("redo:67", 67, "event=history-probe-complete candidates=[]"),
-            ("undo", 1, "more=true"),
+            ("undo", 1, all_branches.as_str()),
             ("redo:2", 2, "event=history-probe-complete candidates=[]"),
         ] {
             let mut app = Desktop::start_with_history(executable, &project, Some(probe))?;
@@ -439,7 +447,7 @@ mod windows_probe {
             return Err("final process restart lost selected branch".into());
         }
         println!(
-            "desktop-history-branches status=passed siblings=66 page_size=64 selected=67-then-2 invalid_and_ambiguous=unchanged save_restart_reopen_export=exact"
+            "desktop-history-branches status=passed siblings=66 after_65=2 selected=67-then-2 invalid_and_ambiguous=unchanged save_restart_reopen_export=exact"
         );
         Ok(())
     }
@@ -641,6 +649,9 @@ mod windows_probe {
         }
         let mut reopened = Desktop::start(executable, &project, false, None)?;
         reopened.until("event=first-native-wgpu-present")?;
+        if stage != "after-replace" && fs::read(&png)? != old {
+            return Err("reopen silently replaced source PNG".into());
+        }
         let window = find_window(reopened.child.id())?;
         post(window, WM_CLOSE, 0)?;
         reopened.until("event=close-ready")?;
@@ -648,9 +659,7 @@ mod windows_probe {
         if durable_artwork(&project)?.0 != tiles {
             return Err("process restart changed durable artwork".into());
         }
-        if stage != "after-replace" && fs::read(&png)? != old {
-            return Err("reopen silently replaced source PNG".into());
-        }
+        verify_png(&png, &expected)?;
         println!(
             "desktop-export-crash-case status=passed stage={stage} project_snapshot=1 restart=exact previous_or_latest_png=complete ui=responsive"
         );
@@ -681,7 +690,7 @@ mod windows_probe {
         ) {
             return Err("failed Close released the project's writer lock before recovery".into());
         }
-        let stroke = "event=stroke-materialized source=native-input durability=redb-immediate";
+        let stroke = "event=stroke-group-saved";
         app.until(stroke)?;
         let durable_root = app
             .seen
@@ -691,7 +700,7 @@ mod windows_probe {
                 line.split_ascii_whitespace()
                     .find_map(|field| field.strip_prefix("root="))
             })
-            .ok_or("materialized stroke did not report a durable root")?;
+            .ok_or("saved group did not report a durable root")?;
         let durable_root = u128::from_str_radix(durable_root, 16)?;
         drop(lock);
         // Invoke the same child handler as the dialog's reopen button.

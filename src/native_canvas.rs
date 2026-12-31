@@ -16,6 +16,12 @@ mod ink;
 #[cfg(test)]
 mod sparse_preview_tests;
 
+#[cfg(all(test, feature = "save-probe"))]
+mod save_probe;
+mod stroke_writer;
+pub(crate) use stroke_writer::SaveState;
+use stroke_writer::StrokeWriter;
+
 #[cfg(test)]
 #[path = "signed_selection_acceptance.rs"]
 mod signed_selection_acceptance;
@@ -682,13 +688,26 @@ impl SharedGpuCanvas {
             crate::updates::set_project_path(self.project_location.path().into());
             drawing
         };
-        ActiveCanvas::with_drawing(
+        let recovering = self.live_ink.can_retry_project_save();
+        if recovering {
+            self.live_ink
+                .save_state()
+                .retry(self.project_location.path(), &drawing.db)?;
+            self.live_ink.reopen_after_close_failure();
+        }
+        let mut canvas = ActiveCanvas::with_drawing(
             device,
             queue,
             &self.live_ink,
             &self.project_location,
             drawing,
-        )
+        )?;
+        if recovering {
+            canvas.publish_closed_stroke_dirty();
+            self.live_ink
+                .publish_activation_notice("보관한 획을 프로젝트에 저장했습니다.".into());
+        }
+        Ok(canvas)
     }
 
     /// Creates the renderer-owned scene against a presentation host's device.
@@ -795,7 +814,8 @@ impl SharedGpuCanvas {
     }
 
     fn publish_close_result(&self) {
-        let project_saved = !self.live_ink.workspace_failed();
+        let project_saved =
+            !self.live_ink.workspace_failed() && !self.live_ink.project_save_pending();
         let export_failed = matches!(
             self.live_ink.export_status_snapshot(),
             ExportStatus::Failed { .. }
@@ -823,14 +843,27 @@ impl SharedGpuCanvas {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) {
-        if !matches!(self.live_ink.close_status(), CloseStatus::Failed { .. })
-            || self.close_worker.is_some()
-        {
+        if self.close_worker.is_some() || self.save_as_worker.is_some() {
             return;
         }
-        self.live_ink.reopen_after_close_failure();
+        let recovering = self.live_ink.can_retry_project_save();
+        match self.live_ink.close_status() {
+            CloseStatus::Failed { .. } => {}
+            CloseStatus::Open if recovering && !self.live_ink.is_closing() => {}
+            _ => return,
+        }
+        if recovering {
+            // Release the failed writer before opening the same locked file again.
+            self.state = CanvasState::Suspended;
+        } else {
+            self.live_ink.reopen_after_close_failure();
+        }
         match self.open_current(device, queue) {
             Ok(canvas) => self.state = CanvasState::Active(Box::new(canvas)),
+            Err(error) if self.live_ink.can_retry_project_save() => {
+                self.live_ink
+                    .publish_activation_notice(format!("저장 재시도 실패. {error}"));
+            }
             Err(error) => {
                 self.live_ink.publish_workspace_error(error);
                 self.live_ink.begin_close();
@@ -892,7 +925,7 @@ impl SharedGpuCanvas {
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     drop(state); // Joins artwork, durable writer, and independent PNG work.
-                    if live_ink.workspace_failed() {
+                    if live_ink.workspace_failed() || live_ink.project_save_pending() {
                         Err("원본 프로젝트 저장에 실패해 다른 이름으로 저장을 중단했습니다".into())
                     } else {
                         match transfer {
@@ -1128,6 +1161,12 @@ struct InitialLayoutFit {
     geometry: Option<(u32, u32, u64)>,
 }
 
+#[derive(Clone, Copy)]
+enum RequestedSave {
+    Recovery,
+    Png(u64),
+}
+
 struct ActiveCanvas {
     painter: GpuRoundDabPainter,
     alpha_painter: GpuRoundDabPainter,
@@ -1150,7 +1189,8 @@ struct ActiveCanvas {
     project_export_path: Option<PathBuf>,
     pending_initial_viewport: Option<ViewportCommand>,
     initial_layout_fit: Option<InitialLayoutFit>,
-    pending_save: Option<u64>,
+    pending_save: Option<RequestedSave>,
+    awaiting_png: Option<u64>,
     retirement: CanvasRetirement,
     artwork_job: Option<ArtworkJob>,
     artwork_move: artwork_move::State,
@@ -1363,6 +1403,7 @@ impl ActiveCanvas {
                 .then_some(ViewportCommand::FitDocument),
             initial_layout_fit,
             pending_save: None,
+            awaiting_png: None,
             retirement: CanvasRetirement::Recreate,
             artwork_job: None,
             command_origin: nyatidraw_api::HistoryOrigin::Editor,
@@ -1996,6 +2037,7 @@ impl ActiveCanvas {
         if self.synchronize_workspace_failure() {
             return None;
         }
+        self.confirm_export();
         self.advance_mask_probe();
         self.advance_save_probe();
         self.flush_pending_save();
@@ -2267,6 +2309,9 @@ impl ActiveCanvas {
                     self.initial_layout_fit = None;
                 }
                 self.stage_animation();
+                if artwork_changed {
+                    self.awaiting_png = None;
+                }
                 let dirty = self.projection.current().dirty || artwork_changed;
                 let publish = self.projection.publish_editor_state(
                     self.project_title.clone(),
@@ -2626,9 +2671,7 @@ impl ActiveCanvas {
             }
             EditorCommand::Project(ProjectCommand::Save) => {
                 if self.project_export_path.is_none() {
-                    self.stroke.live_ink.publish_activation_notice(
-                        "이름 없는 그림은 자동 복구에 보관됩니다. 파일이 필요하면 '다른 이름으로 저장'을 선택하세요.".into(),
-                    );
+                    self.pending_save = Some(RequestedSave::Recovery);
                     return Ok(false);
                 }
                 let generation = self
@@ -2638,7 +2681,7 @@ impl ActiveCanvas {
                     .map_err(|()| CommandRejectReason::CommandQueueBusy)?;
                 // One latest-only semantic request waits for the current
                 // stroke and retained closed work. Raw input never blocks.
-                self.pending_save = Some(generation);
+                self.pending_save = Some(RequestedSave::Png(generation));
                 println!(
                     "native-canvas event=project-save-requested export_generation={generation} waiting_for_stroke={} bounded_pending=1",
                     self.stroke.active.is_some(),
@@ -3047,6 +3090,9 @@ impl ActiveCanvas {
     }
 
     fn install_history_move(&mut self, moved: HistoryMove) -> Result<(), CommandRejectReason> {
+        if moved.tiles.is_some() {
+            self.awaiting_png = None;
+        }
         let result = self.install_history_move_inner(moved);
         if let Err(error) = result {
             self.stroke.live_ink.publish_workspace_error(format!(
@@ -3703,8 +3749,27 @@ impl ActiveCanvas {
         }
     }
 
+    fn confirm_export(&mut self) {
+        let Some(generation) = self.awaiting_png else {
+            return;
+        };
+        match self.stroke.live_ink.export_status_snapshot() {
+            ExportStatus::Current { generation: done } if done == generation => {
+                self.awaiting_png = None;
+                if self.projection.current().dirty && !self.stroke.live_ink.workspace_failed() {
+                    let mut saved = self.projection.current().clone();
+                    saved.dirty = false;
+                    self.projection.install_authoritative(saved);
+                    self.publish_current_projection();
+                }
+            }
+            ExportStatus::Failed { .. } => self.awaiting_png = None,
+            _ => {}
+        }
+    }
+
     fn flush_pending_save(&mut self) {
-        let Some(generation) = self.pending_save else {
+        let Some(request) = self.pending_save else {
             return;
         };
         if self.artwork_job.is_some()
@@ -3713,33 +3778,38 @@ impl ActiveCanvas {
         {
             return;
         }
-        let Some(path) = self.project_export_path.clone() else {
-            return;
+        let worker = &self.stroke.materializer;
+        worker.persist_tool_state(&self.drawing);
+        let result = match request {
+            RequestedSave::Recovery => worker.enqueue_recovery_save(),
+            RequestedSave::Png(generation) => {
+                let Some(path) = self.project_export_path.clone() else {
+                    return;
+                };
+                worker.enqueue_export(generation, path, false)
+            }
         };
-        self.stroke.materializer.persist_tool_state(&self.drawing);
-        match self
-            .stroke
-            .materializer
-            .enqueue_export(generation, path, false)
-        {
+        match result {
             Ok(()) => {
                 self.pending_save = None;
-                // The FIFO now includes every closed stroke represented by
-                // this export. Completion remains a separate worker status.
-                let mut saved = self.projection.current().clone();
-                saved.dirty = false;
-                self.projection.install_authoritative(saved);
-                self.publish_current_projection();
-                println!(
-                    "native-canvas event=project-save-accepted export_generation={generation} project_durability=independent export=queued"
-                );
+                if let RequestedSave::Png(generation) = request {
+                    self.awaiting_png = Some(generation);
+                    println!(
+                        "native-canvas event=project-save-accepted export_generation={generation} project_durability=independent export=queued"
+                    );
+                }
             }
             Err(ExportEnqueueError::Busy) => {}
             Err(ExportEnqueueError::Disconnected) => {
                 self.pending_save = None;
+                if let RequestedSave::Png(generation) = request {
+                    self.stroke
+                        .live_ink
+                        .publish_export_status(ExportStatus::Failed { generation });
+                }
                 self.stroke
                     .live_ink
-                    .publish_export_status(ExportStatus::Failed { generation });
+                    .publish_workspace_error("저장 작업이 중단되었습니다.".into());
             }
         }
     }
@@ -3766,11 +3836,9 @@ impl ActiveCanvas {
         true
     }
 
-    /// A closed valid stroke has changed the durable project state, and its
-    /// sibling PNG is now stale until the next accepted Save/export. Publish
-    /// this semantic boundary once for the whole native drain, never per raw
-    /// sample or GPU dab.
+    /// A newer edit supersedes a PNG that may still be encoding.
     fn publish_closed_stroke_dirty(&mut self) {
+        self.awaiting_png = None;
         let previous_revision = self.projection.current().revision;
         let publish = self.projection.publish_editor_state(
             self.project_title.clone(),
@@ -3876,8 +3944,7 @@ impl ActiveCanvas {
     }
 
     /// Publishes staged editor/session metadata without creating artwork history.
-    /// History is staged separately after writer confirmation; a usage-only
-    /// publication must not claim an active stroke is durably committed.
+    /// Stroke history is staged separately when the session accepts its tiles.
     fn publish_current_projection(&mut self) {
         self.stage_animation();
         self.projection
@@ -5565,7 +5632,10 @@ impl Drop for ActiveCanvas {
                     .publish_workspace_error(format!("Closing edit was not applied: {error}"));
             }
         }
-        let mut closing_export = self.pending_save.take();
+        let mut closing_export = match self.pending_save.take() {
+            Some(RequestedSave::Png(generation)) => Some(generation),
+            _ => None,
+        };
         if closing_export.is_none()
             && self.retirement == CanvasRetirement::Close
             && self.project_export_path.is_some()
@@ -5807,6 +5877,7 @@ enum WorkerRequest {
         reply: SyncSender<Result<ArtworkOutcome, EditFailure>>,
     },
     FlushToolState,
+    SaveRecovery,
     RememberProject(PathBuf),
     PickerPreview {
         request: picker_preview::PickerRead,
@@ -5883,21 +5954,14 @@ struct HistoryMove {
 }
 
 enum ProjectSink {
-    UntitledRecovery { db: ProjectDb, path: PathBuf },
-    ExplicitProject { db: ProjectDb, path: PathBuf },
+    UntitledRecovery { db: Arc<ProjectDb>, path: PathBuf },
+    ExplicitProject { db: Arc<ProjectDb>, path: PathBuf },
 }
 
-#[derive(Debug)]
-enum WorkerCommitError {
-    Project(ProjectOpenError),
-    Session(nyatidraw_editor::HeadlessStrokeError),
-}
-
-impl std::fmt::Display for WorkerCommitError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl ProjectSink {
+    fn db(&self) -> &Arc<ProjectDb> {
         match self {
-            Self::Project(error) => write!(formatter, "project:{error}"),
-            Self::Session(error) => write!(formatter, "session:{error:?}"),
+            Self::UntitledRecovery { db, .. } | Self::ExplicitProject { db, .. } => db,
         }
     }
 }
@@ -6052,6 +6116,7 @@ fn materialization_session(
 }
 
 fn project_sink(project_location: &ProjectLocation, db: ProjectDb) -> ProjectSink {
+    let db = Arc::new(db);
     match project_location {
         ProjectLocation::Explicit { path, .. } => ProjectSink::ExplicitProject {
             db,
@@ -6132,11 +6197,7 @@ impl MaterializationWorker {
     ) -> Result<MaterializationBootstrap, String> {
         let (session, initial_tiles, initial_tree, initial_canvas, next_id, sink) =
             materialization_session(project_location, drawing)?;
-        let db = match &sink {
-            ProjectSink::UntitledRecovery { db, .. } | ProjectSink::ExplicitProject { db, .. } => {
-                db
-            }
-        };
+        let db = sink.db();
         let (mut tool_preferences, initial_drawing) = tool_state::Store::load(db, &live_ink);
         let initial_active_layer = valid_active_layer(
             &initial_tree,
@@ -6182,10 +6243,7 @@ impl MaterializationWorker {
             .name("nyatidraw-project-writer".into())
             .spawn(move || {
                 let exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let db = match &sink {
-                        ProjectSink::UntitledRecovery { db, .. }
-                        | ProjectSink::ExplicitProject { db, .. } => db,
-                    };
+                    let db = sink.db();
                     tool_preferences.initialize(db, &initial_drawing, &worker_live_ink);
                     materialization_loop(
                         &receiver,
@@ -6299,6 +6357,17 @@ impl MaterializationWorker {
         Ok(generation)
     }
 
+    fn enqueue_recovery_save(&self) -> Result<(), ExportEnqueueError> {
+        self.sender
+            .as_ref()
+            .ok_or(ExportEnqueueError::Disconnected)?
+            .try_send(WorkerRequest::SaveRecovery)
+            .map_err(|error| match error {
+                TrySendError::Full(_) => ExportEnqueueError::Busy,
+                TrySendError::Disconnected(_) => ExportEnqueueError::Disconnected,
+            })
+    }
+
     fn enqueue_export(
         &self,
         generation: u64,
@@ -6395,7 +6464,7 @@ struct DeferredTileUpload {
     tiles: Vec<TileKey>,
 }
 
-/// Adopt every fresh durable payload, even when a newer GPU preview hides it.
+/// Adopt accepted session tiles even when a newer GPU preview hides them.
 /// Retire the union of authoritative changes and that generation's GPU-only
 /// tiles (including zero-coverage corners); an absent tile is transparent.
 fn adopt_materialized_completions(
@@ -6452,7 +6521,7 @@ fn publish_closed_completion(
     let tile_count = completion.tiles.len();
     if display_retired.load(Ordering::Acquire) {
         println!(
-            "live-ink event=closed-tile-completion-retired stroke={ordinal} tiles={tile_count} reason=display-owner-shutdown durable-snapshot=true"
+            "live-ink event=closed-tile-completion-retired stroke={ordinal} tiles={tile_count} reason=display-owner-shutdown session-accepted=true"
         );
         return true;
     }
@@ -6465,13 +6534,13 @@ fn publish_closed_completion(
             // Shutdown may race the non-blocking send. A retired display
             // cannot turn an otherwise successful commit into a drain failure.
             println!(
-                "live-ink event=closed-tile-completion-retired stroke={ordinal} tiles={tile_count} reason=display-owner-shutdown durable-snapshot=true"
+                "live-ink event=closed-tile-completion-retired stroke={ordinal} tiles={tile_count} reason=display-owner-shutdown session-accepted=true"
             );
             true
         }
         Err(TrySendError::Full(_)) => {
             eprintln!(
-                "live-ink event=closed-tile-completion-failed stroke={ordinal} tiles={tile_count} reason=completion-queue-full durable-snapshot=true worker=fail-stop"
+                "live-ink event=closed-tile-completion-failed stroke={ordinal} tiles={tile_count} reason=completion-queue-full session-accepted=true worker=fail-stop"
             );
             live_ink.publish_workspace_error(format!(
                 "Drawing stopped after stroke {ordinal} was saved because its exact tile update could not retire the GPU preview"
@@ -6480,7 +6549,7 @@ fn publish_closed_completion(
         }
         Err(TrySendError::Disconnected(_)) => {
             eprintln!(
-                "live-ink event=closed-tile-completion-failed stroke={ordinal} tiles={tile_count} reason=completion-receiver-disconnected durable-snapshot=true worker=fail-stop"
+                "live-ink event=closed-tile-completion-failed stroke={ordinal} tiles={tile_count} reason=completion-receiver-disconnected session-accepted=true worker=fail-stop"
             );
             live_ink.publish_workspace_error(format!(
                 "Drawing stopped after stroke {ordinal} was saved because its exact tile update lost its display receiver"
@@ -6517,10 +6586,23 @@ fn materialization_loop(
     let mut selection = None;
     let mut transform_worker = crate::transform_worker::TransformWorker::default();
     let mut color_worker = color_adjustment::Worker::default();
-    let db = match sink {
-        ProjectSink::UntitledRecovery { db, .. } | ProjectSink::ExplicitProject { db, .. } => db,
+    let db = sink.db();
+    let mut writer = StrokeWriter::new(sink, live_ink);
+    let durability = if writer.buffered() {
+        "queued"
+    } else {
+        "redb-immediate"
     };
-    while let Ok(work) = receiver.recv() {
+    loop {
+        let work = match writer.receive(receiver) {
+            Ok(Some(work)) => work,
+            Ok(None) => break,
+            Err(error) => {
+                live_ink.publish_workspace_error(format!("저장 실패: {error}"));
+                exit = WorkerExit::FailStop;
+                break;
+            }
+        };
         let (work, origin) = match work {
             WorkerRequest::Assisted(inner) => (*inner, nyatidraw_api::HistoryOrigin::Assistant),
             other => (other, nyatidraw_api::HistoryOrigin::Editor),
@@ -6684,6 +6766,12 @@ fn materialization_loop(
                 continue;
             }
             WorkerRequest::FlushToolState => continue,
+            WorkerRequest::SaveRecovery => {
+                live_ink.publish_activation_notice(
+                    "자동 복구 파일에 저장했습니다. 파일 이름을 정하려면 ‘다른 이름으로 저장’을 선택하세요.".into(),
+                );
+                continue;
+            }
             WorkerRequest::RememberProject(path) => {
                 if !crate::mcp::enabled()
                     && let Err(error) = crate::recent_projects::record_opened(path)
@@ -6833,10 +6921,6 @@ fn materialization_loop(
                     continue;
                 }
                 let started = Instant::now();
-                let db = match sink {
-                    ProjectSink::UntitledRecovery { db, .. }
-                    | ProjectSink::ExplicitProject { db, .. } => db,
-                };
                 if color_worker.active() {
                     let _ = reply.send(Err(EditFailure::Rejected(
                         "색 보정을 확정하거나 취소한 뒤 편집하세요.".into(),
@@ -7071,10 +7155,22 @@ fn materialization_loop(
                     .and_then(|prepared| {
                         HistoryWorkerTiming::mark(&mut worker_timing, HistoryWorkerStep::Prepared);
                         let target = prepared.target();
-                        let db = match sink {
-                            ProjectSink::UntitledRecovery { db, .. }
-                            | ProjectSink::ExplicitProject { db, .. } => db,
-                        };
+                        if let Some(tiles) =
+                            writer.move_pending(target).map_err(EditFailure::Fatal)?
+                        {
+                            session
+                                .accept_history_cursor_move(prepared, tiles.clone())
+                                .map_err(|e| EditFailure::Fatal(format!("history-accept:{e:?}")))?;
+                            last_export = None;
+                            selection = None;
+                            return Ok(HistoryMove {
+                                tiles: Some(tiles),
+                                canvas: Some(preview_canvas),
+                                tree: Some(preview_tree.clone()),
+                                history: session.history_projection(),
+                                worker_timing: None,
+                            });
+                        }
                         let tiles = db
                             .load_cursor_tiles(target)
                             .map_err(|error| EditFailure::Fatal(format!("history-load:{error}")))?;
@@ -7210,10 +7306,6 @@ fn materialization_loop(
                             after.clone(),
                         )
                         .map_err(|error| format!("layer history prepare: {error:?}"))?;
-                    let db = match sink {
-                        ProjectSink::UntitledRecovery { db, .. }
-                        | ProjectSink::ExplicitProject { db, .. } => db,
-                    };
                     let mut candidate = animation_state.clone();
                     candidate.reconcile_layers(&tree)?;
                     if candidate.timeline.is_some() {
@@ -7286,7 +7378,7 @@ fn materialization_loop(
                     &edit_tree,
                     &mut session,
                     &mut next_id,
-                    db,
+                    &mut writer,
                 )
             } else {
                 masks::commit_stroke(
@@ -7295,7 +7387,7 @@ fn materialization_loop(
                     &edit_tree,
                     &mut session,
                     &mut next_id,
-                    db,
+                    &mut writer,
                 )
             };
             let keep_running = match result {
@@ -7348,27 +7440,19 @@ fn materialization_loop(
         let keep_running = match result {
             Ok(batch) => {
                 let commit_timing = Span::new(Stage::Commit);
-                let durable_result = match sink {
-                    ProjectSink::UntitledRecovery { db, .. }
-                    | ProjectSink::ExplicitProject { db, .. } => db
-                        .commit(&batch)
-                        .map_err(WorkerCommitError::Project)
-                        .and_then(|()| {
-                            session
-                                .accept_committed(&batch)
-                                .map_err(WorkerCommitError::Session)
-                        }),
-                };
+                let tiles: Vec<_> = batch
+                    .materialized
+                    .changed_tiles
+                    .iter()
+                    .map(|(key, _)| *key)
+                    .collect();
+                let result = writer.accept_ink(&mut session, batch);
                 drop(commit_timing);
-                match durable_result {
+                match result {
                     Ok(()) => {
                         live_ink.invalidate_navigator();
-                        let changed_thumbnail_layers: BTreeSet<_> = batch
-                            .materialized
-                            .changed_tiles
-                            .iter()
-                            .map(|(key, _)| key.layer)
-                            .collect();
+                        let changed_thumbnail_layers: BTreeSet<_> =
+                            tiles.iter().map(|key| key.layer).collect();
                         thumbnail_generation = thumbnail_generation.saturating_add(1);
                         publish_layer_thumbnail_frames(
                             live_ink,
@@ -7379,18 +7463,12 @@ fn materialization_loop(
                             preview_canvas,
                         );
                         processed = processed.saturating_add(1);
-                        let durability = match sink {
-                            ProjectSink::UntitledRecovery { .. } => {
-                                "untitled-recovery-redb-immediate"
-                            }
-                            ProjectSink::ExplicitProject { .. } => "redb-immediate",
-                        };
                         println!(
                             "live-ink event=stroke-materialized source=native-input durability={durability} stroke={} snapshot={} root={:032x} changed_tiles={} queue_wait_us={} materialization_us={} end_to_complete_us={}",
                             request.ordinal,
                             snapshot_id.0,
-                            batch.materialized.after.root().id.0,
-                            batch.materialized.changed_tiles.len(),
+                            session.tiles().root().id.0,
+                            tiles.len(),
                             queue_wait_micros,
                             started_at.elapsed().as_micros(),
                             request.enqueued_at.elapsed().as_micros(),
@@ -7400,16 +7478,11 @@ fn materialization_loop(
                             display_retired,
                             live_ink,
                             ClosedStrokeCompletion {
-                                snapshot: batch.materialized.after.clone(),
+                                snapshot: session.tiles().clone(),
                                 mask: false,
                                 ordinal: request.ordinal,
                                 stroke_generation: request.stroke_generation,
-                                tiles: batch
-                                    .materialized
-                                    .changed_tiles
-                                    .iter()
-                                    .map(|(key, _)| *key)
-                                    .collect(),
+                                tiles,
                                 history: Some(session.history_projection()),
                             },
                         );
@@ -7431,7 +7504,7 @@ fn materialization_loop(
                     }
                     Err(error) => {
                         eprintln!(
-                            "live-ink event=stroke-materialization-failed source=native-input stroke={} stage=commit-before-accept error={error} worker=fail-stop",
+                            "live-ink event=stroke-materialization-failed source=native-input stroke={} stage=record-stroke error={error} worker=fail-stop",
                             request.ordinal,
                         );
                         live_ink.publish_workspace_error(format!(
@@ -7476,6 +7549,10 @@ fn materialization_loop(
             exit = WorkerExit::FailStop;
             break;
         }
+    }
+    if let Err(reason) = writer.finish() {
+        live_ink.publish_workspace_error(format!("마지막 저장에 실패했습니다. {reason}"));
+        exit = WorkerExit::FailStop;
     }
     tool_state.flush(tool_preferences, db, live_ink);
     let mode = match sink {

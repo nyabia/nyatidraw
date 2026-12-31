@@ -95,9 +95,9 @@ impl PreparedHistoryCursorMove {
 
 /// Storage-neutral editor seam for preparing and accepting a closed stroke.
 ///
-/// Preparation is deterministic and does not mutate editor state. A caller can
-/// durably store the returned batch and only then call `accept_committed`, so a
-/// storage failure cannot silently advance the live content root.
+/// A host may commit before acceptance or retain immutable changes for a
+/// later transaction. The session records the live root. The host tracks
+/// which revision is durable and owns recovery on a write failure.
 #[derive(Clone, Debug)]
 pub struct HeadlessStrokeSession {
     current_snapshot: SnapshotId,
@@ -323,8 +323,7 @@ impl HeadlessStrokeSession {
         self.accept_materialized(batch)
     }
 
-    /// Prepares an exact content-root transition for a non-stroke artwork
-    /// operation. The caller must store it durably before accepting it.
+    /// Prepares the exact transition for a structural or pixel-only edit.
     ///
     /// # Errors
     ///
@@ -350,7 +349,7 @@ impl HeadlessStrokeSession {
             .map_err(HeadlessStrokeError::Batch)
     }
 
-    /// Advances the session after the exact structural batch is durable.
+    /// Accepts a structural batch secured by the host's writer.
     ///
     /// # Errors
     ///
@@ -382,9 +381,7 @@ impl HeadlessStrokeSession {
         Ok(())
     }
 
-    /// Advances the in-memory materialization root without claiming durable
-    /// storage. This is the explicit seam for a live preview worker while the
-    /// project writer remains disconnected.
+    /// Advances the live root while the host retains the batch for storage.
     ///
     /// # Errors
     ///
@@ -435,13 +432,13 @@ impl HeadlessStrokeSession {
 
     /// Prepares a non-destructive undo cursor move.
     ///
-    /// The returned target must be durably persisted before calling
+    /// Record the target on disk or in its pending batch before calling
     /// [`Self::accept_history_cursor_move`] with its loaded immutable tiles.
     ///
     /// # Errors
     ///
     /// Returns the normal history error at the initial root, or
-    /// `CursorUnavailable` when the target has no persisted snapshot.
+    /// `CursorUnavailable` when the target has no retained snapshot.
     pub fn prepare_undo_cursor(&self) -> Result<PreparedHistoryCursorMove, HeadlessStrokeError> {
         let mut history = self.history.clone();
         history.undo().map_err(HeadlessStrokeError::History)?;
@@ -463,7 +460,7 @@ impl HeadlessStrokeSession {
     /// # Errors
     ///
     /// Returns a history error for an invalid branch selection or
-    /// `CursorUnavailable` when the selected branch has no persisted snapshot.
+    /// `CursorUnavailable` when the selected branch has no retained snapshot.
     pub fn prepare_redo_to_cursor(
         &self,
         candidate: HistoryNodeId,
@@ -489,7 +486,7 @@ impl HeadlessStrokeSession {
     /// # Errors
     ///
     /// Returns the normal nothing-to-redo or ambiguous-redo history error, or
-    /// `CursorUnavailable` when the selected child has no persisted cursor.
+    /// `CursorUnavailable` when the selected child has no retained cursor.
     pub fn prepare_redo_cursor(&self) -> Result<PreparedHistoryCursorMove, HeadlessStrokeError> {
         let mut history = self.history.clone();
         history.redo().map_err(HeadlessStrokeError::History)?;
@@ -508,12 +505,12 @@ impl HeadlessStrokeSession {
         })
     }
 
-    /// Accepts a cursor move only after its repository transaction succeeds.
+    /// Accepts a cursor move that the host recorded with the corresponding edits.
     ///
     /// # Errors
     ///
     /// Returns an error if the session changed after preparation, or if the
-    /// supplied tiles do not exactly match the persisted target root.
+    /// supplied tiles do not exactly match the prepared target root.
     pub fn accept_history_cursor_move(
         &mut self,
         prepared: PreparedHistoryCursorMove,

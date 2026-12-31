@@ -148,9 +148,13 @@ impl ProjectDb {
                     }
                 }
             }
-            let initial = self
-                .load_initial_cursor()?
-                .map_or(initial_snapshot, |cursor| cursor.snapshot_id);
+            let initial = {
+                let state = transaction
+                    .open_table(STATE)
+                    .map_err(|error| self.io(error))?;
+                self.read_initial_cursor(&state)?
+                    .map_or(initial_snapshot, |cursor| cursor.snapshot_id)
+            };
             ids.insert(initial.0);
             {
                 let mut layers = transaction

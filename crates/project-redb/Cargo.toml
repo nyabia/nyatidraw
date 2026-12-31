@@ -6,8 +6,7 @@ license.workspace = true
 
 [features]
 default = ["legacy-migration"]
-# Enables a subprocess-only transaction pause seam used by the scratch crash
-# probe. This is deliberately absent from normal and release production builds.
+# Scratch-process transaction pauses and storage I/O counters for diagnostics.
 diagnostic = []
 legacy-migration = ["dep:redb-legacy", "dep:blake3"]
 

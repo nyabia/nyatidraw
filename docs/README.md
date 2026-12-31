@@ -46,6 +46,7 @@
 | [전체 아키텍처](architecture.md) | 입력·드로잉·문서·렌더·저장은 어떻게 분리되는가? |
 | [성능 계약](performance.md) | “빠르다”를 무엇으로 측정하고 언제 실패로 판정하는가? |
 | [프로젝트 및 저장](project-format.md) | 빈 파일 초기화, 저장, export, 종료는 어떻게 안전하게 연결되는가? |
+| [네이티브 획 저장과 복구](decisions/ADR-0086-native-stroke-saves.md) | [현재 정책의 계측](measurements/native-idle-saves.md)과 [초기 실험](measurements/native-stroke-saves.md). 한 획씩 되돌리면서 여러 획을 함께 저장하면 쓰기량, 지연, 메모리와 복구 범위가 어떻게 달라지는가? |
 | [초기 구현 기록](implementation.md) | 초기 Windows 프로토타입에서 무엇을 검증했는가? |
 | [편집기 UI 목표](editor-ui-target.md) | 현재 화면의 각 도구·패널·캔버스가 무엇을 의미하며 무엇이 아직 장식인가? |
 | [Windows 개발판 설치](development-install.md) | GPUI 개발 빌드를 어떻게 설치하고 `.ntdr` 더블클릭과 안전한 제거를 연결하는가? |

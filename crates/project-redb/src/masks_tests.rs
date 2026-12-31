@@ -95,6 +95,77 @@ fn tiles(value: u8) -> TileSnapshot {
 }
 
 #[test]
+fn batched_mask_edits_preserve_other_cels_metadata_and_reject_orphan_coverage() {
+    let memory = MemoryProjectDb::open(&[], 32 * 1024 * 1024).unwrap();
+    let db = memory.db();
+    let mut session = HeadlessStrokeSession::new(SnapshotId(0), TileSnapshot::empty());
+    let initial = session
+        .prepare_structural_change(SnapshotId(1), HistoryNodeId(1), 0, tiles(10))
+        .unwrap();
+    db.commit_structural_with_document_metadata(
+        &initial,
+        &tree(),
+        CanvasSpec::DEFAULT,
+        Some(&timeline()),
+    )
+    .unwrap();
+    session.accept_structural_change(&initial).unwrap();
+    let first = session
+        .prepare_structural_change(SnapshotId(2), HistoryNodeId(2), 0, tiles(20))
+        .unwrap();
+    session.accept_structural_change(&first).unwrap();
+    let orphan = tiles(30)
+        .with_coverage_replacements([(
+            CoverageTileKey::from_pixel(MaskId(99), 128, -1, -1),
+            vec![1; COVERAGE_TILE_BYTE_LEN],
+        )])
+        .unwrap();
+    let invalid = session
+        .prepare_structural_change(SnapshotId(3), HistoryNodeId(3), 0, orphan)
+        .unwrap();
+    assert!(
+        db.commit_brush_run(
+            &[
+                BrushWrite::Pixels(first.clone()),
+                BrushWrite::Pixels(invalid)
+            ],
+            None
+        )
+        .is_err()
+    );
+    assert_eq!(
+        db.load_reopened().unwrap().unwrap().current_tiles(),
+        &tiles(10)
+    );
+    let second = session
+        .prepare_structural_change(SnapshotId(3), HistoryNodeId(3), 0, tiles(30))
+        .unwrap();
+    let edits = [BrushWrite::Pixels(first), BrushWrite::Pixels(second)];
+    db.commit_brush_run(&edits, Some(edits[0].cursor()))
+        .unwrap();
+    db.validate_existing().unwrap();
+    assert!(
+        db.brush_run_committed(&edits, Some(edits[0].cursor()))
+            .unwrap()
+    );
+    assert_eq!(
+        db.load_reopened().unwrap().unwrap().current_tiles(),
+        &tiles(20)
+    );
+    for (edit, value) in edits.iter().zip([20, 30]) {
+        assert_eq!(db.load_cursor_tiles(edit.cursor()).unwrap(), tiles(value));
+        assert_eq!(
+            db.load_cursor_layer_tree(edit.cursor()).unwrap(),
+            Some(tree())
+        );
+        assert_eq!(
+            db.load_cursor_animation_timeline(edit.cursor()).unwrap(),
+            Some(timeline())
+        );
+    }
+}
+
+#[test]
 fn mask_planes_and_inactive_cels_survive_retention_migration_and_fresh_process_reopen() {
     const CHILD: &str = "NYATIDRAW_MASK_REOPEN";
     if let Some(path) = std::env::var_os(CHILD) {

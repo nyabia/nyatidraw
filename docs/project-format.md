@@ -146,39 +146,35 @@ RGBA8, 레이어 마스크는 R8로 보존한다. 투명 이미지 타일은 can
 
 ## Durable commit seam
 
+네이티브 브러시 획은 [ADR-0086](decisions/ADR-0086-native-stroke-saves.md)에 따라 편집 확정과 파일 저장을 분리한다.
+
 ```text
-closed stroke at revision N
-  → wait for revision N materialization
-  → build immutable CommitBatch
-  → repository transaction + durability policy
-  → publish SnapshotId N
+닫힌 획 → GPU 타일 검증 → 불변 변경 기록 → 메모리의 새 루트와 획별 실행 취소
+                                            ↓
+저장 시점 → 연속된 변경과 마지막 이력 위치 → redb Immediate → 해당 묶음까지 저장 완료
 ```
 
-writer는 mutable `Document`를 읽지 않는다. transaction 성공 전에는 UI의 durable revision이 전진하지 않는다.
+메모리의 `HeadlessStrokeSession`은 배경 저장을 기다리지 않고 새 타일을 채택한다.
+[저장 대기열](../src/native_canvas/stroke_saves.rs)은 타일과 이력을 불변 참조로 보관한다.
+직전 편집에서 3초간 입력이 없거나 첫 대기 획부터 30초가 지나면 완료된 획들을 넘긴다.
+예상 보관량이 32 MiB에 도달하면 더 일찍 넘긴다. 저장 작업자 한 명이 이미 제출한 묶음을 쓰는 동안
+다음 묶음을 받는다. 두 묶음 합산 64 MiB를 초과하기 전에는 이전 쓰기를 기다리며,
+그보다 큰 단일 획은 따로 기록한다. 대기 변경이 없으면 이 작업자는 시간을 재거나 파일을 쓰지 않는다.
 
-편집기가 `prepare_rendered_stroke`로 불변 `ProjectCommitBatch`를 만들고
-`ProjectDb::commit` 성공 뒤에만 `accept_committed`로 live root를 전진시킨다.
-redb writer는 before/after roots와
-objects, stroke, history node, snapshot head, current pointer를 하나의
-`Durability::Immediate` transaction으로 기록한다. reopen은 envelope/checksum,
-object hash, canonical root, stroke reseal, 변경 타일의 범위와 픽셀 제약을
-current snapshot에 대해 다시 검증한다. 또한 `history` table은 최대 100,000
-node까지 전부 읽어 node-key/record ID, parent link, root transition, cycle 및
-current cursor/root를 검증하고 ordered child index를 재구성한다. 따라서 current
-ancestor 밖의 redo branch도 storage-neutral `ReopenedProject`에 남는다.
+[ProjectDb::commit_brush_run](../crates/project-redb/src/stroke_run.rs)은 첫 변경이 디스크의 현재
+스냅샷, 부모 이력과 타일 루트를 이어받는지 검사한다. 뒤따르는 변경마다 직전 기록과의 연결과
+새 ID를 검증한다. 기존 객체, 획, 이력 노드, 스냅샷과 현재 위치 레코드를 한 번의
+`Durability::Immediate` 트랜잭션에 담는다. 보존 한도는 128단계다.
+새 저장 형식과 버전 표시는 필요하지 않다. 저장 완료 번호는 해당 트랜잭션의 마지막 편집까지만 전진한다.
 
-새 closed-stroke commit은 transaction을 열기 전에 durable cursor와의 lineage를
-검증한다. non-empty project에서는 `StrokeCommit.parent_snapshot`, batch before root,
-그리고 `HistoryNode.parent`가 모두 current cursor와 같아야 한다. initial cursor에
-있는 경우에만 parent `None`의 새 root child가 가능하다. 따라서 fresh session으로
-만든 second root node는 object/history record를 쓰기 전에 거부된다.
+아직 제출하지 않은 묶음 안에서 실행 취소와 다시 실행은 메모리의 타일을 사용한다.
+묶음의 시작 위치까지 돌아가도 이미 그린 획은 다시 실행할 수 있다. 그 위치에서 새 획을 시작하면
+기존 가지와 선택한 위치를 먼저 제출한다. 묶음 밖의 스냅샷으로 이동할 때는 앞선 쓰기를 마친 뒤
+해당 타일, 레이어, 타임라인, 페이지를 읽고 `persist_history_cursor`로 이동한다.
 
-Undo나 explicit redo branch selection은 artwork commit이 아니다. editor는 target
-`ProjectHistoryCursor`와 immutable tile root를 먼저 준비하고 hydrate한다. backend는
-target snapshot/head/root가 정확히 일치하는지 검증한 뒤 `state/current_snapshot`과
-enveloped `state/current_history_cursor`만 하나의 `Durability::Immediate`
-transaction으로 바꾼다. 그 commit이 성공한 뒤에만 editor가 cursor와 tiles를
-교체하므로 storage failure는 live cursor를 전진시키지 않는다.
+다시 열 때는 레코드 봉투와 체크섬, 객체 해시, 타일 루트, 획 기록과 변경 범위의 일관성을 검사한다.
+이력 테이블은 최대 100,000개 노드까지 읽어 키와 ID, 부모, 루트 전이, 순환과 현재 위치를 검사한다.
+선택된 경로 밖의 다시 실행 가지까지 `ReopenedProject`에 남는다.
 
 첫 commit은 `state/initial_history_cursor`에 그 stroke의 `parent_snapshot`과 exact
 before root를 `InitialHistoryCursor` envelope으로 함께 기록한다. 이 record는
@@ -194,14 +190,10 @@ root objects와 current cursor는 하나의 `Durability::Immediate` transaction�
 commit되고 성공 뒤에만 editor/GPU가 새 root를 accept한다. Stroke와 structural
 head가 섞인 history도 reopen/cursor 검증을 통과해야 한다.
 
-현재 Windows desktop seam은 `NAYATI_PROJECT_PATH=<path>`를 explicit project
-선택으로 사용한다. 경로가 없으면 한 `SharedGpuCanvas` 수명 동안 고정된
-`Untitled (Recovery)` redb path를 만들고 dock remount/child-canvas lifecycle마다 같은
-repository를 재사용한다. 복구 파일은 프로세스 종료 때 삭제하지 않는다. 경로가
-있으면 `ProjectDb::open` 정책을 그대로 적용하며 invalid non-empty file에서 다른
-project로 fallback하지 않는다. reopen한
-`ReopenedProject`는 background writer의 `HeadlessStrokeSession::from_reopened`로
-이관되고 current CPU tile 전체는 첫 viewport render 전에 GPU scene에 upload된다.
+명시적으로 연 프로젝트와 이름 없는 그림의 자동 복구 파일에 같은 정책을 적용한다.
+장치를 재생성해도 같은 저장소를 사용한다. 기존 파일이 비어 있지 않고 손상되었다면
+덮어쓰거나 짝 PNG를 자동으로 가져오지 않는다. 이름 없는 그림에서 저장하면 복구 파일을
+즉시 갱신한다. 다른 이름으로 저장하거나 Outlink로 넘길 때는 원본 쓰기가 끝나야 복사할 수 있다.
 
 ## 현재 export와 후속 pipeline
 
@@ -211,8 +203,8 @@ monotonic generation을 부여한다. N, N+1이 연속 요청되면 worker가 �
 않은 N은 skip하고, N이 이미 encode 중이면 완료할 수 있으나 final target을
 교체하기 직전 generation gate를 다시 검사한다. 새 Save의 admission과 그
 검사는 같은 gate로 직렬화되므로 오래된 N은 N+1이 accepted된 뒤 target을
-교체할 수 없다. 실패는 export status만 `Failed`로 만들며 project durability나
-dirty 상태를 되돌리지 않는다.
+교체할 수 없다. PNG 생성에 실패해도 NTDR 저장 결과는 유지한다.
+요청한 세대의 PNG 저장이 끝나고 이후에 그림이 바뀌지 않았을 때만 변경 표시를 지운다.
 
 ```text
 portrait.png.~tmp-<job>
@@ -243,30 +235,28 @@ Running
 
 창을 얼린 채 blocking join하지 않는다. event loop는 종료 진행과 오류 선택지를 계속 렌더한다. export가 이미 최신이면 추가 encode를 시작하지 않는다.
 
-현재 desktop vertical slice에는 bounded writer queue와 generation-safe PNG export,
-실제 worker 완료/실패 상태가 있다. 종료 진행 UI는 아직 없으며 window teardown은 이미
-닫혀 writer/backlog에 들어간 stroke와 export를 처리하고 repository를 닫기 위해 마지막에
-worker를 join한다. End 전 active stroke는 직전 durable snapshot까지만 보장한다.
+정상 종료 시 입력을 닫고 이미 수락한 작업을 처리한다. 이름이 있는 문서는 필요한 PNG도 갱신한다.
+프로젝트와 PNG의 성공 여부를 따로 표시하고, 실패했다면 사용자가 확인하기 전까지 창을 유지한다.
 
 ## 복구 보장과 미검증 영역
 
-- 정상 종료: 현재 구현은 worker에 들어간 최신 닫힌 stroke까지만 대상으로 한다.
-  required export 보장은 automatic export coordinator가 구현된 뒤의 목표다.
-- 저장 중 강제 종료: 마지막 durable snapshot은 항상 열려야 한다.
-- active stroke 중 강제 종료: 직전 durable snapshot까지 보장한다.
-- export 중 강제 종료: 프로젝트는 안전하고, 임시 export는 다음 시작 시 정리 또는 재개 후보로 식별한다.
-- invalid checksum/object reference: 손상 범위와 마지막 유효 snapshot을 보고하며 자동 overwrite하지 않는다.
+- 저장 작업자가 오류를 돌려보내거나 응답을 잃으면 쓰고 있던 묶음과 뒤이어 확정된 획을 보관한다.
+  편집을 멈추고 같은 프로젝트에서 재시도한다. 이미 디스크에 반영된 경우 이력, 현재 위치, 객체와 획 기록을 대조해 중복 쓰기를 막는다.
+- 프로세스가 중단되면 마지막으로 기록이 끝난 트랜잭션까지 복구한다. 아직 그리는 획과 메모리에만 있는 변경은 잃을 수 있다.
+  30초는 저장 요청 시점이다. 디스크 지연이나 저장 실패가 있으면 미저장 구간이 더 길어질 수 있다.
+- PNG 출력 도중 중단되면 이전 PNG가 남을 수 있다. 필요하면 NTDR을 열어 다시 내보낸다.
+- 손상된 파일은 자동으로 덮어쓰지 않는다.
 
-현재 구현은 손상된 current head 또는 bounded history DAG를 `Corrupt`로 거부하고
-원본 파일을 보존한다. 마지막 유효 이전 head 탐색, migration, compaction, 그리고
-실제 강제종료 crash matrix의 full-DAG branch coverage는 아직 구현되지 않았다.
+현재 구현은 손상된 현재 스냅샷이나 이력 그래프를 `Corrupt`로 거부하고 원본을 보존한다.
+이전의 유효한 스냅샷을 자동으로 선택하지 않는다. 저장 도중 프로세스를 종료하는 시험은
+[측정에 사용한 임시 프로젝트](measurements/native-idle-saves.md)에 한정한다.
 
-## 후속 Git 친화 기능
+## 이력과 공간 회수
 
-초기 파일은 바이너리다. 현재 CLI는 `validate`, PPM `export`, owned
-`diagnostic-smoke`만 제공한다. deterministic `inspect`, `unpack`, `pack`은 후속
-과제다. 일반 durable commit에서 compaction이나 history GC를 실행하지 않는다.
-
+기존 파일의 보존 범위를 줄이기 전에는 이력과 그림을 먼저 검증한다. 새 획을 묶어서 기록할 때는
+마지막 획을 기준으로 보존할 이력과 루트를 구한 뒤 필요한 경우 실행 취소 위치를 복원한다.
+대상에서 빠진 이력만 참조하던 객체를 같은 트랜잭션에서 정리한다.
+이 과정에서 파일 전체를 매번 다시 압축하지 않는다.
 
 ## 페이지 크기 history 확장 (schema v4)
 

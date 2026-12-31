@@ -1,7 +1,7 @@
 use super::{
     ActiveCanvas, ArtworkOutcome, ClosedStrokeCompletion, ClosedStrokeRequest, CommandRejectReason,
     EditCommand, EditFailure, HeadlessStrokeSession, HistoryMove, HistoryNodeId, LayerTree,
-    ProjectDb, SnapshotId, TileSnapshot, WorkerRequest, animation, ink::RenderedInk,
+    ProjectDb, SnapshotId, StrokeWriter, TileSnapshot, WorkerRequest, animation, ink::RenderedInk,
     next_layer_node_id, sync_channel, system_timestamp_ns,
 };
 use nyatidraw_api::{MaskCommand, RasterEditTarget};
@@ -138,7 +138,7 @@ pub(super) fn execute(
         commit(
             session,
             next_id,
-            db,
+            &mut StrokeWriter::immediate(db),
             &prepared.tree,
             prepared.tiles.clone(),
             system_timestamp_ns(),
@@ -162,7 +162,7 @@ pub(super) fn execute(
 fn commit(
     session: &mut HeadlessStrokeSession,
     next_id: &mut u128,
-    db: &ProjectDb,
+    writer: &mut StrokeWriter<'_>,
     tree: &LayerTree,
     after: TileSnapshot,
     timestamp: u64,
@@ -178,11 +178,7 @@ fn commit(
             after,
         )
         .map_err(|error| format!("Mask prepare: {error:?}"))?;
-    db.commit_structural_with_layer_tree(&batch, tree)
-        .map_err(|error| format!("Mask durable commit: {error}"))?;
-    session
-        .accept_structural_change(&batch)
-        .map_err(|error| format!("Mask accept: {error:?}"))?;
+    writer.accept_pixels(session, batch, Some(tree))?;
     *next_id = next;
     Ok(())
 }
@@ -193,7 +189,7 @@ pub(super) fn commit_stroke(
     editable: &LayerTree,
     session: &mut HeadlessStrokeSession,
     next_id: &mut u128,
-    db: &ProjectDb,
+    writer: &mut StrokeWriter<'_>,
 ) -> Result<ClosedStrokeCompletion, String> {
     let mask = request.mask.ok_or("Missing captured mask")?;
     let owner = editable
@@ -247,7 +243,7 @@ pub(super) fn commit_stroke(
         commit(
             session,
             next_id,
-            db,
+            writer,
             tree,
             after.clone(),
             request.end_timestamp_ns,

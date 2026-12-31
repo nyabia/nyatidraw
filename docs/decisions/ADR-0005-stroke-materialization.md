@@ -1,5 +1,7 @@
 # ADR-0005: Deterministic CPU materialization for sealed round strokes
 
+> 네이티브 브러시 획의 저장 시점과 저장 전 실행 취소는 [ADR-0086](ADR-0086-native-stroke-saves.md)을 따른다.
+
 > [후속 결정 0072](ADR-0072-gpu-ink.md)에서 이 결정의 CPU 재실행은 폐기했다. 아래는 당시 결정이다.
 
 - Status: **Conditional — desktop CPU replay/redb slice accepted; strategy comparison open**

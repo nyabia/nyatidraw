@@ -163,8 +163,15 @@ impl Stroke {
             .seal_path(renderer, drawing, selection.cloned(), layer.alpha_locked)
             .map_err(EditFailure::Rejected)?;
         if let Some(mode) = request.wet {
-            wet::commit_stroke(mode, &mut request, tree, session, next_id, db)
-                .map_err(EditFailure::Rejected)?;
+            wet::commit_stroke(
+                mode,
+                &mut request,
+                tree,
+                session,
+                next_id,
+                &mut super::StrokeWriter::immediate(db),
+            )
+            .map_err(EditFailure::Rejected)?;
         } else {
             let batch = request
                 .prepare(session, SnapshotId(*next_id), HistoryNodeId(*next_id))

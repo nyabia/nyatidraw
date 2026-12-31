@@ -1,5 +1,7 @@
 # ADR-0072. GPU 잉크를 그대로 저장한다
 
+> 네이티브 브러시 획의 저장 시점과 저장 전 실행 취소는 [ADR-0086](ADR-0086-native-stroke-saves.md)을 따른다.
+
 > 현재 GPU와 플랫폼 라이브러리 버전은 [ADR-0073](ADR-0073-stable-dependencies.md)에서 갱신했다.
 > 보정 중인 획 끝의 임시 픽셀과 확정 픽셀의 구분은 [ADR-0078](ADR-0078-live-stroke-tail.md)을 따른다.
 

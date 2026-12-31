@@ -659,6 +659,7 @@ impl EditorHost for DesktopHost {
             ExportStatus::Waiting { .. } => ("PNG 저장 대기", false),
             ExportStatus::Queued { .. } => ("PNG 대기", false),
             ExportStatus::Running { .. } => ("PNG 저장 중", false),
+            ExportStatus::Current { .. } if self.ink.png_outdated() => ("", false),
             ExportStatus::Current { .. } => ("PNG 저장됨", false),
             ExportStatus::Failed { .. } => ("PNG 실패", true),
         };

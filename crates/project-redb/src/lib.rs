@@ -11,6 +11,8 @@ mod history_retention;
 mod layer_history;
 mod locked_file;
 pub use locked_file::LockedProjectFile;
+#[cfg(feature = "diagnostic")]
+pub use locked_file::project_io;
 mod masks;
 #[cfg(test)]
 mod masks_tests;
@@ -20,8 +22,10 @@ pub use memory::MemoryProjectDb;
 mod migration;
 mod object_retention;
 mod root_codec;
+mod stroke_run;
 #[cfg(feature = "legacy-migration")]
 pub use migration::migrate_legacy_copy;
+pub use stroke_run::BrushWrite;
 
 #[cfg(feature = "diagnostic")]
 use std::{
@@ -96,6 +100,13 @@ pub struct DiagnosticCommitPause {
     /// A fresh scratch path. The child creates and syncs this file only after
     /// reaching `boundary`, then waits for the probe parent to terminate it.
     pub stage_path: PathBuf,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TileCheck {
+    Both,
+    First,
+    Continuation,
 }
 
 #[derive(Clone, Debug)]
@@ -446,7 +457,6 @@ impl ProjectDb {
         )
     }
 
-    #[allow(clippy::too_many_lines)]
     fn commit_structural_document_inner(
         &self,
         batch: &ProjectStructuralBatch,
@@ -461,62 +471,69 @@ impl ProjectDb {
         transaction
             .set_durability(Durability::Immediate)
             .map_err(|error| self.io(error))?;
+        self.write_structure(&transaction, batch, tree, canvas, timeline, TileCheck::Both)?;
+        self.finish_commit(transaction, control, batch.history_node.origin)
+    }
+
+    fn write_structure(
+        &self,
+        transaction: &redb::WriteTransaction,
+        batch: &ProjectStructuralBatch,
+        tree: Option<&LayerTree>,
+        canvas: Option<CanvasSpec>,
+        timeline: animation_history::TimelineChange<'_>,
+        check: TileCheck,
+    ) -> Result<(), ProjectOpenError> {
         self.capture_snapshot_layers(
-            &transaction,
+            transaction,
             batch.snapshot_id,
             SnapshotId(0),
             tree,
             canvas.is_some(),
         )?;
-        self.capture_snapshot_canvas(&transaction, batch.snapshot_id, SnapshotId(0), canvas)?;
+        self.capture_snapshot_canvas(transaction, batch.snapshot_id, SnapshotId(0), canvas)?;
         self.capture_snapshot_animation(
-            &transaction,
+            transaction,
             batch.snapshot_id,
             SnapshotId(0),
             tree,
             timeline,
         )?;
-        {
-            let mut objects = transaction
-                .open_table(OBJECTS)
-                .map_err(|error| self.io(error))?;
-            store_tile_objects(&mut objects, &batch.before).map_err(|error| self.io(error))?;
-            store_tile_objects(&mut objects, &batch.after).map_err(|error| self.io(error))?;
-        }
-        self.store_roots(&transaction, &batch.before, &batch.after)?;
+        self.write_tiles(transaction, &batch.before, &batch.after, check)?;
+        // A first structural edit still needs an empty stroke table on reopen.
+        drop(transaction.open_table(STROKES).map_err(|e| self.io(e))?);
+        self.write_head(
+            transaction,
+            batch.head(),
+            &batch.history_node,
+            SnapshotId(0),
+        )
+    }
+
+    fn write_head(
+        &self,
+        transaction: &redb::WriteTransaction,
+        head: nyatidraw_project::ProjectHead,
+        node: &HistoryNode,
+        initial: SnapshotId,
+    ) -> Result<(), ProjectOpenError> {
         {
             let mut history = transaction
                 .open_table(HISTORY)
                 .map_err(|error| self.io(error))?;
-            let bytes = Envelope::new(
-                RecordKind::HistoryNode,
-                encode_history_node(&batch.history_node),
-            )
-            .encode();
+            let bytes = Envelope::new(RecordKind::HistoryNode, encode_history_node(node)).encode();
             history
-                .insert(
-                    batch.history_node.id.0.to_le_bytes().as_slice(),
-                    bytes.as_slice(),
-                )
+                .insert(node.id.0.to_le_bytes().as_slice(), bytes.as_slice())
                 .map_err(|error| self.io(error))?;
         }
-        // A structural first commit has no stroke record, but reopen walks the
-        // same schema as stroke-backed heads before inspecting that optional
-        // reference. Publish the empty table as part of the same transaction.
-        drop(
-            transaction
-                .open_table(STROKES)
-                .map_err(|error| self.io(error))?,
-        );
         {
             let mut snapshots = transaction
                 .open_table(SNAPSHOTS)
                 .map_err(|error| self.io(error))?;
-            let bytes =
-                Envelope::new(RecordKind::SnapshotHead, encode_project_head(batch.head())).encode();
+            let bytes = Envelope::new(RecordKind::SnapshotHead, encode_project_head(head)).encode();
             snapshots
                 .insert(
-                    batch.snapshot_id.0.to_le_bytes().as_slice(),
+                    head.snapshot_id.0.to_le_bytes().as_slice(),
                     bytes.as_slice(),
                 )
                 .map_err(|error| self.io(error))?;
@@ -525,21 +542,9 @@ impl ProjectDb {
             let mut state = transaction
                 .open_table(STATE)
                 .map_err(|error| self.io(error))?;
-            state
-                .insert(
-                    CURRENT_SNAPSHOT,
-                    batch.snapshot_id.0.to_le_bytes().as_slice(),
-                )
+            store_history_position(&mut state, head.snapshot_id, node.id, head.after_root)
                 .map_err(|error| self.io(error))?;
-            let cursor = Envelope::new(
-                RecordKind::HistoryCursor,
-                encode_history_cursor(batch.snapshot_id, batch.history_node.id, batch.after.root()),
-            )
-            .encode();
-            state
-                .insert(CURRENT_HISTORY_CURSOR, cursor.as_slice())
-                .map_err(|error| self.io(error))?;
-            if batch.history_node.parent.is_none()
+            if node.parent.is_none()
                 && state
                     .get(INITIAL_HISTORY_CURSOR)
                     .map_err(|error| self.io(error))?
@@ -547,7 +552,7 @@ impl ProjectDb {
             {
                 let initial = Envelope::new(
                     RecordKind::InitialHistoryCursor,
-                    encode_initial_history_cursor(SnapshotId(0), batch.before.root()),
+                    encode_initial_history_cursor(initial, head.before_root),
                 )
                 .encode();
                 state
@@ -555,7 +560,7 @@ impl ProjectDb {
                     .map_err(|error| self.io(error))?;
             }
         }
-        self.finish_commit(transaction, control, batch.history_node.origin)
+        Ok(())
     }
 
     /// Commits a scratch fixture but pauses at one transaction boundary for an
@@ -593,7 +598,6 @@ impl ProjectDb {
         self.commit_structural_inner(batch, Some(tree), None, &CommitControl::Pause(pause))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn commit_inner(
         &self,
         batch: &ProjectCommitBatch,
@@ -605,23 +609,29 @@ impl ProjectDb {
         transaction
             .set_durability(Durability::Immediate)
             .map_err(|error| self.io(error))?;
+        self.write_ink(&transaction, batch, TileCheck::Both)?;
+        self.finish_commit(transaction, control, batch.history_node.origin)
+    }
+
+    fn write_ink(
+        &self,
+        transaction: &redb::WriteTransaction,
+        batch: &ProjectCommitBatch,
+        check: TileCheck,
+    ) -> Result<(), ProjectOpenError> {
+        let initial = batch.stroke.parent_snapshot;
         self.capture_snapshot_layers(
-            &transaction,
+            transaction,
             batch.snapshot_id,
-            batch.stroke.parent_snapshot,
+            initial,
             None,
             batch.stroke.selection().is_some(),
         )?;
-        self.capture_snapshot_canvas(
-            &transaction,
-            batch.snapshot_id,
-            batch.stroke.parent_snapshot,
-            None,
-        )?;
+        self.capture_snapshot_canvas(transaction, batch.snapshot_id, initial, None)?;
         self.capture_snapshot_animation(
-            &transaction,
+            transaction,
             batch.snapshot_id,
-            batch.stroke.parent_snapshot,
+            initial,
             None,
             animation_history::TimelineChange::Inherit,
         )?;
@@ -674,15 +684,7 @@ impl ProjectDb {
                 .map_err(|error| self.io(error))?;
         }
 
-        {
-            let mut objects = transaction
-                .open_table(OBJECTS)
-                .map_err(|error| self.io(error))?;
-            store_tile_objects(&mut objects, &batch.before).map_err(|error| self.io(error))?;
-            store_tile_objects(&mut objects, &batch.materialized.after)
-                .map_err(|error| self.io(error))?;
-        }
-        self.store_roots(&transaction, &batch.before, &batch.materialized.after)?;
+        self.write_tiles(transaction, &batch.before, &batch.materialized.after, check)?;
         {
             let mut strokes = transaction
                 .open_table(STROKES)
@@ -696,79 +698,25 @@ impl ProjectDb {
                 .insert((batch.stroke.id.0).0.as_slice(), envelope.as_slice())
                 .map_err(|error| self.io(error))?;
         }
-        {
-            let mut history = transaction
-                .open_table(HISTORY)
-                .map_err(|error| self.io(error))?;
-            let envelope = Envelope::new(
-                RecordKind::HistoryNode,
-                encode_history_node(&batch.history_node),
-            )
-            .encode();
-            history
-                .insert(
-                    batch.history_node.id.0.to_le_bytes().as_slice(),
-                    envelope.as_slice(),
-                )
-                .map_err(|error| self.io(error))?;
-        }
-        {
-            let mut snapshots = transaction
-                .open_table(SNAPSHOTS)
-                .map_err(|error| self.io(error))?;
-            let envelope =
-                Envelope::new(RecordKind::SnapshotHead, encode_project_head(batch.head())).encode();
-            snapshots
-                .insert(
-                    batch.snapshot_id.0.to_le_bytes().as_slice(),
-                    envelope.as_slice(),
-                )
-                .map_err(|error| self.io(error))?;
-        }
-        {
-            let mut state = transaction
-                .open_table(STATE)
-                .map_err(|error| self.io(error))?;
-            state
-                .insert(
-                    CURRENT_SNAPSHOT,
-                    batch.snapshot_id.0.to_le_bytes().as_slice(),
-                )
-                .map_err(|error| self.io(error))?;
-            let cursor = ProjectHistoryCursor {
-                snapshot_id: batch.snapshot_id,
-                history_head: Some(batch.history_node.id),
-                root: batch.materialized.after.root(),
-            };
-            let cursor = Envelope::new(
-                RecordKind::HistoryCursor,
-                encode_history_cursor(cursor.snapshot_id, batch.history_node.id, cursor.root),
-            )
-            .encode();
-            state
-                .insert(CURRENT_HISTORY_CURSOR, cursor.as_slice())
-                .map_err(|error| self.io(error))?;
-            if batch.history_node.parent.is_none()
-                && state
-                    .get(INITIAL_HISTORY_CURSOR)
-                    .map_err(|error| self.io(error))?
-                    .is_none()
-            {
-                let initial = Envelope::new(
-                    RecordKind::InitialHistoryCursor,
-                    encode_initial_history_cursor(
-                        batch.stroke.parent_snapshot,
-                        batch.before.root(),
-                    ),
-                )
-                .encode();
-                state
-                    .insert(INITIAL_HISTORY_CURSOR, initial.as_slice())
-                    .map_err(|error| self.io(error))?;
-            }
-        }
+        self.write_head(transaction, batch.head(), &batch.history_node, initial)
+    }
 
-        self.finish_commit(transaction, control, batch.history_node.origin)
+    fn write_tiles(
+        &self,
+        tx: &redb::WriteTransaction,
+        before: &TileSnapshot,
+        after: &TileSnapshot,
+        check: TileCheck,
+    ) -> Result<(), ProjectOpenError> {
+        {
+            let mut objects = tx.open_table(OBJECTS).map_err(|e| self.io(e))?;
+            if check != TileCheck::Continuation {
+                store_tile_objects(&mut objects, before).map_err(|e| self.io(e))?;
+            }
+            let verified = (check != TileCheck::Both).then_some(before);
+            store_changed_objects(&mut objects, after, verified).map_err(|e| self.io(e))?;
+        }
+        self.store_roots(tx, before, after)
     }
 
     fn finish_commit(
@@ -816,6 +764,8 @@ impl ProjectDb {
         }
 
         transaction.commit().map_err(|error| self.io(error))?;
+        #[cfg(feature = "diagnostic")]
+        project_io::COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         match control {
             #[cfg(test)]
@@ -835,33 +785,34 @@ impl ProjectDb {
         Ok(())
     }
 
+    fn commit_parent_cursor(&self) -> Result<Option<ProjectHistoryCursor>, ProjectOpenError> {
+        if let Some(cursor) = self.load_stored_cursor()? {
+            self.validate_cursor_snapshot(cursor)?;
+            return Ok(Some(cursor));
+        }
+        if let Some(batch) = self.load_current()? {
+            return Ok(Some(ProjectHistoryCursor {
+                snapshot_id: batch.snapshot_id,
+                history_head: Some(batch.history_node.id),
+                root: batch.materialized.after.root(),
+            }));
+        }
+        if let Some(cursor) = self.load_initial_cursor()? {
+            return Ok(Some(cursor));
+        }
+        if self.has_persisted_history_nodes()? {
+            return Err(self.corrupt("history exists without a current cursor"));
+        }
+        Ok(None)
+    }
+
     fn validate_commit_lineage(&self, batch: &ProjectCommitBatch) -> Result<(), ProjectOpenError> {
-        let current = match self.load_stored_cursor()? {
-            Some(cursor) => {
-                self.validate_cursor_snapshot(cursor)?;
-                cursor
-            }
-            None => match self.load_current()? {
-                Some(batch) => ProjectHistoryCursor {
-                    snapshot_id: batch.snapshot_id,
-                    history_head: Some(batch.history_node.id),
-                    root: batch.materialized.after.root(),
-                },
-                None => {
-                    if let Some(cursor) = self.load_initial_cursor()? {
-                        cursor
-                    } else {
-                        if self.has_persisted_history_nodes()? {
-                            return Err(self.corrupt("history exists without a current cursor"));
-                        }
-                        if batch.history_node.parent.is_none() {
-                            return Ok(());
-                        }
-                        return Err(self
-                            .corrupt("commit lineage mismatch: empty project requires root node"));
-                    }
-                }
-            },
+        let Some(current) = self.commit_parent_cursor()? else {
+            return if batch.history_node.parent.is_none() {
+                Ok(())
+            } else {
+                Err(self.corrupt("commit lineage mismatch: empty project requires root node"))
+            };
         };
         if batch.history_node.parent != current.history_head
             || batch.stroke.parent_snapshot != current.snapshot_id
@@ -878,32 +829,12 @@ impl ProjectDb {
         &self,
         batch: &ProjectStructuralBatch,
     ) -> Result<(), ProjectOpenError> {
-        let current = match self.load_stored_cursor()? {
-            Some(cursor) => {
-                self.validate_cursor_snapshot(cursor)?;
-                cursor
-            }
-            None => match self.load_current()? {
-                Some(batch) => ProjectHistoryCursor {
-                    snapshot_id: batch.snapshot_id,
-                    history_head: Some(batch.history_node.id),
-                    root: batch.materialized.after.root(),
-                },
-                None => {
-                    if let Some(cursor) = self.load_initial_cursor()? {
-                        cursor
-                    } else {
-                        if self.has_persisted_history_nodes()? {
-                            return Err(self.corrupt("history exists without a current cursor"));
-                        }
-                        if batch.history_node.parent.is_none() {
-                            return Ok(());
-                        }
-                        return Err(self
-                            .corrupt("commit lineage mismatch: empty project requires root node"));
-                    }
-                }
-            },
+        let Some(current) = self.commit_parent_cursor()? else {
+            return if batch.history_node.parent.is_none() {
+                Ok(())
+            } else {
+                Err(self.corrupt("commit lineage mismatch: empty project requires root node"))
+            };
         };
         if batch.history_node.parent != current.history_head
             || batch.snapshot_id.0 <= current.snapshot_id.0
@@ -1211,19 +1142,7 @@ impl ProjectDb {
                 }
             }
             if let Some(history_head) = cursor.history_head {
-                state
-                    .insert(
-                        CURRENT_SNAPSHOT,
-                        cursor.snapshot_id.0.to_le_bytes().as_slice(),
-                    )
-                    .map_err(|error| self.io(error))?;
-                let bytes = Envelope::new(
-                    RecordKind::HistoryCursor,
-                    encode_history_cursor(cursor.snapshot_id, history_head, cursor.root),
-                )
-                .encode();
-                state
-                    .insert(CURRENT_HISTORY_CURSOR, bytes.as_slice())
+                store_history_position(&mut state, cursor.snapshot_id, history_head, cursor.root)
                     .map_err(|error| self.io(error))?;
             } else {
                 state
@@ -1454,6 +1373,13 @@ impl ProjectDb {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(error) => return Err(self.io(error)),
         };
+        self.read_initial_cursor(&state)
+    }
+
+    fn read_initial_cursor(
+        &self,
+        state: &impl ReadableTable<&'static str, &'static [u8]>,
+    ) -> Result<Option<ProjectHistoryCursor>, ProjectOpenError> {
         let Some(bytes) = state
             .get(INITIAL_HISTORY_CURSOR)
             .map_err(|error| self.io(error))?
@@ -1732,11 +1658,41 @@ fn initial_root_for(nodes: &[HistoryNode]) -> Option<ContentRootId> {
         .map(|node| node.before_root)
 }
 
+fn store_history_position(
+    state: &mut redb::Table<'_, &str, &[u8]>,
+    snapshot: SnapshotId,
+    head: HistoryNodeId,
+    root: ContentRoot,
+) -> Result<(), redb::StorageError> {
+    let bytes = Envelope::new(
+        RecordKind::HistoryCursor,
+        encode_history_cursor(snapshot, head, root),
+    )
+    .encode();
+    state.insert(CURRENT_SNAPSHOT, snapshot.0.to_le_bytes().as_slice())?;
+    state.insert(CURRENT_HISTORY_CURSOR, bytes.as_slice())?;
+    Ok(())
+}
+
 fn store_tile_objects(
     table: &mut redb::Table<'_, &[u8], &[u8]>,
     snapshot: &TileSnapshot,
 ) -> Result<(), redb::StorageError> {
-    for (_, tile) in snapshot.iter() {
+    store_changed_objects(table, snapshot, None)
+}
+
+fn store_changed_objects(
+    table: &mut redb::Table<'_, &[u8], &[u8]>,
+    snapshot: &TileSnapshot,
+    verified: Option<&TileSnapshot>,
+) -> Result<(), redb::StorageError> {
+    for (key, tile) in snapshot.iter() {
+        if verified
+            .and_then(|prev| prev.get(key))
+            .is_some_and(|prev| prev.hash() == tile.hash())
+        {
+            continue;
+        }
         if let Some(existing) = table.get(tile.hash().0.as_slice())?
             && let Ok(envelope) = Envelope::decode(existing.value(), RecordKind::Tile)
             && envelope.payload == tile.pixels()
@@ -1746,7 +1702,13 @@ fn store_tile_objects(
         let envelope = Envelope::new(RecordKind::Tile, tile.pixels().to_vec()).encode_for_storage();
         insert_changed_envelope(table, tile.hash().0.as_slice(), &envelope)?;
     }
-    for (_, tile) in snapshot.coverage_iter() {
+    for (key, tile) in snapshot.coverage_iter() {
+        if verified
+            .and_then(|prev| prev.get_coverage(key))
+            .is_some_and(|prev| prev.hash() == tile.hash())
+        {
+            continue;
+        }
         let envelope =
             Envelope::new(RecordKind::CoverageTile, tile.pixels().to_vec()).encode_for_storage();
         insert_changed_envelope(table, tile.hash().0.as_slice(), &envelope)?;
@@ -3185,6 +3147,354 @@ mod tests {
             history_node,
         )
         .expect("branch fixture remains a valid materialized transition")
+    }
+
+    #[cfg(feature = "diagnostic")]
+    #[test]
+    fn killing_the_writer_keeps_either_the_previous_head_or_the_whole_brush_run() {
+        use std::{env, process::Command, time::Instant};
+        const CHILD_DIR: &str = "NYATIDRAW_SCRATCH_BRUSH_KILL";
+        let first = prepared_batch();
+        let second = branched_batch(&first, SnapshotId(3), HistoryNodeId(4), 84, 20);
+        let third = branched_batch(&second, SnapshotId(4), HistoryNodeId(5), 85, 30);
+        if let Some(dir) = env::var_os(CHILD_DIR).map(PathBuf::from) {
+            let db = ProjectDb::open(&dir.join("scratch.ntdr")).unwrap();
+            let boundary = if dir.join("after").exists() {
+                DiagnosticCommitBoundary::AfterDurableCommit
+            } else {
+                DiagnosticCommitBoundary::BeforeCommit
+            };
+            db.commit_run_inner(
+                &[BrushWrite::Ink(second), BrushWrite::Ink(third)],
+                None,
+                &CommitControl::Pause(DiagnosticCommitPause {
+                    boundary,
+                    stage_path: dir.join("paused"),
+                }),
+            )
+            .unwrap();
+            unreachable!();
+        }
+        for (committed, expected, count) in [(false, &first, 1), (true, &third, 3)] {
+            let dir = temp("brush-kill");
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("scratch.ntdr");
+            ProjectDb::open(&path).unwrap().commit(&first).unwrap();
+            if committed {
+                fs::write(dir.join("after"), []).unwrap();
+            }
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap()])
+                .env(CHILD_DIR, &dir)
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !dir.join("paused").exists() && Instant::now() < deadline {
+                assert!(child.try_wait().unwrap().is_none(), "child exited early");
+                thread::sleep(Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(dir.join("paused").exists(), "commit boundary timed out");
+            let db = ProjectDb::open(&path).unwrap();
+            let state = db.load_reopened().unwrap().unwrap();
+            assert_eq!(state.current_tiles(), &expected.materialized.after);
+            assert_eq!(state.history().node_count(), count);
+            if committed {
+                let cursor = state.cursor_for_head(Some(second.history_node.id)).unwrap();
+                assert_eq!(
+                    db.load_cursor_tiles(cursor).unwrap(),
+                    second.materialized.after
+                );
+            }
+            drop(db);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_brush_run_never_publishes_a_prefix_or_loses_undo_branches() {
+        let path = temp("brush-run");
+        let db = ProjectDb::open(&path).unwrap();
+        let first = prepared_batch();
+        db.commit(&first).unwrap();
+        let mut second = branched_batch(&first, SnapshotId(3), HistoryNodeId(4), 84, 20);
+        second.history_node.origin = nyatidraw_api::HistoryOrigin::Assistant;
+        let third = branched_batch(&second, SnapshotId(4), HistoryNodeId(5), 85, 30);
+        let other = branched_batch(&first, SnapshotId(5), HistoryNodeId(6), 86, 40);
+        let state = db.load_reopened().unwrap().unwrap();
+        let parent = state.cursor_for_head(Some(first.history_node.id)).unwrap();
+        let mismatched = [
+            BrushWrite::Ink(second.clone()),
+            BrushWrite::Ink(other.clone()),
+        ];
+        assert!(db.commit_brush_run(&mismatched, None).is_err());
+        let group = [
+            BrushWrite::Ink(second.clone()),
+            BrushWrite::Ink(third.clone()),
+        ];
+        assert!(
+            db.commit_run_inner(
+                &group,
+                None,
+                &CommitControl::Failure(CommitFailurePoint::BeforeCommitAbort)
+            )
+            .is_err()
+        );
+        drop(db);
+        let db = ProjectDb::open(&path).unwrap();
+        assert_eq!(
+            db.load_reopened().unwrap().unwrap().history().node_count(),
+            1
+        );
+        assert!(!db.brush_run_committed(&group, None).unwrap());
+        assert!(
+            db.commit_run_inner(
+                &group,
+                Some(group[0].cursor()),
+                &CommitControl::Failure(CommitFailurePoint::AfterCommitReturn)
+            )
+            .is_err()
+        );
+        drop(db);
+        let db = ProjectDb::open(&path).unwrap();
+        assert!(
+            db.brush_run_committed(&group, Some(group[0].cursor()))
+                .unwrap()
+        );
+        assert!(!db.brush_run_committed(&group, None).unwrap());
+        let mut divergent = second.clone();
+        divergent.history_node.timestamp_ns += 1;
+        assert!(
+            !db.brush_run_committed(
+                &[BrushWrite::Ink(divergent), BrushWrite::Ink(third.clone())],
+                Some(group[0].cursor())
+            )
+            .unwrap()
+        );
+        let state = db.load_reopened().unwrap().unwrap();
+        assert_eq!(
+            state.history().node(second.history_node.id),
+            Some(&second.history_node)
+        );
+        assert_eq!(state.current_tiles(), &second.materialized.after);
+        assert_eq!(
+            state.history().redo_candidates(),
+            vec![third.history_node.id]
+        );
+        db.persist_history_cursor(parent).unwrap();
+        assert!(db.commit_brush_run(&group, None).is_err());
+        db.commit_brush_run(&[BrushWrite::Ink(other.clone())], None)
+            .unwrap();
+        drop(db);
+        let db = ProjectDb::open(&path).unwrap();
+        let mut state = db.load_reopened().unwrap().unwrap();
+        assert_eq!(
+            state.history_mut().undo().unwrap(),
+            first.materialized.after.root().id
+        );
+        let mut children = state.history().redo_candidates();
+        children.sort_unstable();
+        assert_eq!(
+            children,
+            vec![second.history_node.id, other.history_node.id]
+        );
+        assert_eq!(
+            state.history_mut().redo_to(second.history_node.id).unwrap(),
+            second.materialized.after.root().id
+        );
+        assert_eq!(
+            state.history_mut().redo().unwrap(),
+            third.materialized.after.root().id
+        );
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn undoing_entire_pending_run_preserves_durable_parent_and_redo_after_reopen() {
+        let path = temp("brush-run-parent");
+        let db = ProjectDb::open(&path).unwrap();
+        let first = prepared_batch();
+        let initial = ProjectHistoryCursor {
+            snapshot_id: first.stroke.parent_snapshot,
+            history_head: None,
+            root: first.before.root(),
+        };
+        let first_run = [BrushWrite::Ink(first.clone())];
+        assert!(
+            db.commit_run_inner(
+                &first_run,
+                Some(initial),
+                &CommitControl::Failure(CommitFailurePoint::AfterCommitReturn)
+            )
+            .is_err()
+        );
+        drop(db);
+        let db = ProjectDb::open(&path).unwrap();
+        assert!(db.brush_run_committed(&first_run, Some(initial)).unwrap());
+        let state = db.load_reopened().unwrap().unwrap();
+        assert_eq!(state.current_tiles(), &first.before);
+        assert_eq!(
+            state.history().redo_candidates(),
+            vec![first.history_node.id]
+        );
+        let parent = first_run[0].cursor();
+        db.persist_history_cursor(parent).unwrap();
+        let second = branched_batch(&first, SnapshotId(3), HistoryNodeId(4), 84, 20);
+        let third = branched_batch(&first, SnapshotId(4), HistoryNodeId(5), 85, 30);
+        for child in [second.clone(), third.clone()] {
+            let run = [BrushWrite::Ink(child)];
+            db.commit_brush_run(&run, Some(parent)).unwrap();
+            assert!(db.brush_run_committed(&run, Some(parent)).unwrap());
+        }
+        drop(db);
+        let db = ProjectDb::open(&path).unwrap();
+        let state = db.load_reopened().unwrap().unwrap();
+        assert_eq!(state.current_tiles(), &first.materialized.after);
+        assert_eq!(
+            state.history().redo_candidates(),
+            vec![second.history_node.id, third.history_node.id]
+        );
+        assert_eq!(
+            db.load_cursor_tiles(state.cursor_for_head(Some(third.history_node.id)).unwrap())
+                .unwrap(),
+            third.materialized.after
+        );
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn grouped_retention_keeps_the_same_branches_as_the_live_undo_stack() {
+        let path = temp("brush-branches-at-limit");
+        let db = ProjectDb::open(&path).unwrap();
+        let first = prepared_batch();
+        db.commit(&first).unwrap();
+        let parent = BrushWrite::Ink(first).cursor();
+        let key = TileKey::from_pixel(LayerId(4), 128, 4096, 4096);
+        let mut id = 10_u128;
+        for length in [96, 63, 20, 129] {
+            db.persist_history_cursor(parent).unwrap();
+            let mut session =
+                HeadlessStrokeSession::from_reopened(db.load_reopened().unwrap().unwrap());
+            let mut edits = Vec::new();
+            for _ in 0..length {
+                let after = session
+                    .tiles()
+                    .with_replacements([(key, vec![id.to_le_bytes()[0]; TILE_BYTE_LEN])])
+                    .unwrap();
+                let edit = session
+                    .prepare_structural_change(
+                        SnapshotId(id),
+                        HistoryNodeId(id),
+                        u64::try_from(id).unwrap(),
+                        after,
+                    )
+                    .unwrap();
+                session.accept_structural_change(&edit).unwrap();
+                edits.push(BrushWrite::Pixels(edit));
+                id += 1;
+            }
+            db.commit_brush_run(&edits, None).unwrap();
+            let state = db.load_reopened().unwrap().unwrap();
+            assert!(state.history().nodes().eq(session.history().nodes()));
+            assert_eq!(state.history().head(), session.history().head());
+            assert_eq!(
+                state.history().initial_root(),
+                session.history().initial_root()
+            );
+            assert_eq!(state.current_tiles(), session.tiles());
+        }
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn long_brush_run_retains_undo_roots_and_late_selection_metadata() {
+        let path = temp("long-brush-run");
+        let db = ProjectDb::open(&path).unwrap();
+        let first = prepared_batch();
+        db.commit(&first).unwrap();
+        let parent = db
+            .load_reopened()
+            .unwrap()
+            .unwrap()
+            .into_parts()
+            .current_cursor;
+        let mut session =
+            HeadlessStrokeSession::from_reopened(db.load_reopened().unwrap().unwrap());
+        let key = TileKey::from_pixel(LayerId(4), 128, 4096, 4096);
+        let mut edits = Vec::new();
+        for index in 0..130_u8 {
+            let after = session
+                .tiles()
+                .with_replacements([(key, vec![index + 1; TILE_BYTE_LEN])])
+                .unwrap();
+            let id = u128::from(index) + 10;
+            let batch = session
+                .prepare_structural_change(
+                    SnapshotId(id),
+                    HistoryNodeId(id),
+                    u64::from(index),
+                    after,
+                )
+                .unwrap();
+            session.accept_structural_change(&batch).unwrap();
+            edits.push(BrushWrite::Pixels(batch));
+        }
+        let stroke = &first.stroke;
+        let mask = std::sync::Arc::new(
+            nyatidraw_stroke::StrokeSelection::from_packed_bits(16, 16, &[255; 32]).unwrap(),
+        );
+        let selected = session
+            .prepare_round_stroke_with_selection(
+                &nyatidraw_paint_gpu::HeadlessInk,
+                SnapshotId(140),
+                HistoryNodeId(140),
+                140,
+                stroke.layer,
+                stroke.brush,
+                stroke.recorded.clone(),
+                stroke.color,
+                stroke.samples().to_vec(),
+                Some(mask),
+            )
+            .unwrap();
+        edits.push(BrushWrite::Ink(selected));
+        assert!(db.commit_brush_run(&edits, Some(parent)).is_err());
+        assert!(
+            db.commit_brush_run(&edits, Some(edits[0].cursor()))
+                .is_err()
+        );
+        assert_eq!(
+            db.load_reopened().unwrap().unwrap().current_tiles(),
+            &first.materialized.after
+        );
+        let resume = Some(edits[129].cursor());
+        db.commit_brush_run(&edits, resume).unwrap();
+        drop(db);
+        let db = ProjectDb::open(&path).unwrap();
+        assert!(db.brush_run_committed(&edits, resume).unwrap());
+        let reopened = db.load_reopened().unwrap().unwrap();
+        assert_eq!(
+            reopened.history().node_count(),
+            nyatidraw_history::HISTORY_LIMIT
+        );
+        let oldest = edits.len() - nyatidraw_history::HISTORY_LIMIT;
+        let initial = reopened.cursor_for_head(None).unwrap();
+        assert_eq!(initial.root, edits[oldest].before().root());
+        assert_eq!(
+            db.load_cursor_tiles(initial).unwrap(),
+            *edits[oldest].before()
+        );
+        assert!(db.layer_history_enabled().unwrap());
+        assert_eq!(
+            reopened.history().redo_candidates(),
+            vec![edits.last().unwrap().head().history_head]
+        );
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

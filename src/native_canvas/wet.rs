@@ -1,6 +1,6 @@
 use super::{
     ActiveCanvas, ClosedStrokeCompletion, ClosedStrokeRequest, DrawingConfig,
-    HeadlessStrokeSession, HistoryNodeId, LayerTree, ProjectDb, SnapshotId, ink::RenderedInk,
+    HeadlessStrokeSession, HistoryNodeId, LayerTree, SnapshotId, StrokeWriter, ink::RenderedInk,
 };
 pub(super) use nyatidraw_paint_gpu::BrushEffect as Mode;
 
@@ -43,7 +43,7 @@ pub(super) fn commit_stroke(
     editable: &LayerTree,
     session: &mut HeadlessStrokeSession,
     next_id: &mut u128,
-    db: &ProjectDb,
+    writer: &mut StrokeWriter<'_>,
 ) -> Result<ClosedStrokeCompletion, String> {
     let owner = editable
         .raster(request.layer)
@@ -114,11 +114,7 @@ pub(super) fn commit_stroke(
             after,
         )
         .map_err(|error| format!("편집 기록 준비 실패: {error:?}"))?;
-    db.commit_structural(&batch)
-        .map_err(|error| format!("편집 기록 저장 실패: {error}"))?;
-    session
-        .accept_structural_change(&batch)
-        .map_err(|error| format!("편집 기록 적용 실패: {error:?}"))?;
+    writer.accept_pixels(session, batch, None)?;
     *next_id = next;
     completion.tiles = dirty;
     completion.snapshot = session.tiles().clone();

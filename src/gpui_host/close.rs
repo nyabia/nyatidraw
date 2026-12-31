@@ -54,7 +54,17 @@ impl DesktopHost {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
+        let can_retry = self.ink.can_retry_project_save();
         let status = self.ink.close_status();
+        let retry_in_place = can_retry && status == CloseStatus::Open;
+        let status = if retry_in_place {
+            CloseStatus::Failed {
+                project_saved: false,
+                project_path: String::new(),
+            }
+        } else {
+            status
+        };
         let mut screen = self.close.borrow_mut();
         if status == CloseStatus::Open {
             if let Some(focus) = screen.take().and_then(|s| s.previous) {
@@ -99,13 +109,13 @@ impl DesktopHost {
                 focus.failed = true;
                 window.focus(&focus.recover, cx);
             }
-            let reopen = self.canvas.clone();
-            let exit = self.canvas.clone();
             card = card.child(
                 div()
                     .id("close-error")
                     .role(Role::Alert)
-                    .child(if project_saved {
+                    .child(if can_retry {
+                        "아직 저장하지 못한 획을 메모리에 보관하고 있습니다. 저장 공간과 파일 권한을 확인하고 다시 시도하세요."
+                    } else if project_saved {
                         "프로젝트는 저장됐지만 PNG 내보내기에 실패했습니다."
                     } else {
                         "일부 변경이 저장되지 않았을 수 있습니다."
@@ -119,23 +129,9 @@ impl DesktopHost {
             if !project_path.is_empty() {
                 card = card.child(format!("프로젝트: {project_path}"));
             }
-            card = card.children(self.ink.activation_notice_snapshot()).child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("reopen")
-                            .label("프로젝트 다시 열기")
-                            .track_focus(&focus.recover)
-                            .on_click(move |_, _, _| reopen.reopen_after_close_failure()),
-                    )
-                    .child(
-                        Button::new("confirm-close")
-                            .label("오류를 확인하고 종료")
-                            .on_click(move |_, _, _| exit.confirm_failed_close()),
-                    ),
-            );
+            card = card
+                .children(self.ink.activation_notice_snapshot())
+                .child(self.recovery_actions(focus, can_retry, retry_in_place));
         } else {
             card = card.child("저장이 끝나면 자동으로 종료됩니다.");
         }
@@ -153,5 +149,41 @@ impl DesktopHost {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn recovery_actions(
+        &self,
+        focus: &CloseScreen,
+        can_retry: bool,
+        retry_in_place: bool,
+    ) -> AnyElement {
+        let reopen = self.canvas.clone();
+        let exit = self.canvas.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                Button::new("reopen")
+                    .label(if can_retry {
+                        "저장 재시도"
+                    } else {
+                        "프로젝트 다시 열기"
+                    })
+                    .track_focus(&focus.recover)
+                    .on_click(move |_, _, _| reopen.reopen_after_close_failure()),
+            )
+            .when(!retry_in_place, |buttons| {
+                buttons.child(
+                    Button::new("confirm-close")
+                        .label(if can_retry {
+                            "미저장 획을 버리고 종료"
+                        } else {
+                            "오류를 확인하고 종료"
+                        })
+                        .on_click(move |_, _, _| exit.confirm_failed_close()),
+                )
+            })
+            .into_any_element()
     }
 }
