@@ -29,7 +29,7 @@ pub fn build(root: &Path, target: &Path, out: &Path, release: bool) -> Result<()
         fs::copy(editor.join(file), out.join(file))?;
     }
     fs::copy(
-        editor.join("assets/IBM-Plex-LICENSE.txt"),
+        root.join("crates/editor-gpui/assets/IBM-Plex-LICENSE.txt"),
         out.join("IBM-Plex-LICENSE.txt"),
     )?;
     fs::copy(

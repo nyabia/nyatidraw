@@ -12,12 +12,15 @@
 
 EAA000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 EAA000000000000000000002 = {isa = PBXBuildFile; fileRef = EAA000000000000000000001; };
-EAA000000000000000000003 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (EAA000000000000000000002,); runOnlyForDeploymentPostprocessing = 0; };
+EAA000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = text; path = "../crates/editor-gpui/assets/IBM-Plex-LICENSE.txt"; sourceTree = SOURCE_ROOT; };
+EAA000000000000000000005 = {isa = PBXBuildFile; fileRef = EAA000000000000000000004; };
+EAA000000000000000000003 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (EAA000000000000000000002, EAA000000000000000000005,); runOnlyForDeploymentPostprocessing = 0; };
 /* Begin PBXGroup section */
 		000000000000000000000003 = {
 			isa = PBXGroup;
 			children = (
 				EAA000000000000000000001,
+				EAA000000000000000000004,
 				000000000000000000000004 /* Products */,
 			);
 			sourceTree = "<group>";

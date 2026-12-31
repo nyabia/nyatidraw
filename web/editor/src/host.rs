@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     cell::{Cell, RefCell},
     rc::Rc,
 };
@@ -616,17 +615,15 @@ pub fn run() -> Result<(), JsValue> {
     ));
     let app = Application::with_platform(platform);
     let handle = app.run_embedded(|cx| {
+        if let Err(error) = nyatidraw_editor_gpui::register_editor_font(cx) {
+            startup_error(&error);
+            return;
+        }
         gpui_kit::init(cx);
         nyatidraw_editor_gpui::install_overlay_surfaces(cx);
         for (index, (preset, more)) in CanvasDialog::presets().enumerate() {
             let [width, height] = preset.size;
             add_canvas_preset(index, preset.name, preset.ratio, width, height, more);
-        }
-        if let Err(error) = cx.text_system().add_fonts(vec![Cow::Borrowed(
-            include_bytes!("../assets/IBMPlexSans-Regular.ttf").as_slice(),
-        )]) {
-            startup_error(&error.to_string());
-            return;
         }
         let editor = Rc::new(BrowserEditor::new(Rc::new(schedule_refresh)));
         let host = Rc::new(WebHost {

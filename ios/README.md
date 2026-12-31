@@ -23,6 +23,8 @@ xcrun simctl install booted target/aarch64-apple-ios-sim/ipad/NyatiDraw.app
 xcrun simctl launch booted dev.nyatidraw.app
 ```
 
+편집기 글꼴은 웹과 같은 [IBM Plex Sans](../crates/editor-gpui/assets/IBM-Plex-LICENSE.txt)를 사용한다. 시스템 글꼴을 찾지 못하는 기기에서도 초기 화면이 열리도록 GPUI Kit 초기화 전에 함께 제공한 글꼴을 등록한다.
+
 두 스크립트는 [준비 단계](prepare-vendor.sh)에서 원본 패키지의 SHA-256을 확인하고 `vendor/`에 iOS 변경을 적용한다. [Cargo 설정](cargo-ios.toml)은 이 빌드에만 사용한다. 일반 데스크톱 및 웹 빌드는 이 단계를 건너뛴다.
 
 ## macOS에서 서명 없이 확인하기

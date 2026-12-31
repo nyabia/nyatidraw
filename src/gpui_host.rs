@@ -65,6 +65,13 @@ pub(crate) fn launch() -> Result<(), String> {
     app.run(move |cx| {
         #[cfg(all(target_os = "ios", debug_assertions))]
         eprintln!("nyati-diag callback-enter");
+        #[cfg(target_os = "ios")]
+        if let Err(reason) = nyatidraw_editor_gpui::register_editor_font(cx) {
+            eprintln!("{reason}");
+            *launch_error.borrow_mut() = Some(reason);
+            cx.quit();
+            return;
+        }
         gpui_kit::init(cx);
         #[cfg(all(target_os = "ios", debug_assertions))]
         eprintln!("nyati-diag kit-init-done");

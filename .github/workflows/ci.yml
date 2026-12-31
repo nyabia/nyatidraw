@@ -45,7 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ipad
-          cache-on-failure: false
+          cache-on-failure: true
       - name: Link device executable and assemble unsigned Xcode bundle
         run: |
           sh ios/build-ipad.sh
@@ -53,14 +53,16 @@ jobs:
             -sdk iphoneos CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/device" build
           test -x "$RUNNER_TEMP/device/NyatiDraw.app/nyatidraw"
           plutil -lint "$RUNNER_TEMP/device/NyatiDraw.app/Info.plist"
+          test -s "$RUNNER_TEMP/device/NyatiDraw.app/IBM-Plex-LICENSE.txt"
       - name: Build Apple Silicon simulator bundle
         run: |
           sh ios/package-simulator.sh
           app=target/aarch64-apple-ios-sim/ipad/NyatiDraw.app
           plutil -lint "$app/Info.plist"
+          test -s "$app/IBM-Plex-LICENSE.txt"
           codesign --verify --strict "$app"
       - name: Check simulator launch where a runtime is available
-        timeout-minutes: 6
+        timeout-minutes: 10
         run: |
           device=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
@@ -72,10 +74,16 @@ jobs:
           fi
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" target/aarch64-apple-ios-sim/ipad/NyatiDraw.app
-          xcrun simctl launch --stdout="$RUNNER_TEMP/startup.out" --stderr="$RUNNER_TEMP/startup.err" "$device" dev.nyatidraw.app
-          sleep 12
+          SIMCTL_CHILD_RUST_BACKTRACE=1 xcrun simctl launch --stdout="$RUNNER_TEMP/startup.out" --stderr="$RUNNER_TEMP/startup.err" "$device" dev.nyatidraw.app
+          for i in {1..45}; do
+            if grep -Eq 'gpui-editor-ready|nyati-diag start-after-println' "$RUNNER_TEMP/startup.out" "$RUNNER_TEMP/startup.err" 2>/dev/null; then break; fi
+            if grep -q 'panicked' "$RUNNER_TEMP/startup.err" 2>/dev/null; then break; fi
+            sleep 2
+          done
+          sleep 8
           xcrun simctl io "$device" screenshot "$RUNNER_TEMP/ipad.png"
           xcrun simctl terminate "$device" dev.nyatidraw.app
+          grep -Eq 'gpui-editor-ready|nyati-diag start-after-println' "$RUNNER_TEMP/startup.out" "$RUNNER_TEMP/startup.err"
       - name: Simulator diagnostics
         if: always()
         run: |

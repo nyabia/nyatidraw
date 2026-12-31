@@ -29,6 +29,17 @@ use gpui_kit::{
 use nyatidraw_api::*;
 use std::rc::Rc;
 
+/// # Errors
+/// Returns the platform error if the bundled fallback cannot be registered.
+#[cfg(any(target_os = "ios", target_arch = "wasm32"))]
+pub fn register_editor_font(cx: &App) -> Result<(), String> {
+    cx.text_system()
+        .add_fonts(vec![std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/IBMPlexSans-Regular.ttf").as_slice(),
+        )])
+        .map_err(|error| format!("Could not register the editor font: {error}"))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileAction {
     New(CanvasSpec),
